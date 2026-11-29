@@ -172,6 +172,9 @@ test('embeddings with prompt-only usage settle token and dollar quotas with a kn
   const sink = new Sink();
   await f.manager.proxy({ method: 'POST', headers: { 'content-type': 'application/json' }, log: entry }, sink,
     { subPath: '/embeddings', body: Buffer.from('{"model":"fixture","input":"test"}') });
+  // The quota manager uses the fixture clock; keep the log attempt in the same
+  // synthetic day instead of the host wall clock.
+  entry.attemptStartedAt = NOW;
   entry.end(sink);
   const state = f.manager.list()[0];
   assert.equal(entry.row.output_tokens, 0);
