@@ -145,6 +145,8 @@ async function route(req, res) {
     store.touchApiKey(keyRecord);
     if (keyRecord.channel === 'openai') return proxyToUpstream(req, res, url, keyRecord);
     req.trustedSubagents = keyRecord.trustedSubagents === true;
+    // 「按 Key 分配」的调用策略按它决定这个 Key 用哪个账号
+    req.apiKeyId = keyRecord.id;
     if (store.data.settings.routingMode && store.data.settings.routingMode !== 'legacy') {
       return proxyToPool(req, res, url, keyRecord);
     }
@@ -341,6 +343,8 @@ function sendError(res, err) {
     res.shouldKeepAlive = false;
     res.setHeader('connection', 'close');
   }
+  // 账号都到了每分钟上限：告诉客户端多久后窗口腾出位置
+  if (err.code === 'account_busy' && Number.isInteger(err.retryAfter)) res.setHeader('retry-after', String(err.retryAfter));
   sendJson(res, status, {
     error: {
       message: err.message,

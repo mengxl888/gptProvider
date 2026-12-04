@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { AccountPicker, accountUsable, accountWeight, affinityKey, limitExhausted, topLimitWindow } from '../src/codex/accountPicker.js';
+import { AccountPicker, KeyBindings, REBALANCE_IDLE_MS, accountUsable, accountWeight, affinityKey, limitExhausted, topLimitWindow } from '../src/codex/accountPicker.js';
 import { AccountManager } from '../src/codex/accounts.js';
 
 const acct = (id, extra = {}) => ({ id, status: 'ready', planType: 'pro', ...extra });
@@ -209,4 +209,104 @@ test('retry never moves to a disabled or quota-paused account', (t) => {
   assert.equal(m.pickAccount({ retry }).id, 'ok');
   retry.tried.add('ok');
   assert.equal(m.hasRetryAccount(retry), false);
+});
+
+// ---- 平均轮询与限额：满了的账号先让给别的账号 ----
+
+test('even rotation keeps alternating among accounts with room and resumes evenly once a full account frees up', () => {
+  const accounts = [acct('a'), acct('b'), acct('c')];
+  const picker = new AccountPicker();
+  const full = new Set(['b']);
+  const hasRoom = (id) => !full.has(id);
+  assert.deepEqual(count(pickMany(picker, accounts, { strategy: 'even', hasRoom }, 4)), { a: 2, c: 2 });
+  full.clear();
+  assert.deepEqual(count(pickMany(picker, accounts, { strategy: 'even', hasRoom }, 300)), { a: 100, b: 100, c: 100 });
+  // 都满了仍然照常选一个，由限额报繁忙
+  assert.ok(picker.pick(accounts, { strategy: 'even', hasRoom: () => false }));
+});
+
+test('a session whose account is full borrows its next fixed account and returns when room frees up', () => {
+  const accounts = [acct('a'), acct('b'), acct('c')];
+  const picker = new AccountPicker();
+  const opts = { strategy: 'even', affinityKey: 'session-1' };
+  const home = picker.pick(accounts, opts).id;
+  const hasRoom = (id) => id !== home;
+  const note = {};
+  const borrowed = picker.pick(accounts, { ...opts, hasRoom, note }).id;
+  assert.notEqual(borrowed, home);
+  assert.equal(note.skipped, home);
+  assert.equal(picker.pick(accounts, { ...opts, hasRoom }).id, borrowed, 'the borrowed account is fixed for the session too');
+  assert.equal(picker.pick(accounts, opts).id, home);
+  assert.equal(picker.pick(accounts, { ...opts, hasRoom: () => false }).id, home);
+});
+
+// ---- 按 Key 分配 ----
+
+function bindingStore(keyIds, keyAccountBindings = {}) {
+  return { data: { apiKeys: keyIds.map((id) => ({ id })), keyAccountBindings }, saves: 0, save() { this.saves++; } };
+}
+
+test('api_key strategy binds each key to one account and spreads keys evenly by weight', () => {
+  const accounts = [acct('a'), acct('b'), acct('c', { weight: 2 })];
+  const keys = ['k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8'];
+  const bindings = new KeyBindings(bindingStore(keys));
+  const picker = new AccountPicker();
+  const now = Date.UTC(2026, 11, 4);
+  const pickFor = (apiKeyId) => picker.pick(accounts, { strategy: 'api_key', apiKeyId, bindings, now });
+  const first = Object.fromEntries(keys.map((k) => [k, pickFor(k).id]));
+  assert.deepEqual(count(Object.values(first).map((id) => ({ id }))), { a: 2, b: 2, c: 4 });
+  for (let i = 0; i < 5; i++) for (const k of keys) assert.equal(pickFor(k).id, first[k], 'every request of a key stays on its account');
+  assert.equal(bindings.accountOf('k1'), first.k1);
+});
+
+test('api_key strategy borrows another account while the bound one is full, and rebinds only when it cannot serve', () => {
+  const accounts = [acct('a'), acct('b'), acct('c')];
+  const store = bindingStore(['k1', 'k2']);
+  const bindings = new KeyBindings(store);
+  const picker = new AccountPicker();
+  let now = Date.UTC(2026, 11, 4);
+  const pickFor = (apiKeyId, extra = {}) => picker.pick(accounts, { strategy: 'api_key', apiKeyId, bindings, now, ...extra });
+  const home = pickFor('k1').id;
+  const note = {};
+  const borrowed = pickFor('k1', { hasRoom: (id) => id !== home, note }).id;
+  assert.notEqual(borrowed, home);
+  assert.equal(note.skipped, home);
+  assert.equal(bindings.accountOf('k1'), home, 'a full account keeps its keys');
+  assert.equal(pickFor('k1').id, home);
+  assert.equal(pickFor('k1', { hasRoom: () => false }).id, home, 'all full: stays home and the limit reports busy');
+
+  // 绑定的账号停用：改绑到最空的账号，重新启用后正在使用的 Key 也不挪回去
+  accounts.find((a) => a.id === home).enabled = false;
+  const moved = pickFor('k1').id;
+  assert.notEqual(moved, home);
+  assert.equal(bindings.accountOf('k1'), moved);
+  accounts.find((a) => a.id === home).enabled = true;
+  now += 10 * 60_000;
+  assert.equal(pickFor('k1').id, moved);
+
+  // 生图请求过滤掉了绑定的账号：临时借用，不改绑定
+  const image = picker.pick(accounts, { strategy: 'api_key', apiKeyId: 'k1', bindings, now, filter: (a) => a.id !== moved });
+  assert.notEqual(image.id, moved);
+  assert.equal(bindings.accountOf('k1'), moved);
+});
+
+test('an idle key moves to a clearly lighter account; keys in use and balanced keys stay put', () => {
+  const accounts = [acct('a'), acct('b')];
+  let now = Date.UTC(2026, 11, 4);
+  // 三个 Key 都在 a 上（例如 b 是后来加的）
+  const store = bindingStore(['k1', 'k2', 'k3'], {
+    k1: { accountId: 'a', usedAt: now }, k2: { accountId: 'a', usedAt: now }, k3: { accountId: 'a', usedAt: now },
+  });
+  const bindings = new KeyBindings(store);
+  const picker = new AccountPicker();
+  const pickFor = (apiKeyId) => picker.pick(accounts, { strategy: 'api_key', apiKeyId, bindings, now }).id;
+  assert.equal(pickFor('k1'), 'a', 'a key in use is never moved');
+  now += REBALANCE_IDLE_MS;
+  assert.equal(pickFor('k1'), 'b');
+  assert.equal(bindings.accountOf('k1'), 'b');
+  // k2 也空闲了，但 a、b 现在一样多（各 1 个别的 Key），不挪
+  assert.equal(pickFor('k2'), 'a');
+  // 已删除的 Key 不占名额
+  store.data.apiKeys = store.data.apiKeys.filter((k) => k.id !== 'k3');
+  assert.deepEqual(Object.fromEntries(bindings.loads({ now })), { b: 1, a: 1 });
 });

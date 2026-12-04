@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { AccountPicker, accountUsable, accountWeight, limitExhausted } from './accountPicker.js';
+import { AccountPicker, KeyBindings, accountUsable, accountWeight, limitExhausted } from './accountPicker.js';
 import { AccountQueue } from './accountQueue.js';
 import { AppServerClient } from './appServer.js';
 import { observeAppServerUserAgent } from './clientCompatibility.js';
@@ -75,8 +75,10 @@ export class AccountManager {
     this.rateLimitResetVersions = new Map();
     this.accountChanges = new Set();
     this.picker = new AccountPicker();
+    this.keyBindings = new KeyBindings(store);
     this.queue = new AccountQueue({
       maxConcurrent: () => this.store.data.settings.accountMaxConcurrent,
+      maxPerMinute: () => this.store.data.settings.accountMaxRequestsPerMinute,
     });
     this.suspended = false;
     fs.mkdirSync(this.accountsDir, { recursive: true });
@@ -142,6 +144,7 @@ export class AccountManager {
       loginResult: this.loginResults.get(a.id) || null,
       running: this.clients.has(a.id),
       queue: this.queue.snapshot(a.id),
+      limited: this.queue.blocked(a.id)?.limit ?? null,
       credentials: this.#credentialsInfo(a.id),
     }));
   }
@@ -580,10 +583,12 @@ export class AccountManager {
     this.refreshStatus(id).catch(() => {});
   }
 
-  // 按调用策略给这次请求选账号。needsImage 只在能生图的账号里选；affinityKey 让同一会话固定在同一个账号。
-  // 没有可参与轮询的账号时退回当前账号；「当前账号」策略下当前账号不能用（停用、额度用完自动停用、登录失效）时改用其他可用账号。
+  // 按调用策略给这次请求选账号。needsImage 只在能生图的账号里选；affinityKey 让同一会话固定在同一个账号；
+  // apiKeyId 在「按 Key 分配」策略下决定用哪个账号。限额（并发、每分钟次数）已满的账号先让给其他账号，见 accountPicker.js。
+  // 没有可参与轮询的账号时退回当前账号；「当前账号」策略下当前账号不能用（停用、额度用完自动停用、登录失效）或已满时改用其他可用账号。
   // retry 是这个请求的换账号记录 {tried, current, needsImage}：已经失败过的账号不会再选，见 server.js。
-  pickAccount({ needsImage = false, affinityKey = null, retry = null } = {}) {
+  // note 是可选的输出：首选账号因为限额满了被跳过时记下 note.skipped。
+  pickAccount({ needsImage = false, affinityKey = null, apiKeyId = null, limitExempt = false, retry = null, note = null } = {}) {
     const pinned = retry?.pinned;
     if (pinned) {
       retry.pinned = null;
@@ -594,25 +599,40 @@ export class AccountManager {
       }
       return account;
     }
-    const account = retry?.tried.size ? this.#pickRetry(retry, needsImage) : this.#pick(needsImage, affinityKey);
+    const hasRoom = (id) => !this.queue.blocked(id, { limitExempt });
+    const account = retry?.tried.size
+      ? this.#pickRetry(retry, needsImage, hasRoom)
+      : this.#pick({ needsImage, affinityKey, apiKeyId, hasRoom, note });
     if (retry) Object.assign(retry, { current: account.id, needsImage });
     return account;
   }
 
-  #pick(needsImage, affinityKey) {
+  #pick({ needsImage, affinityKey, apiKeyId, hasRoom, note }) {
     const strategy = this.store.data.settings.accountStrategy;
     const options = {
       affinityKey,
+      apiKeyId,
+      bindings: this.keyBindings,
+      hasRoom,
+      note,
       pauseExhausted: this.#pauseExhausted(),
       filter: needsImage ? (a) => this.supportsImageGeneration(a) : undefined,
     };
     const active = this.store.getAccount(this.store.data.activeAccountId);
+    const activeUsable = Boolean(active && this.usable(active));
     if (!strategy || strategy === 'active') {
-      if (active && this.usable(active)) return active;
+      if (activeUsable && hasRoom(active.id)) return active;
+      if (activeUsable) {
+        // 当前账号满了：临时借用其他有余量的账号；都满了仍用当前账号，由限额报繁忙、再走失败兜底。
+        const other = this.picker.pick(this.store.data.accounts.filter((a) => a.id !== active.id), { ...options, note: null, strategy: 'weighted' });
+        if (!other || !hasRoom(other.id)) return active;
+        if (note) note.skipped = active.id;
+        return other;
+      }
       return this.picker.pick(this.store.data.accounts, { ...options, strategy: 'weighted' }) || this.#noAccount();
     }
     return this.picker.pick(this.store.data.accounts, { ...options, strategy })
-      || (active && this.usable(active) ? active : this.#noAccount());
+      || (activeUsable ? active : this.#noAccount());
   }
 
   // 没有账号可用：报出当前账号为什么不能用。
@@ -624,36 +644,61 @@ export class AccountManager {
     throw httpError(503, '当前账号的 Codex 额度已用完（已自动停用），也没有其他可用的账号', 'account_quota_exhausted');
   }
 
-  // 换账号重试：在没试过的账号里按权重选（平均轮询时轮流选），不再回到已经失败的账号。
-  #pickRetry(retry, needsImage) {
+  // 换账号重试：在没试过的账号里按权重选（平均轮询时轮流选），优先有限额余量的，不再回到已经失败的账号。
+  #pickRetry(retry, needsImage, hasRoom) {
     const account = this.picker.pick(this.store.data.accounts.filter((a) => !retry.tried.has(a.id)), {
       strategy: this.store.data.settings.accountStrategy === 'even' ? 'even' : 'weighted',
       pauseExhausted: this.#pauseExhausted(),
+      hasRoom,
       filter: needsImage ? (a) => this.supportsImageGeneration(a) : undefined,
     });
     if (!account) throw httpError(503, '没有其他可用的账号可以重试', 'no_retry_account');
     return account;
   }
 
-  // 还有没试过、可以换过去的账号吗：能接请求、权重大于 0，需要生图时还要能生图。
+  // 还有没试过、可以换过去的账号吗：能接请求、权重大于 0、限额没满，需要生图时还要能生图。
+  // 其他账号都满了就不换：换过去也只会被限额拒绝，白白多一次失败。
   hasRetryAccount(retry) {
     return this.store.data.accounts.some((a) => !retry.tried.has(a.id) && this.usable(a) && accountWeight(a) > 0
-      && (!retry.needsImage || this.supportsImageGeneration(a)));
+      && (!retry.needsImage || this.supportsImageGeneration(a))
+      && !this.queue.blocked(a.id, { limitExempt: Boolean(retry.limitExempt) }));
   }
 
-  // 选好账号后立即检查容量；已满则交给失败兜底，不等待空位。
+  // 这个账号现在开始一次尝试会不会超限（并发或每分钟次数）：没超限返回 null，否则返回 { limit, retryAfterMs }。
+  accountBlocked(id, { limitExempt = false } = {}) {
+    return this.queue.blocked(id, { limitExempt });
+  }
+
+  // 「按 Key 分配」：在 records（这次请求能用的账号）里给这个 Key 选账号，绑定规则见 accountPicker.js 的 KeyBindings。
+  pickForKey(records, apiKeyId, { hasRoom = () => true, note = null } = {}) {
+    const general = this.store.data.accounts.filter((a) => this.usable(a) && accountWeight(a) > 0);
+    return this.keyBindings.pick(apiKeyId, { pool: records, general, hasRoom, note });
+  }
+
+  // 选好账号后立即检查限额；已满则交给失败兜底，不等待空位。
   // 空位在这次尝试结束时归还：runWithFailover 换账号、换备用模型前调用 retry.release()，响应关闭时也会归还。
   async reserveAccount({ req, res, accountId, ...options }) {
     // A unified-pool request already selected a specific account. An explicit
     // accountId (e.g. an administrator's Fast check) retains precedence.
     accountId ??= req?.routeAccountId;
-    const account = accountId == null ? this.pickAccount(options) : this.store.getAccount(accountId);
+    const note = {};
+    const account = accountId == null
+      ? this.pickAccount({ ...options, apiKeyId: req?.apiKeyId ?? null, note })
+      : this.store.getAccount(accountId);
     if (!account) throw httpError(404, '账号不存在', 'account_not_found');
+    if (options.retry) options.retry.limitExempt = Boolean(options.limitExempt);
     if (accountId != null && options.retry) {
       Object.assign(options.retry, { current: account.id, needsImage: Boolean(options.needsImage) });
     }
     if (accountId != null && !this.usable(account)) {
       throw httpError(503, '指定账号当前不可用', 'account_not_ready');
+    }
+    if (note.skipped) {
+      const skipped = this.store.getAccount(note.skipped);
+      req?.log?.diag?.({ accountLimitSkipped: {
+        account: skipped?.email || skipped?.label || note.skipped,
+        limit: this.queue.blocked(note.skipped, { limitExempt: options.limitExempt })?.limit ?? null,
+      } });
     }
     if (res.destroyed) {
       throw Object.assign(new Error('客户端已断开'), { aborted: true, status: 499 });
@@ -672,7 +717,6 @@ export class AccountManager {
     };
     res.once('close', release);
     if (options.limitExempt) req.log?.diag?.({ accountLimitExempt: 'subagent' });
-    if (slot.burst) req.log?.diag?.({ accountBurst: true });
     if (options.retry) options.retry.release = release;
     return account;
   }

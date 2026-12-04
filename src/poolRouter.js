@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { accountUsable, accountWeight, affinityKey } from './codex/accountPicker.js';
 import { httpError } from './codex/accounts.js';
 import { backupModelsFor, clearHeaders, DEFAULT_MODEL, isOverloadError, retryable, sameAccountRetryDelay, waitForAccountRetry } from './failover.js';
+import { subagentLimitExempt } from './codex/responsesProxy.js';
 import { isImageModel } from './openai/images.js';
 
 export const ROUTING_MODES = ['legacy', 'accounts_first', 'api_first', 'round_robin', 'weighted'];
@@ -19,7 +20,6 @@ export class PoolRouter {
     this.accounts = accounts;
     this.upstreams = upstreams;
     this.now = now;
-    this.turns = new Map();
     this.current = new Map();
     this.responseOwners = new Map();
   }
@@ -76,13 +76,17 @@ export class PoolRouter {
     return catalog.some((item) => (typeof item === 'string' ? item : item?.id || item?.model) === model);
   }
 
-  select(nodes, { mode, key = null } = {}) {
+  // room(node) 说节点还有没有限额余量（只有账号有并发、每分钟次数限额）：满了的账号先让给其他节点，都满了才照常选。
+  // apiKeyId 在账号调用策略为「按 Key 分配」时决定选哪个账号。
+  select(nodes, { mode, key = null, apiKeyId = null, room = () => true } = {}) {
     if (!nodes.length) return null;
     const settings = this.store.data.settings;
+    const open = nodes.filter(room);
+    const pool = open.length ? open : nodes;
     if (mode === 'accounts_first' || mode === 'api_first') {
       const firstType = mode === 'accounts_first' ? 'account' : 'upstream';
-      const group = nodes.filter((node) => node.type === firstType);
-      const eligible = group.length ? group : nodes;
+      const group = pool.filter((node) => node.type === firstType);
+      const eligible = group.length ? group : pool;
       if (eligible[0].type === 'upstream') {
         const priority = Math.max(...eligible.map((node) => Number(node.record.priority) || 0));
         const preferred = settings.upstreamStrategy === 'priority' || !settings.upstreamStrategy
@@ -92,9 +96,18 @@ export class PoolRouter {
       }
       const active = eligible.find((node) => node.id === this.store.data.activeAccountId);
       if ((!settings.accountStrategy || settings.accountStrategy === 'active') && active) return active;
+      if (settings.accountStrategy === 'api_key' && apiKeyId && typeof this.accounts.pickForKey === 'function') {
+        // 绑定按所有候选账号决定（满了不改绑），这次只能落在有余量的账号上。
+        const accounts = nodes.filter((node) => node.type === 'account');
+        const eligibleAccount = (id) => eligible.find((node) => node.type === 'account' && node.id === id);
+        const record = this.accounts.pickForKey(accounts.map((node) => node.record), apiKeyId,
+          { hasRoom: (id) => Boolean(eligibleAccount(id)) });
+        const node = record && eligibleAccount(record.id);
+        if (node) return node;
+      }
       return this.pick(eligible, { scope: 'account', key, weighted: settings.accountStrategy !== 'even' });
     }
-    return this.pick(nodes, { scope: 'pool', key, weighted: mode === 'weighted' });
+    return this.pick(pool, { scope: 'pool', key, weighted: mode === 'weighted' });
   }
 
   pick(nodes, { scope, key, weighted }) {
@@ -109,11 +122,7 @@ export class PoolRouter {
       }
       return best;
     }
-    if (!weighted) {
-      const turn = this.turns.get(scope) || 0;
-      this.turns.set(scope, turn + 1);
-      return nodes[turn % nodes.length];
-    }
+    // 平滑加权轮询；平均轮询就是权重都为 1。按节点记账，可选节点临时变少（满了、失败过）时其余节点仍然轮流分摊。
     const ids = new Set(nodes.map((node) => `${scope}:${node.type}:${node.id}`));
     for (const id of this.current.keys()) {
       if (id.startsWith(`${scope}:`) && !ids.has(id)) this.current.delete(id);
@@ -139,6 +148,9 @@ export class PoolRouter {
     }
     const tried = new Set();
     const key = affinityKey(body, req.headers);
+    // 受信任 Key 的子 Agent 请求不占账号并发，选节点时也按同样的口径判断账号满没满。
+    const limitExempt = endpoint === 'responses' && subagentLimitExempt(req, body);
+    const room = (node) => node.type !== 'account' || !this.accounts.accountBlocked?.(node.id, { limitExempt });
     const previousResponseId = endpoint === 'responses' ? body.previous_response_id : null;
     if (previousResponseId != null && (typeof previousResponseId !== 'string' || !previousResponseId || previousResponseId.length > 512)) {
       throw httpError(400, 'previous_response_id 必须是有效响应 ID', 'invalid_previous_response_id');
@@ -163,7 +175,7 @@ export class PoolRouter {
         if (res.destroyed) throw Object.assign(new Error('客户端已断开'), { status: 499, aborted: true });
         const available = this.candidates({ body, endpoint }).filter((node) => !tried.has(`${node.type}:${node.id}`));
         const target = owner ? available.find((node) => node.type === owner.type && node.id === owner.id)
-          : this.select(available, { mode, key });
+          : this.select(available, { mode, key, apiKeyId: req.apiKeyId ?? null, room });
         if (!target) {
           if (owner) throw httpError(503, 'previous_response_id 所属节点当前不可用，续聊不能改用其他节点；请稍后重试或回传完整对话历史', 'response_owner_unavailable');
           if (lastError) throw lastError;

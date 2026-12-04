@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import test from 'node:test';
 
+import { KeyBindings } from '../src/codex/accountPicker.js';
 import { AccountManager } from '../src/codex/accounts.js';
 import { CodexResponsesProxy } from '../src/codex/responsesProxy.js';
 import { handleResponses } from '../src/openai/responses.js';
@@ -415,4 +416,48 @@ test('a provider balance error can fail over while a downstream key quota error 
     handleAccount: async (node) => { state.req.accountRetry.current = node.id; throw error(429, 'insufficient_quota'); },
     handleUpstream: async () => assert.fail('downstream quota must not be bypassed'),
   }), { code: 'insufficient_quota' });
+});
+
+test('round robin skips accounts at their limit and keeps the remaining nodes in rotation', async () => {
+  const { router } = fixture({ accounts: [account('a'), account('b')] });
+  const full = new Set(['a']);
+  router.accounts.accountBlocked = (id) => (full.has(id) ? { limit: 'per_minute' } : null);
+  const values = [];
+  for (let i = 0; i < 4; i++) values.push(await route(router));
+  assert.deepEqual(values, ['account:b', 'upstream:u', 'account:b', 'upstream:u']);
+  full.clear();
+  const next = new Set();
+  for (let i = 0; i < 3; i++) next.add(await route(router));
+  assert.deepEqual(next, new Set(['account:a', 'account:b', 'upstream:u']));
+});
+
+test('accounts-first with the api_key strategy keeps each key on its bound account and skips full accounts', async () => {
+  const { router, store } = fixture({ accounts: [account('a'), account('b')], settings: { routingMode: 'accounts_first', accountStrategy: 'api_key' } });
+  store.data.apiKeys = [{ id: 'k1' }, { id: 'k2' }];
+  store.save = () => {};
+  const bindings = new KeyBindings(store);
+  const full = new Set();
+  router.accounts.pickForKey = (records, apiKeyId, options) => bindings.pick(apiKeyId, { pool: records, general: store.data.accounts, ...options });
+  router.accounts.accountBlocked = (id) => (full.has(id) ? { limit: 'concurrent' } : null);
+  const routeKey = (apiKeyId) => {
+    const state = request();
+    state.req.apiKeyId = apiKeyId;
+    return router.run({ ...state,
+      handleAccount: async (node) => { state.req.accountRetry.current = node.id; return `${node.type}:${node.id}`; },
+      handleUpstream: async (node) => `${node.type}:${node.id}`,
+    });
+  };
+  const home = { k1: await routeKey('k1'), k2: await routeKey('k2') };
+  assert.deepEqual(new Set(Object.values(home)), new Set(['account:a', 'account:b']), 'two keys spread over two accounts');
+  for (let i = 0; i < 4; i++) {
+    assert.equal(await routeKey('k1'), home.k1);
+    assert.equal(await routeKey('k2'), home.k2);
+  }
+  full.add(home.k1.slice('account:'.length));
+  assert.equal(await routeKey('k1'), home.k2, 'a full bound account lends the request to the other account');
+  assert.equal(bindings.accountOf('k1'), home.k1.slice('account:'.length));
+  full.add(home.k2.slice('account:'.length));
+  assert.equal(await routeKey('k1'), 'upstream:u', 'with every account full, accounts-first moves on to the API');
+  full.clear();
+  assert.equal(await routeKey('k1'), home.k1);
 });

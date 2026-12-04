@@ -1,7 +1,7 @@
 // 管理后台 API：/admin/api/*，需要 Authorization: Bearer <adminToken>。
 
 import { MAX_WEIGHT, STRATEGIES } from '../codex/accountPicker.js';
-import { MAX_QUEUE_LIMIT } from '../codex/accountQueue.js';
+import { MAX_PER_MINUTE_LIMIT, MAX_QUEUE_LIMIT } from '../codex/accountQueue.js';
 import { BACKGROUND_REFRESH_MS, httpError } from '../codex/accounts.js';
 import { sendJson } from '../http.js';
 import { handleChatCompletions } from '../openai/chat.js';
@@ -246,7 +246,7 @@ export async function handleAdmin(req, res, url, body, ctx) {
   }
 
   // PUT /admin/api/settings {defaultModel, webSearch, chatImageGeneration, accountRetry, upstreamFallback, modelFallback, fallbackModels,
-  //                          accountStrategy, autoDisableOnQuota, accountMaxConcurrent, serviceTierMode, userAgentMode}
+  //                          accountStrategy, autoDisableOnQuota, accountMaxConcurrent, accountMaxRequestsPerMinute, serviceTierMode, userAgentMode}
   if (parts[0] === 'settings' && method === 'PUT') {
     const settings = { ...store.data.settings };
     const before = settings.webSearch;
@@ -289,6 +289,13 @@ export async function handleAdmin(req, res, url, body, ctx) {
         throw httpError(400, `并发上限必须是 0–${MAX_QUEUE_LIMIT} 的整数，0 表示不限`, 'invalid_parameter');
       }
       settings.accountMaxConcurrent = n;
+    }
+    if ('accountMaxRequestsPerMinute' in body) {
+      const n = body.accountMaxRequestsPerMinute;
+      if (!Number.isInteger(n) || n < 0 || n > MAX_PER_MINUTE_LIMIT) {
+        throw httpError(400, `每分钟请求上限必须是 0–${MAX_PER_MINUTE_LIMIT} 的整数，0 表示不限`, 'invalid_parameter');
+      }
+      settings.accountMaxRequestsPerMinute = n;
     }
     if ('accountStrategy' in body) {
       if (!STRATEGIES.includes(body.accountStrategy)) throw httpError(400, 'accountStrategy 取值无效');
@@ -401,12 +408,14 @@ function safeDownloadName(value) {
   return name || 'account';
 }
 
-// 本自然月的请求数和 token 数，和额度检查用的是同一个口径
+// 本自然月的请求数和 token 数，和额度检查用的是同一个口径；boundAccountId 是「按 Key 分配」策略下绑定的账号
 function apiKeysWithUsage(store, requestLog) {
   const now = new Date();
   const usage = requestLog.keyUsage(new Date(now.getFullYear(), now.getMonth(), 1).getTime());
+  const bindings = store.data.keyAccountBindings || {};
   return store.data.apiKeys.map(({ hash, ...rest }) => ({
     ...rest,
     monthUsage: usage[rest.id] || { requests: 0, tokens: 0 },
+    boundAccountId: bindings[rest.id]?.accountId ?? null,
   }));
 }

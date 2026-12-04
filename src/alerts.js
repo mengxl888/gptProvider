@@ -337,13 +337,14 @@ export class AlertMonitor {
 }
 
 // 每个账号 / 上游按分钟累计请求数和失败数，只在内存里，保留告警窗口那么长。
-// 下游的问题（请求体错误、内容被安全策略拒绝、下游 Key 额度用完）不算账号或上游的失败，不计入。
+// 下游的问题（请求体错误、内容被安全策略拒绝、下游 Key 额度用完）不算账号或上游的失败，不计入；
+// 网关自己的账号限额拒绝（account_busy，请求根本没发到上游）也不算。
 class AttemptStats {
   #minutes = new Map();
   #lastError = new Map();
 
   record({ id, ok, status, code, message }, now) {
-    if (!id || (!ok && (status === 499 || NO_RETRY_CODES.has(code)))) return;
+    if (!id || (!ok && (status === 499 || code === 'account_busy' || NO_RETRY_CODES.has(code)))) return;
     if (!this.#minutes.has(id)) this.#minutes.set(id, new Map());
     const minute = Math.floor(now / MINUTE);
     const counts = this.#minutes.get(id);

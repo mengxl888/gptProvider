@@ -658,6 +658,13 @@ function inputSummary(body, items) {
   };
 }
 
+// 客户端自报的子 Agent 标记只对管理员明确授权的 Key 生效：这类请求不占账号并发（仍计入每分钟次数）。
+export function subagentLimitExempt(req, body = {}) {
+  if (req?.trustedSubagents !== true) return false;
+  const meta = codexClientMeta(req.headers || {}, body || {});
+  return meta.threadSource === 'subagent' || meta.subagent === 'collab_spawn';
+}
+
 export function codexClientMeta(headers, body) {
   const metadata = body.client_metadata && typeof body.client_metadata === 'object' ? body.client_metadata : {};
   const turn = parseObject(headers['x-codex-turn-metadata']) || parseObject(metadata['x-codex-turn-metadata']) || {};

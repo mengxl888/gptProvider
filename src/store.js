@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { DEFAULT_MAX_CONCURRENT } from './codex/accountQueue.js';
+import { DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_PER_MINUTE } from './codex/accountQueue.js';
 import { DEFAULT_USER_AGENT_MODE, USER_AGENT_MODES } from './codex/clientCompatibility.js';
 import { DEFAULT_SERVICE_TIER_MODE } from './codex/serviceTier.js';
 
@@ -18,7 +18,7 @@ const DEFAULT_SETTINGS = {
   // 模型过载（server_is_overloaded）时依次换用的备用模型，账号不变；请求的模型本身在列表里时跳过它（见 failover.js）
   modelFallback: false,
   fallbackModels: [],
-  // 多账号调用策略：active 只用当前账号；even 平均轮询；weighted 按权重（见 codex/accountPicker.js）
+  // 多账号调用策略：active 只用当前账号；even 平均轮询；weighted 按权重；api_key 按 Key 分配（见 codex/accountPicker.js）
   accountStrategy: 'active',
   // Legacy keeps existing channel behavior until unified routing is enabled.
   routingMode: 'legacy',
@@ -26,8 +26,9 @@ const DEFAULT_SETTINGS = {
   quotaTimeZone: 'Asia/Shanghai',
   // 账号 Codex 额度用满时自动停用（不再分配请求，「当前账号」策略下改用其他账号），额度重置后自动恢复
   autoDisableOnQuota: true,
-  // 账号并发：0 不限；满载时立即走兜底，不排队。
+  // 账号限额（见 codex/accountQueue.js）：并发和每分钟开始的请求数，0 不限；满载时先换有余量的账号，都满了才走兜底，不排队。
   accountMaxConcurrent: DEFAULT_MAX_CONCURRENT,
+  accountMaxRequestsPerMinute: DEFAULT_MAX_PER_MINUTE,
   // Codex 速度档位：client 跟随客户端，fast 强制 Fast，standard 强制标准速度。
   serviceTierMode: DEFAULT_SERVICE_TIER_MODE,
   // 原生 Responses 转发的 User-Agent：always 统一改成官方桌面版 UA，non_codex 只改写非 Codex 客户端（见 codex/clientCompatibility.js）
@@ -38,6 +39,8 @@ const DEFAULT_SETTINGS = {
   pricingReference: {},
 };
 const MAX_IMAGE_RECORDS = 500;
+const LEGACY_DEFAULT_MAX_CONCURRENT = 6;
+const ACCOUNT_LIMITS_VERSION = 2;
 export const CHANNELS = ['codex', 'openai'];
 
 export class Store {
@@ -57,6 +60,12 @@ export class Store {
     data.accounts ||= [];
     data.activeAccountId ??= null;
     data.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
+    // 并发默认值从 6 改为 2：还是旧默认值 6 的安装一并调低，只迁移一次，之后手动改回 6 也会保留。
+    if ((data.accountLimitsVersion || 0) < ACCOUNT_LIMITS_VERSION) {
+      if (data.settings.accountMaxConcurrent === LEGACY_DEFAULT_MAX_CONCURRENT) data.settings.accountMaxConcurrent = DEFAULT_MAX_CONCURRENT;
+      data.accountLimitsVersion = ACCOUNT_LIMITS_VERSION;
+    }
+    data.keyAccountBindings ||= {};
     if (!['client', 'fast', 'standard'].includes(data.settings.serviceTierMode)) {
       data.settings.serviceTierMode = DEFAULT_SERVICE_TIER_MODE;
     }
@@ -99,6 +108,10 @@ export class Store {
     this.data.accounts = this.data.accounts.filter((a) => a.id !== id);
     if (this.data.activeAccountId === id) this.data.activeAccountId = null;
     delete this.data.modelCatalog[id];
+    // 绑在这个账号上的 Key 下次请求时重新分配
+    for (const [keyId, binding] of Object.entries(this.data.keyAccountBindings || {})) {
+      if (binding?.accountId === id) delete this.data.keyAccountBindings[keyId];
+    }
     this.save();
   }
 
@@ -164,6 +177,7 @@ export class Store {
 
   deleteApiKey(id) {
     this.data.apiKeys = this.data.apiKeys.filter((k) => k.id !== id);
+    if (this.data.keyAccountBindings) delete this.data.keyAccountBindings[id];
     this.save();
   }
 
