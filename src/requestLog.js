@@ -658,7 +658,7 @@ class LogEntry {
   failedAttempt(err) {
     const status = err?.status || 500;
     const message = String(err?.message || err);
-    this.log.attempt({ id: this.row.account_id, label: this.row.account_email, ok: false, status, code: err?.code ?? null, message });
+    this.log.attempt({ id: this.row.account_id, label: this.row.account_email, ok: false, status, code: err?.code ?? null, message, retryAfter: err?.retryAfter ?? null });
     const now = Date.now();
     const startedAt = this.attemptStartedAt ?? this.row.ts;
     this.log.settleUsage({ id: this.row.account_id, ok: false, status,
@@ -692,6 +692,7 @@ class LogEntry {
       delete this.diagnostics.upstream;
     }
     this.row.status = 'success';
+    this.lastRetryAfter = null;
     // 账号也清掉：下一次尝试还没选到账号就失败时，不能记到上一个账号头上
     for (const key of ['account_id', 'account_email', 'http_status', 'error_code', 'error_message', 'resolved_model',
       'input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'images', 'service_tier', 'first_token_ms']) {
@@ -708,6 +709,7 @@ class LogEntry {
     this.row.http_status = err?.status || 500;
     this.row.error_code = err?.code ? String(err.code) : null;
     this.row.error_message = String(err?.message || err).slice(0, 2000);
+    this.lastRetryAfter = err?.retryAfter ?? null;
   }
 
   end(res) {
@@ -720,7 +722,7 @@ class LogEntry {
       aborted: r.status === 'aborted', row: { ...r, ts: this.attemptStartedAt ?? r.ts },
       attemptId: `${r.id}:${this.attempts.length}` });
     if (r.status !== 'aborted') {
-      this.log.attempt({ id: r.account_id, label: r.account_email, ok: r.status === 'success', status: r.http_status, code: r.error_code, message: r.error_message });
+      this.log.attempt({ id: r.account_id, label: r.account_email, ok: r.status === 'success', status: r.http_status, code: r.error_code, message: r.error_message, retryAfter: this.lastRetryAfter ?? null });
     }
     if (Object.keys(this.diagnostics).length) r.detail = serializeDetail(this.diagnostics);
     // 中断的请求同时打一行到标准输出，方便用 docker logs 收集

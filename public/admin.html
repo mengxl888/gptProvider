@@ -120,9 +120,11 @@ svg.i { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none;
 .badge.warn { background: var(--warn-soft); color: var(--warn); }
 .badge.danger { background: var(--danger-soft); color: var(--danger); }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.chip { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 12px;
-  border: 1px solid var(--border); color: var(--text-2); background: var(--surface); }
+.chip { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 12px;
+  border: 1px solid var(--border); color: var(--text-2); background: var(--surface); white-space: nowrap; }
 .chip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.chip.ok { border-color: color-mix(in srgb, var(--success) 45%, var(--border)); color: var(--success); background: var(--success-soft); }
+.chip.danger { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); color: var(--danger); background: var(--danger-soft); }
 
 .progress { height: 6px; background: var(--surface-3); border-radius: 999px; overflow: hidden; }
 .progress > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .4s; }
@@ -294,10 +296,44 @@ details.notes-box summary { cursor: pointer; color: var(--accent); }
 .account-grid { grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); }
 .account-top .title { font-weight: 650; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
 .provider { height: 26px; padding: 0 12px; font-size: 13px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-weight: 600; flex: none; }
-.ident { padding: 0 20px 14px; font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ident { padding: 0 20px 10px; font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.proxy-bar { margin: 0 20px 14px; padding: 8px 11px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; cursor: pointer; transition: border-color .12s, background .12s; }
+.proxy-bar:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2)); }
+.proxy-bar .proxy-edit { margin-left: auto; color: var(--accent); font-weight: 550; font-size: 12px; }
 .account-section { padding: 0 20px 16px; }
-.account-card { display: flex; flex-direction: column; }
+.account-card { display: flex; flex-direction: column; transition: border-color .12s, box-shadow .12s; }
+.account-card.clickable { cursor: pointer; }
+.account-card.clickable:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); }
 .account-card.active { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); box-shadow: 0 0 0 3px var(--accent-soft); }
+.acc-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 14px; }
+.acc-pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.acc-pill { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 12.5px; font-weight: 550; cursor: pointer; transition: all .12s; }
+.acc-pill:hover { border-color: var(--border-strong); color: var(--text); }
+.acc-pill.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.acc-pill .n { font-size: 11.5px; opacity: .85; font-variant-numeric: tabular-nums; }
+.acc-tools-right { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.acc-search-wrap { position: relative; min-width: 220px; }
+.acc-search-wrap svg.i { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--muted); width: 14px; height: 14px; pointer-events: none; }
+.acc-search-wrap .input { height: 32px; padding-left: 30px; font-size: 12.5px; }
+.acc-sort { width: auto; min-width: 144px; height: 32px; font-size: 12.5px; }
+.acc-compact-table th, .acc-compact-table td { padding: 10px 12px; font-size: 12.5px; }
+.acc-compact-table th:first-child, .acc-compact-table td:first-child { padding-left: 18px; }
+.acc-compact-table th:last-child, .acc-compact-table td:last-child { padding-right: 16px; }
+.acc-compact-table tr.acc-row { cursor: pointer; transition: background .1s; }
+.acc-compact-table tr.acc-row.disabled { opacity: .62; }
+.acc-compact-table tr.acc-row.active td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.acc-compact-who { display: flex; flex-direction: column; gap: 2px; min-width: 170px; max-width: 250px; }
+.acc-compact-who .main-line { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text); }
+.acc-compact-who .main-line .em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-compact-who .sub-line { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-mini-quota { min-width: 124px; max-width: 160px; display: flex; flex-direction: column; gap: 4px; }
+.acc-mini-quota .top { display: flex; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--text-2); }
+.proxy-input-row { display: grid; grid-template-columns: 148px minmax(0, 1fr); gap: 8px; }
+.proxy-probe-box { padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2); font-size: 12.5px; line-height: 1.55; }
+.proxy-probe-box.ok { border-color: color-mix(in srgb, var(--success) 45%, var(--border)); background: var(--success-soft); }
+.proxy-probe-box.err { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: var(--danger-soft); color: var(--danger); }
+.key-bind-box { padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
+dialog.dlg-wide { width: min(580px, calc(100vw - 32px)); }
 .account-top { display: flex; gap: 10px; align-items: center; padding: 18px 20px 6px; }
 .account-top .who { min-width: 0; flex: 1; }
 .account-top .name { font-weight: 620; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -587,7 +623,7 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
     <!-- ---------- 账号 ---------- -->
     <section data-view="accounts" hidden>
       <div class="page-head">
-        <div><h1>账号</h1><p>添加 ChatGPT 账号。下面的策略用于账号内部调度；账号与 API 上游混合调度请到 <a href="#routing">路由调度</a> 配置</p></div>
+        <div><h1>账号</h1><p>点击任意账号即可配置专属代理 IP（一账号一 IP，支持 SOCKS5 / HTTP / HTTPS）。大规模账号池建议开启「精简模式」与「按 Key 分配」</p></div>
         <div class="actions">
           <div class="window-filter"><div class="segmented window-switch"></div><div class="window-caption"></div></div>
           <button class="btn" data-action="import-account" title="导入包含登录凭据的账号 JSON"><svg class="i" data-icon="upload"></svg>导入 JSON</button>
@@ -595,18 +631,47 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
         </div>
       </div>
       <input id="account-import-file" type="file" accept=".json,application/json" hidden>
-      <div class="card" style="margin-bottom:16px">
+      <div class="card" style="margin-bottom:14px">
         <div class="setting">
           <div class="desc"><b>调用策略</b><span id="strategy-desc"></span></div>
           <div class="control"><div class="segmented" id="set-strategy">
             <button data-v="active">当前账号</button><button data-v="even">平均轮询</button><button data-v="weighted">按权重</button><button data-v="api_key">按 Key 分配</button></div></div>
         </div>
         <div class="setting">
-          <div class="desc"><b>额度用完自动停用</b><span>账号的 Codex 额度用满时自动停用、不再分配请求（「当前账号」策略下改用其他可用账号），额度重置后自动恢复。关闭时额度用满的账号只在轮询中暂时跳过，没有别的账号时仍会用它。账号卡片底部的暂停按钮可以手动停用 / 启用。</span></div>
+          <div class="desc"><b>异常时自动切换其他空闲账号</b><span>当请求在首包输出前遇到代理异常、上游 429 限流、503 过载或鉴权波动时，自动将该账号短时冷却避让，并优先匹配其他完全空闲且健康的账号重试（与「设置 → 失败时换账号重试」同步）。</span></div>
+          <div class="control"><label class="switch"><input type="checkbox" id="set-acc-page-retry"><span></span></label></div>
+        </div>
+        <div class="setting">
+          <div class="desc"><b>额度用完自动停用</b><span>账号的 Codex 额度用满时自动停用、不再分配请求（「当前账号」策略下改用其他可用账号），额度重置后自动恢复。关闭时额度用满的账号只在轮询中暂时跳过，没有别的账号时仍会用它。</span></div>
           <div class="control"><label class="switch"><input type="checkbox" id="set-auto-disable"><span></span></label></div>
         </div>
         <div class="setting">
-          <div class="desc"><b>账号限额</b><span>每个账号最多同时处理<input class="input inline-num" type="number" min="0" max="100" step="1" id="set-max-concurrent" aria-label="并发上限">路（默认 2），任意 1 分钟内最多开始<input class="input inline-num" type="number" min="0" max="1000" step="1" id="set-max-per-minute" aria-label="每分钟请求上限">次请求（默认 30），填 0 表示不限。选账号时先跳过已满的账号，会话和 Key 只是临时借用下一个账号；所有账号都满了才走已启用的失败兜底，没有可用兜底则返回繁忙（附 Retry-After），不排队。</span></div>
+          <div class="desc"><b>账号限额</b><span>每个账号最多同时处理<input class="input inline-num" type="number" min="0" max="100" step="1" id="set-max-concurrent" aria-label="并发上限">路（默认 2），任意 1 分钟内最多开始<input class="input inline-num" type="number" min="0" max="1000" step="1" id="set-max-per-minute" aria-label="每分钟请求上限">次请求（默认 30），填 0 表示不限。选账号时优先匹配空闲账号，已满或冷却中的账号自动避让，活跃多轮长会话保持粘性以保住提示词缓存。</span></div>
+        </div>
+      </div>
+      <div class="card acc-toolbar" id="acc-toolbar">
+        <div class="acc-pills" id="acc-filter-pills"></div>
+        <div class="acc-tools-right">
+          <div class="acc-search-wrap"><svg class="i" data-icon="search"></svg><input id="acc-search" class="input" placeholder="搜索邮箱、备注、代理 IP、绑定 Key…" autocomplete="off"></div>
+          <select id="acc-sort" class="select acc-sort" aria-label="账号排序">
+            <option value="default">默认排序</option>
+            <option value="idle_first">空闲优先</option>
+            <option value="quota_asc">剩余额度优先</option>
+            <option value="quota_desc">已用额度从高到低</option>
+            <option value="requests_desc">请求量从多到少</option>
+          </select>
+          <div class="segmented" id="acc-view-mode" title="切换精简表格模式或详细卡片模式">
+            <button type="button" data-view-mode="compact"><svg class="i" data-icon="list" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px"></svg>精简模式</button>
+            <button type="button" data-view-mode="cards"><svg class="i" data-icon="grid" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px"></svg>详细卡片</button>
+          </div>
+        </div>
+      </div>
+      <div class="card" id="account-compact-card" hidden>
+        <div class="table-wrap">
+          <table class="acc-compact-table">
+            <thead><tr><th>账号 / 备注</th><th>状态 / 实时负载</th><th>专属代理 IP / 出口</th><th>Codex 主额度</th><th>分流 / 绑定 Key</th><th>近期请求与缓存</th><th style="text-align:right">操作</th></tr></thead>
+            <tbody id="account-compact-rows"></tbody>
+          </table>
         </div>
       </div>
       <div class="grid account-grid" id="account-grid"></div>
@@ -965,12 +1030,86 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
   </form>
 </dialog>
 
+<!-- ================= 账号配置与专属代理 IP ================= -->
+<dialog id="account-dialog" class="dlg-wide">
+  <div class="dlg-head">
+    <div style="min-width:0">
+      <h3 id="acc-cfg-title">账号配置与代理 IP</h3>
+      <div class="small text-2" id="acc-cfg-sub" style="margin-top:2px"></div>
+    </div>
+    <button type="button" class="btn ghost sm icon" data-close-acc-cfg><svg class="i" data-icon="x"></svg></button>
+  </div>
+  <div class="dlg-body stack" style="gap:14px" id="acc-cfg-form">
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) 120px auto;gap:10px;align-items:end">
+      <div class="field"><label for="acc-cfg-label">备注名</label><input id="acc-cfg-label" class="input" placeholder="例如：美区 Pro-01"></div>
+      <div class="field"><label for="acc-cfg-weight">分流权重 (0–100)</label><input id="acc-cfg-weight" class="input num" type="number" min="0" max="100" step="1"></div>
+      <div class="field" style="padding-bottom:6px"><label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer"><span class="small">启用账号</span><span class="switch"><input type="checkbox" id="acc-cfg-enabled"><span></span></span></label></div>
+    </div>
+
+    <div class="field">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <label for="acc-cfg-proxy" style="margin:0">专属代理 IP（一账号一 IP）</label>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="btn sm ghost" id="acc-cfg-clear-proxy">改回直连</button>
+          <button type="button" class="btn sm" id="acc-cfg-test-proxy"><svg class="i" data-icon="globe"></svg>测试代理 & 查出口 IP</button>
+        </div>
+      </div>
+      <div class="proxy-input-row">
+        <select id="acc-cfg-proto" class="select" aria-label="默认代理协议">
+          <option value="socks5">SOCKS5（推荐）</option>
+          <option value="socks5h">SOCKS5h</option>
+          <option value="http">HTTP 代理</option>
+          <option value="https">HTTPS 代理</option>
+          <option value="socks4">SOCKS4 / 4a</option>
+        </select>
+        <input id="acc-cfg-proxy" class="input mono" autocomplete="off" spellcheck="false" placeholder="ip:port:user:pass 或 socks5://user:pass@ip:port（留空直连）">
+      </div>
+      <div class="small muted" style="margin-top:6px">支持 <code>socks5://user:pass@1.2.3.4:1080</code>、<code>http://1.2.3.4:8080</code>、<code>1.2.3.4:1080</code> 或代理商四段式 <code>1.2.3.4:1080:user:pass</code>。保存后该账号的 WebSocket v2、HTTP SSE 与官方 <code>codex</code> 进程全部经此代理出站，不泄漏宿主机真实 IP。</div>
+      <div id="acc-cfg-probe-box" class="proxy-probe-box" style="margin-top:8px" hidden></div>
+    </div>
+
+    <div class="field">
+      <label style="margin-bottom:6px">绑定的下游 API Key（尽量固定一 Key 一号以提升缓存命中）</label>
+      <div class="key-bind-box">
+        <div id="acc-cfg-bound-keys" class="chips"></div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="acc-cfg-bind-key-select" class="select" style="height:32px;font-size:12.5px"></select>
+          <button type="button" class="btn sm" id="acc-cfg-bind-key-btn">固定到此账号</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" class="btn" id="acc-cfg-activate" style="margin-right:auto" hidden><svg class="i" data-icon="zap"></svg><span id="acc-cfg-activate-text">设为默认</span></button>
+    <button type="button" class="btn" data-close-acc-cfg>取消</button>
+    <button type="button" class="btn primary" id="acc-cfg-save">保存配置</button>
+  </div>
+</dialog>
+
 <!-- ================= 添加账号 / 登录 ================= -->
-<dialog id="login-dialog">
+<dialog id="login-dialog" class="dlg-wide">
   <div class="dlg-head"><h3 id="login-title">添加账号</h3><button class="btn ghost sm icon" data-close-login><svg class="i" data-icon="x"></svg></button></div>
   <div class="dlg-body">
     <div id="login-step-form" class="stack" style="gap:14px">
-      <div class="field" id="login-label-field"><label>备注名</label><input id="login-label" class="input" placeholder="例如：个人 Plus"></div>
+      <div class="field" id="login-label-field"><label>备注名</label><input id="login-label" class="input" placeholder="例如：美区 Plus-01"></div>
+      <div class="field" id="login-proxy-field">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <label for="login-proxy" style="margin:0">专属代理 IP（可选，填写后从登录阶段即走该代理 IP）</label>
+          <button type="button" class="btn sm ghost" id="login-proxy-test"><svg class="i" data-icon="globe"></svg>测试代理</button>
+        </div>
+        <div class="proxy-input-row">
+          <select id="login-proxy-proto" class="select" aria-label="代理协议">
+            <option value="socks5">SOCKS5（推荐）</option>
+            <option value="socks5h">SOCKS5h</option>
+            <option value="http">HTTP 代理</option>
+            <option value="https">HTTPS 代理</option>
+            <option value="socks4">SOCKS4 / 4a</option>
+          </select>
+          <input id="login-proxy" class="input mono" autocomplete="off" spellcheck="false" placeholder="例如 1.2.3.4:1080:user:pass（也可添加后点击账号配置）">
+        </div>
+        <div id="login-proxy-msg" class="small muted" style="margin-top:5px" hidden></div>
+      </div>
+      <div id="login-relogin-proxy-note" class="small text-2" hidden></div>
       <div>
         <div class="label">登录方式</div>
         <div class="option-grid" id="login-methods">
@@ -1049,9 +1188,16 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
           <div class="ico"><svg class="i" data-icon="users"></svg></div><b>账号 / 混合池</b><span>按「路由调度」设置使用 ChatGPT 账号或 API 上游，支持账号优先、API 优先、统一轮询和加权轮询</span></label>
       </div>
     </div>
-    <div id="key-subagent-setting" hidden>
-      <label><input id="key-trusted-subagents" type="checkbox"> 子 Agent 不计入账号并发</label>
-      <div class="small muted">仅用于你信任的客户端。开启后，此 Key 自报为子 Agent 的 Responses 请求不占网关的并发位置；每分钟请求上限照样计算，避免触发账号限流。</div>
+    <div id="key-subagent-setting" class="stack" style="gap:12px" hidden>
+      <div class="field">
+        <label for="key-bound-account">绑定专属 Codex 账号</label>
+        <select id="key-bound-account" class="select"></select>
+        <div class="small muted" style="margin-top:5px">固定到一个账号可最大化提示词缓存命中；当该账号并发满或触发冷却时，网关会自动临时借用其他空闲账号。</div>
+      </div>
+      <div>
+        <label><input id="key-trusted-subagents" type="checkbox"> 子 Agent 不计入账号并发</label>
+        <div class="small muted">仅用于你信任的客户端。开启后，此 Key 自报为子 Agent 的 Responses 请求不占网关的并发位置；每分钟请求上限照样计算，避免触发账号限流。</div>
+      </div>
     </div>
     <div class="field"><label>每月 Token 上限</label><input id="key-limit" class="input" type="number" min="0" step="1" placeholder="留空表示不限">
       <div class="small muted" style="margin-top:5px">按调用日志统计本自然月的输入 + 输出 token，到了上限返回 429，下月 1 日恢复</div></div>
@@ -1126,6 +1272,10 @@ const ICONS = {
   pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
   play: '<path d="m6 3 14 9-14 9z"/>',
   bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
 };
 const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICONS[name] || ''}</svg>`;
 function hydrateIcons(root = document) {
@@ -1160,6 +1310,12 @@ const S = { token: readToken(), state: null, page: 'overview', models: null, ima
   chat: { messages: [], abort: null }, attachments: [], codeTab: 'curl', lightbox: null, generating: false,
   window: WINDOWS.some(([v]) => v === readPref('window')) && (readPref('window') !== 'custom' || savedCustomRange) ? readPref('window') : '24h',
   customRange: savedCustomRange, stats: null,
+  accUi: {
+    view: ['compact', 'cards'].includes(readPref('acc-view')) ? readPref('acc-view') : 'auto',
+    filter: 'all',
+    search: '',
+    sort: 'default',
+  },
   logs: { total: 0, data: [], offset: 0, filters: {}, open: null, loadedAt: 0 } };
 const pricingEditor = { rows: null, overrides: {}, removed: new Set(), dirty: false, loading: false, saving: false, syncing: false, autoSaving: false, syncMessage: '', syncFailed: false, failedSyncedAt: null };
 
@@ -1339,10 +1495,18 @@ async function refreshState() {
 
 // 自动刷新：页面可见时每 20 秒拉一次状态（账号额度、模型目录更新时间都在里面）
 setInterval(() => {
-  if (document.visibilityState !== 'visible' || $('app').hidden || $('login-dialog').open || $('alert-dialog').open) return;
+  if (document.visibilityState !== 'visible' || $('app').hidden || $('login-dialog').open || $('alert-dialog').open || $('account-dialog').open || $('key-dialog').open || $('upstream-dialog').open) return;
   refreshState().catch(() => {});
 }, 20000);
 setInterval(() => { if (S.page === 'models' && S.models) $('models-updated').textContent = modelsNote(); }, 30000);
+
+function effectiveAccountView() {
+  if (S.accUi.view === 'compact' || S.accUi.view === 'cards') return S.accUi.view;
+  return (S.state?.accounts?.length || 0) >= 4 ? 'compact' : 'cards';
+}
+function syncMainWidth() {
+  document.querySelector('.main').classList.toggle('wide', S.page === 'logs' || (S.page === 'accounts' && effectiveAccountView() === 'compact'));
+}
 
 // ============ 路由 ============
 const TITLES = { overview: '概览', accounts: '账号', upstreams: 'API 上游', routing: '路由调度', logs: '日志', alerts: '告警', models: '模型', pricing: '模型定价', images: '生图', playground: '调试台', keys: 'API Key', settings: '设置' };
@@ -1352,8 +1516,8 @@ function route() {
   S.page = TITLES[page] ? page : 'overview';
   document.querySelectorAll('[data-view]').forEach((el) => { el.hidden = el.dataset.view !== S.page; });
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === S.page));
-  // 日志表格列多，占满整个宽度，错误信息才显示得开
-  document.querySelector('.main').classList.toggle('wide', S.page === 'logs');
+  // 日志表格和精简账号表列多，占满整个宽度方便查看
+  syncMainWidth();
   renderInstance();
   ({ overview: renderOverview, accounts: renderAccounts, upstreams: renderUpstreams, logs: renderLogsPage, alerts: renderAlerts, models: renderModels, images: loadImages,
      playground: renderPlayground, keys: renderKeys, pricing: renderPricing, routing: renderRouting, settings: renderSettings })[S.page]();
@@ -1909,13 +2073,146 @@ function limitBuckets(a) {
 }
 
 const STRATEGY_DESC = {
-  active: '所有请求都走「当前使用」的账号，切换账号要手动「设为当前」。',
-  even: '可用的账号轮流分摊请求；权重为 0 的账号不参与。同一个会话（Codex CLI 等带会话标识的客户端）固定用同一个账号，保住提示词缓存，所以按会话分摊，会话少或长短不一时各账号的请求数会有差距。',
-  weighted: '按权重分配：权重越高分到的请求越多，比例等于权重之比，点账号上的「权重」修改；权重为 0 不参与。同一个会话固定用同一个账号。',
-  api_key: '每个 API Key 固定用一个账号，这个 Key 的所有请求都走它，不在账号间来回切换；新 Key 分给绑定 Key 最少的账号（按权重折算，权重相同就是平均分）。绑定的账号停用、额度用完或登录失效时改绑到其他账号；只是限额满了时临时借用别的账号，不改绑定。Key 空闲 1 小时以上再来请求时，若别的账号明显更空才会挪过去。',
+  active: '所有请求都走「当前使用」的账号；当前账号繁忙、冷却或不可用时自动临时借用其他空闲账号。',
+  even: '可用的账号轮流分摊请求（优先匹配当前空闲账号）；权重为 0 的账号不参与。同一个活跃会话固定在同一账号以保住提示词缓存。',
+  weighted: '按权重比例分配（优先匹配当前空闲账号）：权重越高分到的请求越多，点击账号可修改权重；权重为 0 不参与。同一个活跃会话固定在同一账号。',
+  api_key: '一 Key 绑定一号（推荐）：每个 API Key 固定绑定一个主账号（也支持手动指定），最大化提示词缓存命中并复用持久 WebSocket 连接。当绑定账号并发已满、触发 429/代理冷却或临时不可用时，优先匹配其他完全空闲且健康的账号；进行中的多轮长会话保持粘性不中途跳号，新会话在主账号恢复后自动回到主账号。',
 };
 // 与服务端 accountPicker.js 一致：没写权重按 1；轮询只在能接请求（已登录、没停用）、权重大于 0 的账号之间分配
 const accountWeight = (a) => (Number.isInteger(a.weight) ? a.weight : 1);
+const COOLDOWN_REASON = { rate_limit: '429 限流避让', proxy_error: '代理异常冷却', auth_error: '鉴权波动冷却', overloaded: '上游过载避让', transport_error: '连接异常冷却' };
+const isAccountCooling = (a, now = Date.now()) => Boolean(a?.coolingUntil && a.coolingUntil > now);
+const accountInflight = (a) => (a?.queue?.active || 0) + (a?.queue?.subagentActive || 0);
+const isAccountIdleUsable = (a, now = Date.now()) => Boolean(a?.usable && accountWeight(a) > 0 && !isAccountCooling(a, now) && !a.limited && accountInflight(a) === 0);
+
+function primaryQuotaBucket(a) {
+  const snap = a?.rateLimitsByLimitId?.codex || a?.rateLimits;
+  const list = [snap?.primary, snap?.secondary].filter((w) => w && Number.isFinite(w.usedPercent));
+  if (!list.length) return null;
+  return list.reduce((top, w) => (!top || w.usedPercent > top.usedPercent ? w : top), null);
+}
+
+function cooldownChip(a, now = Date.now()) {
+  if (!isAccountCooling(a, now)) return '';
+  const leftSec = Math.max(1, Math.ceil((a.coolingUntil - now) / 1000));
+  const reason = COOLDOWN_REASON[a.cooldownReason] || '异常冷却';
+  return `<span class="chip warn" style="flex:none" title="${esc(`${reason}，约 ${leftSec} 秒后自动恢复（请求成功或修改代理后立即解除）`)}">${esc(reason)} · ${leftSec}s</span>`;
+}
+
+function proxyCheckNote(check) {
+  if (!check) return '';
+  if (check.ok) {
+    const exit = [check.ip, check.loc ? `(${check.loc})` : '', check.latencyMs != null ? `${check.latencyMs}ms` : ''].filter(Boolean).join(' ');
+    return exit ? `出口 ${exit}` : '连通正常';
+  }
+  return `检测失败：${check.error || '无法连接'}`;
+}
+
+function accountProxyBarHtml(a) {
+  const p = a.proxy;
+  const chk = a.proxyCheck;
+  if (!p) {
+    return `<div class="proxy-bar" data-acc="config" data-id="${esc(a.id)}" title="点击为此账号配置专属 SOCKS5 / HTTP / HTTPS 代理 IP">
+      ${icon('globe')}<span class="chip warn">本机直连 · 未配代理 IP</span>
+      <span class="proxy-edit">点击配置代理 →</span>
+    </div>`;
+  }
+  const chkBadge = chk
+    ? (chk.ok
+      ? `<span class="chip ok" title="${esc(`最近检测：${fmtTime(chk.checkedAt)}${chk.colo ? ` · 节点 ${chk.colo}` : ''}`)}">${esc(proxyCheckNote(chk))}</span>`
+      : `<span class="chip danger" title="${esc(chk.error || '代理检测失败')}">检测失败</span>`)
+    : '<span class="small muted">未测出口</span>';
+  return `<div class="proxy-bar" data-acc="config" data-id="${esc(a.id)}" title="点击修改或测试此账号的专属代理 IP">
+    ${icon('globe')}<span class="chip on mono">${esc(p.masked || p.short)}</span>${chkBadge}
+    <span class="proxy-edit">配置 / 测速</span>
+  </div>`;
+}
+
+function compactProxyCell(a) {
+  const p = a.proxy, chk = a.proxyCheck;
+  if (!p) return `<span class="chip warn" title="当前使用宿主机直连，点击配置专属代理 IP">${icon('globe')}直连 · 点击配代理</span>`;
+  const sub = chk
+    ? (chk.ok
+      ? `<div class="small text-2" style="margin-top:3px">${esc(proxyCheckNote(chk))}</div>`
+      : `<div class="small" style="color:var(--danger);margin-top:3px" title="${esc(chk.error || '')}">检测失败 · 点击排查</div>`)
+    : '<div class="small muted" style="margin-top:3px">点击可测出口 IP</div>';
+  return `<div><span class="chip on mono">${esc(p.short)}</span>${p.hasAuth ? ' <span class="chip" title="已配置代理账号密码">认证</span>' : ''}${sub}</div>`;
+}
+
+function compactRuntimeCell(a, settings, now = Date.now()) {
+  if (a.enabled === false) return '<span class="badge"><span class="dot"></span>已停用</span>';
+  if (a.status !== 'ready') return statusBadge(a.status);
+  if (a.quotaPaused) return '<span class="badge warn"><span class="dot"></span>额度用满·暂停</span>';
+  const q = a.queue || { active: 0, subagentActive: 0, recent: 0 };
+  const maxC = settings.accountMaxConcurrent;
+  const maxM = settings.accountMaxRequestsPerMinute;
+  const inflight = accountInflight(a);
+  const cool = cooldownChip(a, now);
+  const mainBadge = cool
+    ? cool
+    : a.limited === 'concurrent'
+    ? `<span class="badge warn"><span class="dot"></span>并发已满 ${q.active}${maxC ? `/${maxC}` : ''}</span>`
+    : a.limited === 'per_minute'
+    ? `<span class="badge warn"><span class="dot"></span>每分钟已满 ${q.recent || 0}${maxM ? `/${maxM}` : ''}</span>`
+    : inflight > 0
+    ? `<span class="badge accent"><span class="dot"></span>使用中 ${q.active}${maxC ? `/${maxC}` : ''}${q.subagentActive ? `+${q.subagentActive}` : ''}</span>`
+    : '<span class="badge success"><span class="dot"></span>空闲可用</span>';
+  const sub = (inflight > 0 || q.recent > 0)
+    ? `<div class="small muted num" style="margin-top:3px">并发 ${q.active}${maxC ? `/${maxC}` : ''} · 1m ${q.recent || 0}${maxM ? `/${maxM}` : ''}</div>`
+    : accountWeight(a) === 0 ? '<div class="small muted" style="margin-top:3px">权重 0（不参与分流）</div>' : '';
+  return `<div>${mainBadge}${sub}</div>`;
+}
+
+function accountMatchesFilter(a, filter, now = Date.now()) {
+  if (filter === 'idle') return isAccountIdleUsable(a, now);
+  if (filter === 'busy') return accountInflight(a) > 0;
+  if (filter === 'cooling') return isAccountCooling(a, now) || Boolean(a.limited) || Boolean(a.quotaPaused);
+  if (filter === 'no_proxy') return !a.proxy;
+  if (filter === 'problem') return a.enabled === false || a.status !== 'ready' || a.proxyCheck?.ok === false;
+  return true;
+}
+
+function accountMatchesSearch(a, st, q) {
+  if (!q) return true;
+  const keys = boundKeys(st, a.id);
+  const hay = [
+    a.id, a.label, a.email, a.planType,
+    a.proxy?.short, a.proxy?.masked, a.proxy?.host,
+    a.proxyCheck?.ip, a.proxyCheck?.loc, a.proxyCheck?.colo,
+    ...keys.map((k) => k.name),
+  ].filter(Boolean).join(' ').toLowerCase();
+  return hay.includes(q);
+}
+
+function sortAccountsList(list, st, sortKey, now = Date.now()) {
+  if (sortKey === 'default') return list;
+  const copy = [...list];
+  const reqCount = (a) => {
+    const s = S.stats?.accounts?.[a.id]?.actual || S.stats?.accounts?.[a.id];
+    return (s?.success || 0) + (s?.failure || 0);
+  };
+  const usedPct = (a) => primaryQuotaBucket(a)?.usedPercent ?? -1;
+  copy.sort((a, b) => {
+    if (sortKey === 'idle_first') {
+      const rank = (x) => (isAccountIdleUsable(x, now) ? 0 : x.usable && !isAccountCooling(x, now) ? 1 : x.usable ? 2 : 3);
+      const diff = rank(a) - rank(b);
+      if (diff) return diff;
+      const infDiff = accountInflight(a) - accountInflight(b);
+      if (infDiff) return infDiff;
+      return (usedPct(a) < 0 ? 0 : usedPct(a)) - (usedPct(b) < 0 ? 0 : usedPct(b));
+    }
+    if (sortKey === 'quota_asc') {
+      const pa = usedPct(a) < 0 ? 999 : usedPct(a);
+      const pb = usedPct(b) < 0 ? 999 : usedPct(b);
+      return pa - pb;
+    }
+    if (sortKey === 'quota_desc') return usedPct(b) - usedPct(a);
+    if (sortKey === 'requests_desc') return reqCount(b) - reqCount(a);
+    return 0;
+  });
+  return copy;
+}
+
 function accountShares(st) {
   const strategy = st.settings.accountStrategy || 'active';
   if (strategy === 'active' || strategy === 'api_key') return null;
@@ -1923,7 +2220,7 @@ function accountShares(st) {
   const total = pool.reduce((sum, a) => sum + (strategy === 'weighted' ? accountWeight(a) : 1), 0);
   return Object.fromEntries(pool.map((a) => [a.id, (strategy === 'weighted' ? accountWeight(a) : 1) / total]));
 }
-// 「按 Key 分配」：每个账号绑定了哪些 Codex Key
+// 每个账号当前绑定了哪些 Codex Key（含自动绑定与手动固定）
 function boundKeys(st, accountId) {
   return st.apiKeys.filter((k) => k.channel !== 'openai' && k.boundAccountId === accountId);
 }
@@ -2025,90 +2322,203 @@ function fastBenchPanel(a) {
 
 function renderAccounts() {
   const st = S.state;
+  const now = Date.now();
   const strategy = st.settings.accountStrategy || 'active';
   const rotating = strategy !== 'active';
   const mixedRotating = ['round_robin', 'weighted'].includes(st.settings.routingMode);
+  const viewMode = effectiveAccountView();
+  syncMainWidth();
+
   document.querySelectorAll('#set-strategy button').forEach((b) => b.classList.toggle('on', b.dataset.v === strategy));
   $('strategy-desc').textContent = `${STRATEGY_DESC[strategy]}${rotating
     ? `停用的账号不参与；${st.settings.autoDisableOnQuota ? '' : '额度用满的账号在还有其他账号可用时暂时跳过；'}没有可轮询的账号时用「默认」账号。`
-    : '当前账号停用、额度用完自动停用或登录失效时，请求改用其他可用账号。'}`;
+    : '当前账号停用、冷却、额度用完自动停用或登录失效时，请求自动借用其他空闲可用账号。'}`;
+  $('set-acc-page-retry').checked = Boolean(st.settings.accountRetry);
   $('set-auto-disable').checked = Boolean(st.settings.autoDisableOnQuota);
   const concurrentInput = $('set-max-concurrent');
   if (document.activeElement !== concurrentInput) concurrentInput.value = st.settings.accountMaxConcurrent ?? 0;
   const perMinuteInput = $('set-max-per-minute');
   if (document.activeElement !== perMinuteInput) perMinuteInput.value = st.settings.accountMaxRequestsPerMinute ?? 0;
+
+  // 状态统计胶囊 + 搜索 + 排序 + 视图切换
+  const filterDefs = [
+    ['all', '全部'],
+    ['idle', '空闲可用'],
+    ['busy', '使用中'],
+    ['cooling', '冷却 / 满载'],
+    ['no_proxy', '未配代理'],
+    ['problem', '停用 / 异常'],
+  ];
+  $('acc-filter-pills').innerHTML = filterDefs.map(([key, label]) => {
+    const cnt = st.accounts.filter((a) => accountMatchesFilter(a, key, now)).length;
+    return `<button type="button" class="acc-pill ${S.accUi.filter === key ? 'on' : ''}" data-acc-filter="${key}">${esc(label)}<span class="n">${cnt}</span></button>`;
+  }).join('');
+  if (document.activeElement !== $('acc-search')) $('acc-search').value = S.accUi.search;
+  if (document.activeElement !== $('acc-sort')) $('acc-sort').value = S.accUi.sort;
+  document.querySelectorAll('#acc-view-mode button').forEach((b) => b.classList.toggle('on', b.dataset.viewMode === viewMode));
+
+  const q = S.accUi.search.trim().toLowerCase();
+  const visibleAccounts = sortAccountsList(
+    st.accounts.filter((a) => accountMatchesFilter(a, S.accUi.filter, now) && accountMatchesSearch(a, st, q)),
+    st,
+    S.accUi.sort,
+    now,
+  );
   const shares = accountShares(st);
-  const cards = st.accounts.map((a) => {
-    const quotaBusy = quotaResetBusy.has(a.id);
-    const active = a.id === st.activeAccountId;
-    const limits = limitBuckets(a);
-    const ident = `codex-${a.id}-${a.email || 'unknown'}-${a.planType || 'unknown'}`;
-    const weight = accountWeight(a);
-    const share = shares?.[a.id];
-    const keys = strategy === 'api_key' ? boundKeys(st, a.id) : [];
-    const weightChip = mixedRotating
-      ? `<button class="chip ${weight > 0 ? 'on' : ''}" style="flex:none;cursor:pointer" data-acc="weight" data-id="${a.id}" title="修改统一混合池中的节点权重">${weight === 0 ? '不参与调度' : `池权重 ${weight}`}</button>`
-      : strategy === 'api_key'
-      ? `<button class="chip ${keys.length ? 'on' : ''}" style="flex:none;cursor:pointer" data-acc="weight" data-id="${a.id}" title="${esc(keys.length ? `绑定的 Key：${keys.map((k) => k.name).join('、')}` : '还没有 Key 绑定到这个账号')}&#10;权重 ${weight}，点击修改；新 Key 按权重比例分配，权重 0 不参与">${
-        weight === 0 ? '不参与分配' : `绑定 ${keys.length} 个 Key${weight !== 1 ? ` · 权重 ${weight}` : ''}`}</button>`
-      : rotating
-      ? `<button class="chip ${share ? 'on' : ''}" style="flex:none;cursor:pointer" data-acc="weight" data-id="${a.id}" title="点击修改调用权重">${
-        weight === 0 ? '不参与轮询' : `${strategy === 'weighted' ? `权重 ${weight}` : '参与轮询'}${share ? ` · ${Math.round(share * 100)}%` : ''}`}</button>`
-      : '';
-    const disabled = a.enabled === false;
-    return `<div class="card account-card ${active ? 'active' : ''} ${disabled ? 'disabled' : ''}">
-      <div class="account-top">
-        <span class="badge provider">Codex</span>
-        <div class="title" title="${esc(a.email || a.label)}">${esc(a.email || '尚未登录')}</div>
-        ${active ? `<span class="badge accent" title="${rotating ? '模型列表用这个账号；没有可轮询的账号时也用它' : ''}">${rotating ? '默认' : '当前使用'}</span>` : ''}
-        ${accountBadge(a)}
-      </div>
-      <div class="ident" style="display:flex;gap:8px;align-items:center">
-        <span class="mono" style="overflow:hidden;text-overflow:ellipsis" title="${esc(ident)}">${esc(ident)}</span>
-        <span class="chip" style="flex:none" title="备注名">${esc(a.label)}</span>
-        ${weightChip}
-        ${queueChip(a, st.settings)}
-      </div>
-      <div class="account-section">${requestBlock(S.stats?.accounts[a.id])}</div>
-      ${limits.length ? `<div class="limits">${limits.map((l) => `
-        <div class="limit-row">
-          <div class="top"><span>${esc(l.name)}</span><b class="num">${l.pct}%</b></div>
-          <div class="progress ${l.pct >= 90 ? 'danger' : l.pct >= 70 ? 'warn' : ''}"><i style="width:${Math.min(l.pct, 100)}%"></i></div>
-          ${l.resetsAt ? `<div class="reset">${until(l.resetsAt)}</div>` : ''}
-        </div>`).join('')}</div>` : ''}
-      ${quotaResetPanel(a)}
-      ${a.error ? `<div class="account-error">${esc(a.error)}</div>` : ''}
-      ${fastBenchPanel(a)}
-      <div class="account-foot">
-        <span class="when mono" title="凭据 auth.json 的大小和最近写入时间（Codex 刷新令牌时会更新）&#10;额度 ${esc(a.lastCheckedAt ? `${rel(a.lastCheckedAt)}检查` : '尚未检查')}">${a.credentials
-          ? `${fmtBytes(a.credentials.bytes)} · ${esc(fmtTime(a.credentials.updatedAt))}`
-          : a.lastCheckedAt ? `${rel(a.lastCheckedAt)}检查` : '—'}</span>
-        ${!active && a.status === 'ready' ? `<button class="btn sm ${rotating ? '' : 'primary'}" data-acc="activate" data-id="${a.id}">${icon('zap')}${rotating ? '设为默认' : '设为当前'}</button>` : ''}
-        <button class="btn sm ghost icon" title="刷新额度" data-acc="refresh" data-id="${a.id}" ${quotaBusy ? 'disabled' : ''}>${icon('refresh')}</button>
-        ${a.status === 'ready' && !disabled ? `<button class="btn sm ghost icon" title="检测 Fast 档位" aria-label="检测 Fast 档位" data-acc="fast-check" data-id="${a.id}" ${fastCheckBusy.has(a.id) ? 'disabled' : ''}>${icon('zap')}</button>
-        <button class="btn sm ghost icon" title="Fast 对照测速：和官方 Codex 程序比速度，判断 Fast 有没有真的生效" aria-label="Fast 对照测速" data-acc="fast-bench" data-id="${a.id}" ${fastBench.get(a.id)?.running ? 'disabled' : ''}>${icon('activity')}</button>` : ''}
-        <button class="btn sm ghost icon" title="导出账号 JSON（包含登录凭据）" aria-label="导出账号 JSON" data-acc="export" data-id="${a.id}">${icon('download')}</button>
-        <button class="btn sm ghost icon" title="${disabled ? '启用' : '停用'}" data-acc="toggle" data-id="${a.id}">${icon(disabled ? 'play' : 'pause')}</button>
-        <button class="btn sm ghost icon" title="${a.status === 'ready' ? '重新登录' : '登录'}" data-acc="login" data-id="${a.id}" ${quotaBusy ? 'disabled' : ''}>${icon('login')}</button>
-        <button class="btn sm ghost icon" title="改名" data-acc="rename" data-id="${a.id}">${icon('pencil')}</button>
-        <button class="btn sm ghost icon danger" title="删除" data-acc="delete" data-id="${a.id}" ${quotaBusy ? 'disabled' : ''}>${icon('trash')}</button>
-      </div>
-    </div>`;
-  });
-  cards.push(`<button class="add-card" data-action="add-account"><div class="inner"><div class="plus">${icon('plus')}</div>添加 ChatGPT 账号</div></button>`);
-  $('account-grid').innerHTML = cards.join('');
+
+  $('account-compact-card').hidden = viewMode !== 'compact';
+  $('account-grid').hidden = viewMode === 'compact';
+
+  if (viewMode === 'compact') {
+    $('account-compact-rows').innerHTML = visibleAccounts.length ? visibleAccounts.map((a) => {
+      const quotaBusy = quotaResetBusy.has(a.id);
+      const active = a.id === st.activeAccountId;
+      const disabled = a.enabled === false;
+      const weight = accountWeight(a);
+      const share = shares?.[a.id];
+      const keys = boundKeys(st, a.id);
+      const pinnedCount = keys.filter((k) => k.boundPinned).length;
+      const pq = primaryQuotaBucket(a);
+      const pct = pq ? Math.round(pq.usedPercent) : null;
+      const stat = S.stats?.accounts?.[a.id];
+      const actStat = stat?.actual || stat;
+      const sCount = actStat?.success ?? 0, fCount = actStat?.failure ?? 0;
+      const rInfo = rateInfo(sCount, fCount);
+      const cRate = cacheRate(stat?.cachedTokens, stat?.inputTokens);
+
+      const quotaCell = pct == null
+        ? '<span class="muted">—</span>'
+        : `<div class="acc-mini-quota">
+            <div class="top"><span>${pq.windowDurationMins ? esc(windowName(pq.windowDurationMins)) : '主额度'}</span><b class="num">${pct}%</b></div>
+            <div class="progress ${pct >= 90 ? 'danger' : pct >= 70 ? 'warn' : ''}"><i style="width:${Math.min(pct, 100)}%"></i></div>
+            ${pq.resetsAt ? `<div class="small muted">${esc(until(pq.resetsAt))}</div>` : ''}
+          </div>`;
+
+      const bindDesc = keys.length
+        ? `<span class="chip on" title="${esc(`绑定 Key：${keys.map((k) => `${k.name}${k.boundPinned ? '（固定）' : ''}`).join('、')}`)}">Key ×${keys.length}${pinnedCount ? `（固${pinnedCount}）` : ''}</span>`
+        : strategy === 'api_key' ? '<span class="small muted">待分配 Key</span>' : '';
+      const weightDesc = weight === 0
+        ? '<span class="chip">权重 0</span>'
+        : `<span class="small text-2">权重 ${weight}${share ? ` · ${Math.round(share * 100)}%` : ''}</span>`;
+
+      const statsCell = (sCount + fCount > 0 || stat?.inputTokens > 0)
+        ? `<div class="small num"><span style="color:var(--success)">成 ${fmtNum(sCount)}</span> / <span style="color:${fCount ? 'var(--danger)' : 'var(--muted)'}">败 ${fmtNum(fCount)}</span> · <b class="rate ${rInfo.cls}" style="font-size:12px">${rInfo.text}</b></div>
+           <div class="small muted num" style="margin-top:2px" title="${CACHE_TIP}">缓存 ${fmtPct(cRate)}</div>`
+        : '<span class="muted small">暂无请求</span>';
+
+      return `<tr class="acc-row ${active ? 'active' : ''} ${disabled ? 'disabled' : ''}" data-acc-row="${esc(a.id)}" title="点击配置此账号的专属代理 IP、备注、权重与绑定 Key">
+        <td>
+          <div class="acc-compact-who">
+            <div class="main-line">
+              <span class="em" title="${esc(a.email || a.label)}">${esc(a.email || '尚未登录')}</span>
+              ${a.planType ? `<span class="badge accent">${esc(planName(a.planType))}</span>` : ''}
+              ${active ? `<span class="badge accent">${rotating ? '默认' : '当前'}</span>` : ''}
+            </div>
+            <div class="sub-line" title="${esc(`${a.label} · ID: ${a.id}`)}">${esc(a.label)}${a.error ? ` · <span style="color:var(--danger)">${esc(a.error)}</span>` : ''}</div>
+          </div>
+        </td>
+        <td>${compactRuntimeCell(a, st.settings, now)}</td>
+        <td>${compactProxyCell(a)}</td>
+        <td>${quotaCell}</td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center">${bindDesc}${weightDesc}</div></td>
+        <td>${statsCell}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="btn sm" data-acc="config" data-id="${esc(a.id)}" title="配置代理 IP、权重与绑定 Key">${icon('globe')}代理</button>
+          <button class="btn sm ghost icon" title="刷新状态与额度" data-acc="refresh" data-id="${esc(a.id)}" ${quotaBusy ? 'disabled' : ''}>${icon('refresh')}</button>
+          <button class="btn sm ghost icon" title="${disabled ? '启用' : '停用'}" data-acc="toggle" data-id="${esc(a.id)}">${icon(disabled ? 'play' : 'pause')}</button>
+          <button class="btn sm ghost icon" title="${a.status === 'ready' ? '重新登录' : '登录'}" data-acc="login" data-id="${esc(a.id)}" ${quotaBusy ? 'disabled' : ''}>${icon('login')}</button>
+          <button class="btn sm ghost icon danger" title="删除账号" data-acc="delete" data-id="${esc(a.id)}" ${quotaBusy ? 'disabled' : ''}>${icon('trash')}</button>
+        </td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="7"><div class="empty" style="padding:32px 20px"><h3>${st.accounts.length ? '没有匹配筛选条件的账号' : '还没有添加 ChatGPT 账号'}</h3><p>${st.accounts.length ? '可以切换状态筛选或清空搜索关键词' : '添加账号并配置专属代理 IP 后即可开始分流'}</p>${st.accounts.length ? '' : '<button class="btn primary" data-action="add-account">添加账号</button>'}</div></td></tr>`;
+  } else {
+    const cards = visibleAccounts.map((a) => {
+      const quotaBusy = quotaResetBusy.has(a.id);
+      const active = a.id === st.activeAccountId;
+      const limits = limitBuckets(a);
+      const ident = `codex-${a.id}-${a.email || 'unknown'}-${a.planType || 'unknown'}`;
+      const weight = accountWeight(a);
+      const share = shares?.[a.id];
+      const keys = boundKeys(st, a.id);
+      const weightChip = mixedRotating
+        ? `<button class="chip ${weight > 0 ? 'on' : ''}" style="flex:none;cursor:pointer" data-acc="config" data-id="${a.id}" title="点击调整节点权重与代理配置">${weight === 0 ? '不参与调度' : `池权重 ${weight}`}</button>`
+        : (strategy === 'api_key' || keys.length > 0)
+        ? `<button class="chip ${keys.length ? 'on' : ''}" style="flex:none;cursor:pointer" data-acc="config" data-id="${a.id}" title="${esc(keys.length ? `绑定的 Key：${keys.map((k) => `${k.name}${k.boundPinned ? '（固定）' : ''}`).join('、')}` : '还没有 Key 绑定到这个账号')}&#10;权重 ${weight}，点击配置">${
+          weight === 0 ? '不参与分配' : `绑定 ${keys.length} 个 Key${weight !== 1 ? ` · 权重 ${weight}` : ''}`}</button>`
+        : rotating
+        ? `<button class="chip ${share ? 'on' : ''}" style="flex:none;cursor:pointer" data-acc="config" data-id="${a.id}" title="点击调整调用权重与代理配置">${
+          weight === 0 ? '不参与轮询' : `${strategy === 'weighted' ? `权重 ${weight}` : '参与轮询'}${share ? ` · ${Math.round(share * 100)}%` : ''}`}</button>`
+        : '';
+      const disabled = a.enabled === false;
+      return `<div class="card account-card clickable ${active ? 'active' : ''} ${disabled ? 'disabled' : ''}" data-acc-card="${esc(a.id)}">
+        <div class="account-top">
+          <span class="badge provider">Codex</span>
+          <div class="title" title="${esc(`${a.email || a.label}（点击配置代理 IP）`)}">${esc(a.email || '尚未登录')}</div>
+          ${a.planType ? `<span class="badge accent">${esc(planName(a.planType))}</span>` : ''}
+          ${active ? `<span class="badge accent" title="${rotating ? '模型列表用这个账号；没有可轮询的账号时也用它' : ''}">${rotating ? '默认' : '当前使用'}</span>` : ''}
+          ${accountBadge(a)}
+        </div>
+        <div class="ident" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="mono" style="overflow:hidden;text-overflow:ellipsis;max-width:200px" title="${esc(ident)}">${esc(ident)}</span>
+          <span class="chip" style="flex:none" title="备注名">${esc(a.label)}</span>
+          ${weightChip}
+          ${cooldownChip(a, now)}
+          ${queueChip(a, st.settings)}
+        </div>
+        ${accountProxyBarHtml(a)}
+        <div class="account-section">${requestBlock(S.stats?.accounts[a.id])}</div>
+        ${limits.length ? `<div class="limits">${limits.map((l) => `
+          <div class="limit-row">
+            <div class="top"><span>${esc(l.name)}</span><b class="num">${l.pct}%</b></div>
+            <div class="progress ${l.pct >= 90 ? 'danger' : l.pct >= 70 ? 'warn' : ''}"><i style="width:${Math.min(l.pct, 100)}%"></i></div>
+            ${l.resetsAt ? `<div class="reset">${until(l.resetsAt)}</div>` : ''}
+          </div>`).join('')}</div>` : ''}
+        ${quotaResetPanel(a)}
+        ${a.error ? `<div class="account-error">${esc(a.error)}</div>` : ''}
+        ${fastBenchPanel(a)}
+        <div class="account-foot">
+          <span class="when mono" title="凭据 auth.json 的大小和最近写入时间（Codex 刷新令牌时会更新）&#10;额度 ${esc(a.lastCheckedAt ? `${rel(a.lastCheckedAt)}检查` : '尚未检查')}">${a.credentials
+            ? `${fmtBytes(a.credentials.bytes)} · ${esc(fmtTime(a.credentials.updatedAt))}`
+            : a.lastCheckedAt ? `${rel(a.lastCheckedAt)}检查` : '—'}</span>
+          <button class="btn sm" data-acc="config" data-id="${a.id}" title="配置专属代理 IP、权重与绑定 Key">${icon('globe')}代理</button>
+          ${!active && a.status === 'ready' ? `<button class="btn sm ${rotating ? '' : 'primary'}" data-acc="activate" data-id="${a.id}">${icon('zap')}${rotating ? '设为默认' : '设为当前'}</button>` : ''}
+          <button class="btn sm ghost icon" title="刷新额度" data-acc="refresh" data-id="${a.id}" ${quotaBusy ? 'disabled' : ''}>${icon('refresh')}</button>
+          ${a.status === 'ready' && !disabled ? `<button class="btn sm ghost icon" title="检测 Fast 档位" aria-label="检测 Fast 档位" data-acc="fast-check" data-id="${a.id}" ${fastCheckBusy.has(a.id) ? 'disabled' : ''}>${icon('zap')}</button>
+          <button class="btn sm ghost icon" title="Fast 对照测速：和官方 Codex 程序比速度，判断 Fast 有没有真的生效" aria-label="Fast 对照测速" data-acc="fast-bench" data-id="${a.id}" ${fastBench.get(a.id)?.running ? 'disabled' : ''}>${icon('activity')}</button>` : ''}
+          <button class="btn sm ghost icon" title="导出账号 JSON（包含登录凭据与代理配置）" aria-label="导出账号 JSON" data-acc="export" data-id="${a.id}">${icon('download')}</button>
+          <button class="btn sm ghost icon" title="${disabled ? '启用' : '停用'}" data-acc="toggle" data-id="${a.id}">${icon(disabled ? 'play' : 'pause')}</button>
+          <button class="btn sm ghost icon" title="${a.status === 'ready' ? '重新登录' : '登录'}" data-acc="login" data-id="${a.id}" ${quotaBusy ? 'disabled' : ''}>${icon('login')}</button>
+          <button class="btn sm ghost icon" title="配置账号与代理" data-acc="config" data-id="${a.id}">${icon('pencil')}</button>
+          <button class="btn sm ghost icon danger" title="删除" data-acc="delete" data-id="${a.id}" ${quotaBusy ? 'disabled' : ''}>${icon('trash')}</button>
+        </div>
+      </div>`;
+    });
+    if (S.accUi.filter === 'all' && !q) {
+      cards.push(`<button class="add-card" data-action="add-account"><div class="inner"><div class="plus">${icon('plus')}</div>添加 ChatGPT 账号</div></button>`);
+    } else if (!cards.length) {
+      cards.push(`<div class="card" style="grid-column:1/-1"><div class="empty"><h3>没有匹配筛选条件的账号</h3><p>可以切换状态筛选或清空搜索关键词</p></div></div>`);
+    }
+    $('account-grid').innerHTML = cards.join('');
+  }
   renderWindowSwitches();
 }
 
-$('account-grid').addEventListener('toggle', (e) => {
-  const id = e.target.dataset?.quotaReset;
-  if (id) e.target.open ? quotaResetDetailsOpen.add(id) : quotaResetDetailsOpen.delete(id);
-}, true);
-$('account-grid').addEventListener('click', run(async (e) => {
+const handleAccountAction = run(async (e) => {
   const btn = e.target.closest('[data-acc]');
-  if (!btn) return;
+  if (!btn) {
+    // 点击整张卡片空白/标题区域或精简表格整行时，直接打开该账号的代理 IP 与属性配置弹窗
+    if (e.target.closest('button, a, input, select, textarea, summary, details, .quota-reset, .fast-bench')) return;
+    const holder = e.target.closest('[data-acc-row], [data-acc-card]');
+    if (!holder) return;
+    const targetId = holder.dataset.accRow || holder.dataset.accCard;
+    const acc = S.state?.accounts?.find((x) => x.id === targetId);
+    if (acc) openAccountConfig(acc);
+    return;
+  }
   const id = btn.dataset.id, a = S.state.accounts.find((x) => x.id === id);
+  if (!a) return;
   const act = btn.dataset.acc;
+  if (act === 'config') return openAccountConfig(a);
   if (act === 'query-reset' || act === 'consume-reset') return accountQuotaReset(a, act === 'consume-reset');
   if (act === 'export') return downloadAccount(id);
   if (act === 'login') return openLogin(a);
@@ -2133,12 +2543,7 @@ $('account-grid').addEventListener('click', run(async (e) => {
     return;
   }
   if (act === 'activate') { await api('POST', `/accounts/${id}/activate`); toast(S.state.settings.accountStrategy === 'active' ? '已切换当前账号' : '已设为默认账号'); }
-  if (act === 'weight') {
-    const input = prompt(`「${a.email || a.label}」的调用权重（0–100 的整数，0 表示不参与轮询）`, accountWeight(a));
-    if (input == null) return;
-    await api('PATCH', `/accounts/${id}`, { weight: Number(input.trim()) });
-    toast('权重已保存');
-  }
+  if (act === 'weight') return openAccountConfig(a);
   if (act === 'toggle') {
     const enable = a.enabled === false;
     const isActive = id === S.state.activeAccountId;
@@ -2150,16 +2555,190 @@ $('account-grid').addEventListener('click', run(async (e) => {
     btn.disabled = true; btn.innerHTML = icon('refresh', 'spin');
     try { await api('POST', `/accounts/${id}/refresh`); toast('额度已刷新'); } finally { btn.disabled = false; }
   }
-  if (act === 'rename') {
-    const label = prompt('新的备注名', a.label);
-    if (label == null) return;
-    await api('PATCH', `/accounts/${id}`, { label });
-  }
+  if (act === 'rename') return openAccountConfig(a);
   if (act === 'delete') {
     if (!confirm(`删除账号「${a.label}」？\n会在 Codex 里登出，并删除它在本机的登录凭据。`)) return;
     await api('DELETE', `/accounts/${id}`); toast('账号已删除');
   }
   await refreshState();
+});
+
+$('account-grid').addEventListener('toggle', (e) => {
+  const id = e.target.dataset?.quotaReset;
+  if (id) e.target.open ? quotaResetDetailsOpen.add(id) : quotaResetDetailsOpen.delete(id);
+}, true);
+$('account-grid').addEventListener('click', handleAccountAction);
+$('account-compact-rows').addEventListener('click', handleAccountAction);
+
+$('acc-filter-pills').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-acc-filter]');
+  if (!b) return;
+  S.accUi.filter = b.dataset.accFilter;
+  renderAccounts();
+});
+$('acc-search').addEventListener('input', (e) => {
+  S.accUi.search = e.target.value;
+  renderAccounts();
+});
+$('acc-sort').addEventListener('change', (e) => {
+  S.accUi.sort = e.target.value;
+  renderAccounts();
+});
+$('acc-view-mode').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-view-mode]');
+  if (!b) return;
+  S.accUi.view = b.dataset.viewMode;
+  writePref('acc-view', S.accUi.view);
+  renderAccounts();
+});
+$('set-acc-page-retry').addEventListener('change', run(async (e) => {
+  await api('PUT', '/settings', { accountRetry: e.target.checked });
+  toast(e.target.checked ? '已开启：异常时自动切换其他空闲账号' : '已关闭：异常时换账号重试');
+  await refreshState();
+}));
+
+// ---------- 账号配置与专属代理 IP 弹窗 ----------
+let accountConfigTargetId = null;
+function renderProxyProbeBox(el, check) {
+  if (!check) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  el.hidden = false;
+  if (check.ok) {
+    el.className = 'proxy-probe-box ok';
+    el.innerHTML = `<b>连通成功</b> · 出口 IP：<span class="mono">${esc(check.ip || '未知')}</span>${check.loc ? ` · 地区：<b>${esc(check.loc)}</b>` : ''}${check.colo ? `（Cloudflare ${esc(check.colo)}）` : ''} · 握手耗时：<b>${esc(check.latencyMs)} ms</b>${check.checkedAt ? `<div class="small muted">检测时间：${esc(fmtTime(check.checkedAt))}</div>` : ''}`;
+  } else {
+    el.className = 'proxy-probe-box err';
+    el.innerHTML = `<b>代理检测失败</b>：${esc(check.error || '无法连接目标站点')}${check.checkedAt ? `<div class="small" style="opacity:.85">检测时间：${esc(fmtTime(check.checkedAt))}</div>` : ''}`;
+  }
+}
+
+function renderAccountConfigKeys(accountId) {
+  const codexKeys = (S.state?.apiKeys || []).filter((k) => k.channel !== 'openai');
+  const mine = codexKeys.filter((k) => k.boundAccountId === accountId);
+  $('acc-cfg-bound-keys').innerHTML = mine.length
+    ? mine.map((k) => `<span class="chip ${k.boundPinned ? 'on' : ''}">${esc(k.name)}${k.boundPinned ? ' · 固定' : ' · 自动'}<button type="button" data-unbind-key="${esc(k.id)}" title="解除绑定（恢复自动分配）" style="border:none;background:none;cursor:pointer;color:inherit;padding:0 2px">×</button></span>`).join('')
+    : '<span class="small muted">当前没有 API Key 绑定到此账号</span>';
+  const candidates = codexKeys.filter((k) => !(k.boundAccountId === accountId && k.boundPinned));
+  const sel = $('acc-cfg-bind-key-select');
+  sel.innerHTML = candidates.length
+    ? candidates.map((k) => {
+        const cur = k.boundAccountId ? S.state.accounts.find((x) => x.id === k.boundAccountId) : null;
+        return `<option value="${esc(k.id)}">${esc(k.name)}${cur ? `（当前在 ${cur.email || cur.label}）` : '（未绑定）'}</option>`;
+      }).join('')
+    : '<option value="">没有可绑定的「账号 / 混合池」渠道 Key</option>';
+  sel.disabled = !candidates.length;
+  $('acc-cfg-bind-key-btn').disabled = !candidates.length;
+}
+
+function openAccountConfig(a) {
+  accountConfigTargetId = a.id;
+  const rotating = (S.state.settings.accountStrategy || 'active') !== 'active';
+  const active = a.id === S.state.activeAccountId;
+  $('acc-cfg-title').textContent = `配置「${a.email || a.label}」`;
+  $('acc-cfg-sub').textContent = [
+    a.email ? `邮箱：${a.email}` : '尚未完成登录',
+    a.planType ? `套餐：${planName(a.planType)}` : '',
+    `内部 ID：${a.id}`,
+  ].filter(Boolean).join(' · ');
+  $('acc-cfg-label').value = a.label || '';
+  $('acc-cfg-weight').value = accountWeight(a);
+  $('acc-cfg-enabled').checked = a.enabled !== false;
+  $('acc-cfg-proto').value = a.proxy?.protocol || 'socks5';
+  $('acc-cfg-proxy').value = a.proxy?.masked || '';
+  renderProxyProbeBox($('acc-cfg-probe-box'), a.proxyCheck);
+  renderAccountConfigKeys(a.id);
+
+  $('acc-cfg-activate').hidden = active || a.status !== 'ready';
+  $('acc-cfg-activate-text').textContent = rotating ? '设为默认账号' : '设为当前使用';
+  $('account-dialog').showModal();
+  $('acc-cfg-proxy').focus();
+}
+
+document.querySelectorAll('[data-close-acc-cfg]').forEach((b) => b.addEventListener('click', () => $('account-dialog').close()));
+$('acc-cfg-clear-proxy').addEventListener('click', () => {
+  $('acc-cfg-proxy').value = '';
+  renderProxyProbeBox($('acc-cfg-probe-box'), null);
+  $('acc-cfg-proxy').focus();
+});
+$('acc-cfg-test-proxy').addEventListener('click', run(async () => {
+  if (!accountConfigTargetId) return;
+  const raw = $('acc-cfg-proxy').value.trim();
+  if (!raw) {
+    $('acc-cfg-proxy').focus();
+    return toast('请先输入代理地址再测试', 'error');
+  }
+  const btn = $('acc-cfg-test-proxy');
+  btn.disabled = true;
+  btn.innerHTML = `${icon('loader', 'spin')}检测出口 IP 中…`;
+  try {
+    const { check } = await api('POST', `/accounts/${accountConfigTargetId}/proxy-test`, {
+      proxy: raw,
+      proxyProtocol: $('acc-cfg-proto').value,
+    });
+    renderProxyProbeBox($('acc-cfg-probe-box'), check);
+    if (check.ok) toast(`代理可用，出口 IP：${check.ip || '已连通'}${check.loc ? ` (${check.loc})` : ''}`);
+    else toast(`代理检测失败：${check.error}`, 'error');
+    await refreshState();
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = `${icon('globe')}测试代理 & 查出口 IP`;
+  }
+}));
+$('acc-cfg-bound-keys').addEventListener('click', run(async (e) => {
+  const b = e.target.closest('[data-unbind-key]');
+  if (!b || !accountConfigTargetId) return;
+  await api('PATCH', `/keys/${b.dataset.unbindKey}`, { boundAccountId: null });
+  toast('已解除该 Key 的固定绑定');
+  await refreshState();
+  renderAccountConfigKeys(accountConfigTargetId);
+}));
+$('acc-cfg-bind-key-btn').addEventListener('click', run(async () => {
+  const keyId = $('acc-cfg-bind-key-select').value;
+  if (!keyId || !accountConfigTargetId) return;
+  await api('PATCH', `/keys/${keyId}`, { boundAccountId: accountConfigTargetId });
+  toast('已将该 API Key 固定绑定到此账号');
+  await refreshState();
+  renderAccountConfigKeys(accountConfigTargetId);
+}));
+$('acc-cfg-activate').addEventListener('click', run(async () => {
+  if (!accountConfigTargetId) return;
+  await api('POST', `/accounts/${accountConfigTargetId}/activate`);
+  toast(S.state.settings.accountStrategy === 'active' ? '已切换当前账号' : '已设为默认账号');
+  $('acc-cfg-activate').hidden = true;
+  await refreshState();
+}));
+$('acc-cfg-form').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing && e.target.tagName !== 'SELECT') {
+    e.preventDefault();
+    $('acc-cfg-save').click();
+  }
+});
+$('acc-cfg-save').addEventListener('click', run(async () => {
+  if (!accountConfigTargetId) return;
+  const weight = Number($('acc-cfg-weight').value);
+  if ($('acc-cfg-weight').value.trim() === '' || !Number.isInteger(weight) || weight < 0 || weight > 100) {
+    throw new Error('权重必须是 0–100 的整数');
+  }
+  const rawProxy = $('acc-cfg-proxy').value.trim();
+  const btn = $('acc-cfg-save');
+  btn.disabled = true;
+  try {
+    await api('PATCH', `/accounts/${accountConfigTargetId}`, {
+      label: $('acc-cfg-label').value.trim(),
+      weight,
+      enabled: $('acc-cfg-enabled').checked,
+      proxy: rawProxy || null,
+      proxyProtocol: $('acc-cfg-proto').value,
+    });
+    $('account-dialog').close();
+    toast(rawProxy ? '账号与专属代理 IP 已保存' : '账号配置已保存（当前为直连）');
+    await refreshState();
+  } finally {
+    btn.disabled = false;
+  }
 }));
 document.addEventListener('click', (e) => { if (e.target.closest('[data-action="add-account"]')) openLogin(null); });
 document.addEventListener('click', (e) => {
@@ -2422,6 +3001,18 @@ function openLogin(account) {
   $('login-title').textContent = account ? `登录「${account.label}」` : '添加账号';
   $('login-label-field').hidden = !!account;
   $('login-label').value = '';
+  $('login-proxy-field').hidden = !!account;
+  $('login-proxy-proto').value = 'socks5';
+  $('login-proxy').value = '';
+  $('login-proxy-msg').hidden = true;
+  $('login-proxy-msg').textContent = '';
+  const reloginNote = $('login-relogin-proxy-note');
+  reloginNote.hidden = !account;
+  if (account) {
+    reloginNote.innerHTML = account.proxy
+      ? `${icon('globe')} 本次登录将通过该账号已配置的专属代理 <code class="mono">${esc(account.proxy.masked || account.proxy.short)}</code> 出站。`
+      : '提示：该账号当前未配置专属代理 IP（将通过本机直连完成登录；也可先关闭弹窗，点击账号配置代理后再登录）。';
+  }
   $('login-step-form').hidden = false; $('login-step-wait').hidden = true;
   $('login-submit').hidden = false; $('login-submit').disabled = false;
   $('login-cancel').textContent = '取消';
@@ -2435,13 +3026,37 @@ function openLogin(account) {
 $('login-methods').addEventListener('change', () => {
   document.querySelectorAll('#login-methods .option').forEach((o) => o.classList.toggle('on', o.querySelector('input').checked));
 });
+$('login-proxy-test').addEventListener('click', run(async () => {
+  const raw = $('login-proxy').value.trim();
+  if (!raw) { $('login-proxy').focus(); return toast('请先输入要测试的代理地址', 'error'); }
+  const btn = $('login-proxy-test'), msg = $('login-proxy-msg');
+  btn.disabled = true; btn.innerHTML = `${icon('loader', 'spin')}测试中…`;
+  msg.hidden = false; msg.style.color = 'var(--muted)'; msg.textContent = '正在通过该代理连接 chatgpt.com 并查询出口 IP…';
+  try {
+    const { check } = await api('POST', '/accounts/proxy-test', { proxy: raw, proxyProtocol: $('login-proxy-proto').value });
+    if (check.ok) {
+      msg.style.color = 'var(--success)';
+      msg.textContent = `代理可用 · 出口 IP：${check.ip || '已连通'}${check.loc ? ` (${check.loc})` : ''} · ${check.latencyMs}ms`;
+    } else {
+      msg.style.color = 'var(--danger)';
+      msg.textContent = `代理检测失败：${check.error || '无法连接'}`;
+    }
+  } finally {
+    btn.disabled = false; btn.innerHTML = `${icon('globe')}测试代理`;
+  }
+}));
 $('login-submit').addEventListener('click', run(async () => {
   $('login-submit').disabled = true;
   const method = document.querySelector('input[name=method]:checked').value;
+  const rawProxy = $('login-proxy').value.trim();
   try {
     const r = loginTarget
       ? await api('POST', `/accounts/${loginTarget.id}/login`, { method })
-      : await api('POST', '/accounts', { label: $('login-label').value, method });
+      : await api('POST', '/accounts', {
+          label: $('login-label').value,
+          method,
+          ...(rawProxy ? { proxy: rawProxy, proxyProtocol: $('login-proxy-proto').value } : {}),
+        });
     if (!loginTarget) loginTarget = r.account;
     showLoginWait(r.login);
   } catch (e) { $('login-submit').disabled = false; refreshState().catch(() => {}); throw e; }
@@ -3077,21 +3692,23 @@ function logTransportInfo(r) {
   if (u?.transport === 'websocket') {
     const reused = Boolean(u.wsReused);
     const modeNote = u.transportMode ? ` · 策略：${TRANSPORT_MODE_LABEL[u.transportMode] || u.transportMode}` : '';
+    const proxyNote = u.proxy ? ` · 代理 ${u.proxy}` : '';
     return {
       kind: 'websocket',
       reused,
-      chip: ` <span class="chip on" title="${esc(`Codex 原生转发 · WebSocket v2（wss://chatgpt.com/backend-api/codex/responses）· ${reused ? '复用同会话持久连接' : '新建 WebSocket 连接'}${modeNote}`)}">${reused ? 'WS v2·复用' : 'WS v2'}</span>`,
-      detail: `Codex 原生转发 · <span class="chip on mono">WebSocket v2</span> · ${reused ? '复用同会话持久连接' : '新建 WebSocket 连接'}${u.status ? `（HTTP ${esc(u.status)}）` : ''}${modeNote ? `<span class="small muted">${esc(modeNote)}</span>` : ''}`,
+      chip: ` <span class="chip on" title="${esc(`Codex 原生转发 · WebSocket v2（wss://chatgpt.com/backend-api/codex/responses）· ${reused ? '复用同会话持久连接' : '新建 WebSocket 连接'}${proxyNote}${modeNote}`)}">${reused ? 'WS v2·复用' : 'WS v2'}</span>`,
+      detail: `Codex 原生转发 · <span class="chip on mono">WebSocket v2</span> · ${reused ? '复用同会话持久连接' : '新建 WebSocket 连接'}${u.status ? `（HTTP ${esc(u.status)}）` : ''}${u.proxy ? ` · <span class="chip mono">代理 ${esc(u.proxy)}</span>` : ''}${modeNote ? `<span class="small muted">${esc(modeNote)}</span>` : ''}`,
     };
   }
   if (u?.transport === 'http' || u) {
     const fallback = u?.wsFallback || null;
     const modeNote = u?.transportMode ? ` · 策略：${TRANSPORT_MODE_LABEL[u.transportMode] || u.transportMode}` : '';
+    const proxyNote = u?.proxy ? ` · 代理 ${u.proxy}` : '';
     return {
       kind: 'http',
       fallback,
-      chip: ` <span class="chip${fallback ? ' warn' : ''}" title="${esc(`Codex 原生转发 · HTTP SSE${fallback ? `（由 WebSocket v2 回退：${fallback}）` : ''}${modeNote}`)}">${fallback ? 'HTTP SSE·回退' : 'HTTP SSE'}</span>`,
-      detail: `Codex 原生转发 · <span class="chip${fallback ? ' warn' : ''} mono">HTTP SSE</span>${fallback ? ` <span class="small" style="color:var(--warn)">（WS 回退：${esc(fallback)}）</span>` : ''}${modeNote ? `<span class="small muted">${esc(modeNote)}</span>` : ''}`,
+      chip: ` <span class="chip${fallback ? ' warn' : ''}" title="${esc(`Codex 原生转发 · HTTP SSE${fallback ? `（由 WebSocket v2 回退：${fallback}）` : ''}${proxyNote}${modeNote}`)}">${fallback ? 'HTTP SSE·回退' : 'HTTP SSE'}</span>`,
+      detail: `Codex 原生转发 · <span class="chip${fallback ? ' warn' : ''} mono">HTTP SSE</span>${fallback ? ` <span class="small" style="color:var(--warn)">（WS 回退：${esc(fallback)}）</span>` : ''}${u?.proxy ? ` · <span class="chip mono">代理 ${esc(u.proxy)}</span>` : ''}${modeNote ? `<span class="small muted">${esc(modeNote)}</span>` : ''}`,
     };
   }
   if (ch?.mode === 'app-server' || r.account_id) {
@@ -3450,11 +4067,11 @@ function usageCell(k) {
 function renderKeys() {
   const keys = S.state.apiKeys;
   const byKey = (S.state.settings.accountStrategy || 'active') === 'api_key';
-  // 「按 Key 分配」策略下显示每个 Codex Key 绑定的账号
+  // 「按 Key 分配」策略或手动固定绑定下显示每个 Codex Key 绑定的账号
   const bound = (k) => {
-    if (!byKey || k.channel === 'openai') return '';
+    if (k.channel === 'openai' || (!byKey && !k.boundPinned)) return '';
     const account = S.state.accounts.find((a) => a.id === k.boundAccountId);
-    return `<div class="small muted" title="「按 Key 分配」策略下这个 Key 的请求都走这个账号">${account ? `账号 ${esc(account.email || account.label)}` : '首次请求时分配账号'}</div>`;
+    return `<div class="small muted" title="这个 Key 的请求优先固定走该账号，忙碌或冷却时自动临时借用空闲账号">${account ? `${k.boundPinned ? '固定账号 ' : '自动绑定 '}${esc(account.email || account.label)}` : '首次请求时自动分配账号'}</div>`;
   };
   $('key-rows').innerHTML = keys.length ? keys.map((k) => {
     const [cls, name] = CHANNEL[k.channel] || ['', k.channel];
@@ -3479,6 +4096,11 @@ function openKeyDialog(k) {
   // 有 API 上游或者没有 Codex 账号时，默认选 OpenAI API
   const channel = k?.channel || (S.state.upstreams.length || !S.state.accounts.length ? 'openai' : 'codex');
   document.querySelector(`input[name=channel][value=${channel}]`).checked = true;
+  const boundSel = $('key-bound-account');
+  const autoCurrent = k && !k.boundPinned && k.boundAccountId ? S.state.accounts.find((a) => a.id === k.boundAccountId) : null;
+  boundSel.innerHTML = `<option value="auto">自动分配（按策略智能绑定，空闲优先${autoCurrent ? ` · 当前在 ${esc(autoCurrent.email || autoCurrent.label)}` : ''}）</option>${
+    S.state.accounts.map((a) => `<option value="${esc(a.id)}">${esc(a.email || a.label)}${a.label && a.email ? `（${esc(a.label)}）` : ''}${a.proxy ? ` · ${esc(a.proxy.short)}` : ' · 直连'}</option>`).join('')}`;
+  boundSel.value = k?.boundPinned && k.boundAccountId && S.state.accounts.some((a) => a.id === k.boundAccountId) ? k.boundAccountId : 'auto';
   $('key-channels').dispatchEvent(new Event('change'));
   $('key-trusted-subagents').checked = k?.trustedSubagents === true;
   $('key-limit').value = k?.monthlyTokenLimit ?? '';
@@ -3494,11 +4116,13 @@ $('create-key').addEventListener('click', () => openKeyDialog(null));
 $('key-name').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) $('key-submit').click(); });
 $('key-submit').addEventListener('click', run(async () => {
   const limit = $('key-limit').value.trim();
+  const channel = document.querySelector('input[name=channel]:checked').value;
   const body = {
     name: $('key-name').value.trim(),
-    channel: document.querySelector('input[name=channel]:checked').value,
+    channel,
     monthlyTokenLimit: limit === '' ? null : Number(limit),
     trustedSubagents: !$('key-subagent-setting').hidden && $('key-trusted-subagents').checked,
+    ...(channel === 'codex' ? { boundAccountId: $('key-bound-account').value } : {}),
   };
   if (keyTarget) {
     await api('PATCH', `/keys/${keyTarget.id}`, body);

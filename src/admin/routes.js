@@ -123,31 +123,51 @@ export async function handleAdmin(req, res, url, body, ctx) {
   if (parts[0] === 'accounts') {
     const id = parts[1];
     const action = parts[2];
+    const publicAccount = (accountId) => (typeof accounts.list === 'function'
+      ? accounts.list().find((a) => a.id === accountId) || null
+      : null);
 
-    // POST /admin/api/accounts  {label, method}
+    // POST /admin/api/accounts  {label, method, proxy?, proxyProtocol?}
     if (method === 'POST' && !id) {
-      const account = accounts.createAccount(body.label?.trim());
+      const account = accounts.createAccount(body.label?.trim(), {
+        proxy: body.proxy,
+        defaultProtocol: body.proxyProtocol || 'socks5',
+      });
       try {
         const login = await accounts.startLogin(account.id, body.method);
-        return ok({ account, login });
+        return ok({ account: publicAccount(account.id) || account, login });
       } catch (err) {
         store.upsertAccount({ id: account.id, status: 'failed', error: err.message });
         throw err;
       }
     }
+    // POST /admin/api/accounts/proxy-test  {proxy, proxyProtocol?}  添加账号前测试代理连通性与出口 IP
+    if (method === 'POST' && id === 'proxy-test' && !action) {
+      return ok({ check: await accounts.testProxy(null, { proxy: body?.proxy, defaultProtocol: body?.proxyProtocol || 'socks5' }) });
+    }
     // POST /admin/api/accounts/import  导入一个账号 JSON（包含 Codex 官方登录凭据）
     if (method === 'POST' && id === 'import') {
-      return ok({ account: await accounts.importAccount(body) });
+      const imported = await accounts.importAccount(body);
+      return ok({ account: publicAccount(imported.id) || imported });
     }
     if (!id) throw httpError(404, '未知接口');
 
     if (method === 'POST' && action === 'login') return ok({ login: await accounts.startLogin(id, body.method) });
-    if (method === 'POST' && action === 'login-callback') return ok(await accounts.completeBrowserLogin(id, body?.callbackUrl));
+    if (method === 'POST' && action === 'login-callback') {
+      const done = await accounts.completeBrowserLogin(id, body?.callbackUrl);
+      return ok({ ...done, account: publicAccount(id) || done.account });
+    }
     if (method === 'POST' && action === 'cancel-login') {
       await accounts.cancelLogin(id);
       return ok();
     }
-    if (method === 'POST' && action === 'refresh') return ok({ account: await accounts.refreshStatus(id) });
+    if (method === 'POST' && action === 'refresh') {
+      const refreshed = await accounts.refreshStatus(id);
+      return ok({ account: publicAccount(id) || refreshed });
+    }
+    if (method === 'POST' && action === 'proxy-test') {
+      return ok({ check: await accounts.testProxy(id, { proxy: body?.proxy, defaultProtocol: body?.proxyProtocol || 'socks5' }) });
+    }
     if (method === 'POST' && action === 'fast-check') {
       const entry = requestLog.begin({ endpoint: 'responses', source: 'playground', userAgent: req.headers['user-agent'] });
       return withLog(req, res, entry, () => ctx.accountResponses.checkFast(req, res, id, body?.model));
@@ -169,29 +189,46 @@ export async function handleAdmin(req, res, url, body, ctx) {
       res.end(`${JSON.stringify(payload, null, 2)}\n`);
       return;
     }
-    if (method === 'POST' && action === 'rate-limit-reset') return ok(await accounts.consumeRateLimitReset(id, body));
+    if (method === 'POST' && action === 'rate-limit-reset') {
+      const reset = await accounts.consumeRateLimitReset(id, body);
+      return ok({ ...reset, account: publicAccount(id) || reset.account });
+    }
     if (method === 'POST' && action === 'activate') {
       accounts.setActive(id);
       return ok();
     }
-    // PATCH /admin/api/accounts/:id {label?, weight?, enabled?}  只改传了的字段
+    // PATCH /admin/api/accounts/:id {label?, weight?, enabled?, proxy?, proxyProtocol?}  只改传了的字段
     if (method === 'PATCH' && !action) {
       const before = store.getAccount(id);
       if (!before) throw httpError(404, '账号不存在');
       const patch = { id };
-      if ('label' in body) patch.label = String(body.label || '').trim() || '未命名';
-      if ('enabled' in body) patch.enabled = Boolean(body.enabled);
+      let hasMetaPatch = false;
+      if ('label' in body) {
+        patch.label = String(body.label || '').trim() || '未命名';
+        hasMetaPatch = true;
+      }
+      if ('enabled' in body) {
+        patch.enabled = Boolean(body.enabled);
+        hasMetaPatch = true;
+      }
       if ('weight' in body) {
         const weight = Number(body.weight);
         if (!Number.isInteger(weight) || weight < 0 || weight > MAX_WEIGHT) {
           throw httpError(400, `权重必须是 0–${MAX_WEIGHT} 的整数`, 'invalid_parameter');
         }
         patch.weight = weight;
+        hasMetaPatch = true;
       }
-      const account = store.upsertAccount(patch);
+      let proxyChanged = false;
+      if ('proxy' in body) {
+        const updated = accounts.updateProxy(id, body.proxy, { defaultProtocol: body.proxyProtocol || 'socks5' });
+        proxyChanged = updated.changed;
+      }
+      const account = hasMetaPatch ? store.upsertAccount(patch) : store.getAccount(id);
+      if (proxyChanged) ctx.accountResponses?.resetAccountTransport?.(id);
       // 停用期间不刷新状态和额度，重新启用时刷新一次
       if (before.enabled === false && account.enabled !== false && account.status === 'ready') accounts.refreshStatus(id).catch(() => {});
-      return ok({ account });
+      return ok({ account: publicAccount(id) || account });
     }
     if (method === 'DELETE' && !action) {
       await accounts.remove(id);
@@ -224,24 +261,38 @@ export async function handleAdmin(req, res, url, body, ctx) {
     }
   }
 
-  // POST /admin/api/keys        {name, channel, monthlyTokenLimit, trustedSubagents}
-  // PATCH /admin/api/keys/:id   同上，字段可选
+  // POST /admin/api/keys        {name, channel, monthlyTokenLimit, trustedSubagents, boundAccountId?}
+  // PATCH /admin/api/keys/:id   同上，字段可选（boundAccountId 传 null / '' / 'auto' 恢复自动绑定）
   if (parts[0] === 'keys') {
     if (method === 'POST' && !parts[1]) {
+      const targetAccountId = validateBoundAccountId(store, body.boundAccountId);
       const { record, key } = store.createApiKey({
         name: body.name?.trim(),
         channel: body.channel || undefined,
         monthlyTokenLimit: body.monthlyTokenLimit,
         trustedSubagents: body.trustedSubagents,
       });
+      if (targetAccountId !== undefined && record.channel !== 'openai') {
+        if (targetAccountId) accounts.keyBindings?.setBinding?.(record.id, targetAccountId, { pinned: true });
+        else accounts.keyBindings?.clearBinding?.(record.id);
+      }
       const { hash, ...rest } = record;
       return ok({ key, record: rest });
     }
     if (method === 'PATCH' && parts[1]) {
-      if (!store.updateApiKey(parts[1], body)) throw httpError(404, 'API Key 不存在');
+      const targetAccountId = validateBoundAccountId(store, body.boundAccountId);
+      const updated = store.updateApiKey(parts[1], body);
+      if (!updated) throw httpError(404, 'API Key 不存在');
+      if (updated.channel === 'openai') {
+        accounts.keyBindings?.clearBinding?.(parts[1]);
+      } else if (targetAccountId !== undefined) {
+        if (targetAccountId) accounts.keyBindings?.setBinding?.(parts[1], targetAccountId, { pinned: true });
+        else accounts.keyBindings?.clearBinding?.(parts[1]);
+      }
       return ok();
     }
     if (method === 'DELETE' && parts[1]) {
+      accounts.keyBindings?.clearBinding?.(parts[1]);
       store.deleteApiKey(parts[1]);
       return ok();
     }
@@ -415,7 +466,16 @@ function safeDownloadName(value) {
   return name || 'account';
 }
 
-// 本自然月的请求数和 token 数，和额度检查用的是同一个口径；boundAccountId 是「按 Key 分配」策略下绑定的账号
+function validateBoundAccountId(store, boundAccountId) {
+  if (boundAccountId === undefined) return undefined;
+  if (boundAccountId === null || boundAccountId === '' || boundAccountId === 'auto') return null;
+  if (typeof boundAccountId !== 'string' || !store.getAccount(boundAccountId)) {
+    throw httpError(400, '要绑定的 Codex 账号不存在', 'invalid_parameter');
+  }
+  return boundAccountId;
+}
+
+// 本自然月的请求数和 token 数，和额度检查用的是同一个口径；boundAccountId 是「按 Key 分配」或手动固定下绑定的账号
 function apiKeysWithUsage(store, requestLog) {
   const now = new Date();
   const usage = requestLog.keyUsage(new Date(now.getFullYear(), now.getMonth(), 1).getTime());
@@ -424,5 +484,6 @@ function apiKeysWithUsage(store, requestLog) {
     ...rest,
     monthUsage: usage[rest.id] || { requests: 0, tokens: 0 },
     boundAccountId: bindings[rest.id]?.accountId ?? null,
+    boundPinned: Boolean(bindings[rest.id]?.pinned),
   }));
 }

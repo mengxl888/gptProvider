@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 
 import { httpError } from './accounts.js';
 import { AppServerClient } from './appServer.js';
+import { ProxiedWebSocket, proxiedFetch } from './proxy.js';
 import { runTurn } from './turn.js';
 import { sendJson } from '../http.js';
 
@@ -37,7 +38,9 @@ export class FastBenchmark {
     this.codex = codex;
     this.AppServerClient = AppServerClientImpl;
     this.fetch = fetchImpl;
+    this.customFetch = fetchImpl !== fetch;
     this.WebSocket = WebSocketImpl;
+    this.customWebSocket = WebSocketImpl !== globalThis.WebSocket;
   }
 
   // 跑一种方式，结果直接作为 JSON 返回；失败时抛错（日志里记成失败），由页面决定要不要继续跑下一种。
@@ -96,8 +99,10 @@ export class FastBenchmark {
   async #official(spec, account, model, signal) {
     if (this.accounts.suspended) throw httpError(503, 'Codex 正在升级，请稍后再测', 'codex_upgrading');
     const { home, workspace } = this.accounts.paths(account.id);
+    const proxyEnv = await this.accounts.clientEnv?.(account.id);
     const client = new this.AppServerClient({
       cmd: this.accounts.cmd, codexHome: home, cwd: workspace, label: `${account.id}-fast-benchmark`,
+      env: proxyEnv,
       clientInfo: { name: 'codex_exec', title: 'Codex Exec', version: this.codex?.version || '0.0.0' },
       // 测速必须独立于后台当前档位：标准组明确关闭 Fast，Fast 组明确打开 Fast。
       // 否则后台设置为 Fast 时，标准组会继承 fast_mode，导致对照失真。
@@ -135,7 +140,10 @@ export class FastBenchmark {
   async #http(spec, account, model, signal) {
     const { payload, headers } = await this.#nativeRequest(spec, account, model);
     const meter = new Meter();
-    const upstream = await this.fetch(RESPONSES_URL, { method: 'POST', redirect: 'error', signal, headers, body: JSON.stringify(payload) });
+    const reqInit = { method: 'POST', redirect: 'error', signal, headers, body: JSON.stringify(payload) };
+    const upstream = account?.proxy
+      ? (this.customFetch ? await this.fetch(RESPONSES_URL, { ...reqInit, proxyUrl: account.proxy }) : await proxiedFetch(RESPONSES_URL, reqInit, account.proxy))
+      : await this.fetch(RESPONSES_URL, reqInit);
     if (!upstream.ok) {
       const text = (await upstream.text().catch(() => '')).slice(0, 300);
       throw httpError(upstream.status === 401 ? 503 : upstream.status, `上游返回 HTTP ${upstream.status}${text ? `：${text}` : ''}`, 'upstream_error');
@@ -158,12 +166,16 @@ export class FastBenchmark {
 
   // 官方客户端默认的传输方式：先建立 WebSocket，再发一条 response.create，事件和 SSE 里的一样，每条一个文本帧。
   async #websocket(spec, account, model, signal) {
-    if (typeof this.WebSocket !== 'function') throw httpError(501, '当前 Node 版本没有内置 WebSocket，无法测这一项', 'websocket_unavailable');
+    const WsImpl = account?.proxy && !this.customWebSocket ? ProxiedWebSocket : this.WebSocket;
+    if (typeof WsImpl !== 'function') throw httpError(501, '当前 Node 版本没有内置 WebSocket，无法测这一项', 'websocket_unavailable');
     const { payload, headers } = await this.#nativeRequest(spec, account, model);
     delete headers['content-type'];
     delete headers.accept;
     headers['openai-beta'] = WEBSOCKET_BETA;
-    const ws = new this.WebSocket(RESPONSES_URL.replace(/^http/, 'ws'), { headers });
+    const ws = new WsImpl(
+      RESPONSES_URL.replace(/^http/, 'ws'),
+      account?.proxy ? { headers, proxyUrl: account.proxy, signal } : { headers },
+    );
     const meter = new Meter();
     try {
       return await new Promise((resolve, reject) => {

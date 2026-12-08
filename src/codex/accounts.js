@@ -9,10 +9,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { AccountPicker, KeyBindings, accountUsable, accountWeight, limitExhausted } from './accountPicker.js';
+import { AccountPicker, KeyBindings, accountUsable, accountWeight, compareIdleLoad, limitExhausted } from './accountPicker.js';
 import { AccountQueue } from './accountQueue.js';
 import { AppServerClient } from './appServer.js';
 import { observeAppServerUserAgent } from './clientCompatibility.js';
+import { LocalProxyBridgePool, normalizeProxyUrl, probeAccountProxy, proxySummary } from './proxy.js';
 import { configServiceTier } from './serviceTier.js';
 
 // 网关只做对话和生图：关闭会让 Codex 动本机环境或调用额外服务的工具。
@@ -57,6 +58,13 @@ const MODEL_CATALOG_VERSION = 2;
 export const ACCOUNT_EXPORT_FORMAT = 'gptprovider-codex-account';
 export const ACCOUNT_EXPORT_VERSION = 1;
 const MAX_ACCOUNT_EXPORT_BYTES = 2 * 1024 * 1024;
+export const SESSION_OWNER_TTL_MS = 30 * 60_000;
+const MAX_SESSION_OWNERS = 2000;
+const CLIENT_ERROR_CODES = new Set([
+  'invalid_json', 'request_body_too_large', 'request_aborted', 'insufficient_quota',
+  'content_policy_violation', 'image_generation_rejected', 'invalid_parameter',
+  'unsupported_parameter', 'invalid_request', 'invalid_model', 'account_busy',
+]);
 
 export class AccountManager {
   constructor({ store, dataDir, cmd, featureNames, fetchImpl = fetch }) {
@@ -66,6 +74,8 @@ export class AccountManager {
     this.featureNames = featureNames;
     this.fetch = fetchImpl;
     this.clients = new Map();
+    this.clientStarts = new Map();
+    this.proxyBridges = new LocalProxyBridgePool();
     this.logins = new Map();
     this.loginResults = new Map();
     this.loginWaiters = new Map();
@@ -77,6 +87,8 @@ export class AccountManager {
     this.rateLimitResetRequests = new Map();
     this.rateLimitResetVersions = new Map();
     this.accountChanges = new Set();
+    this.cooldowns = new Map();
+    this.sessionOwners = new Map();
     this.picker = new AccountPicker();
     this.keyBindings = new KeyBindings(store);
     this.queue = new AccountQueue({
@@ -90,6 +102,7 @@ export class AccountManager {
   // 升级 codex 期间停掉所有 app-server，并拒绝新请求。
   async suspend() {
     this.suspended = true;
+    this.clientStarts.clear();
     const clients = [...this.clients.values()];
     this.clients.clear();
     await Promise.all(clients.map((c) => c.closeAndWait()));
@@ -139,17 +152,25 @@ export class AccountManager {
   }
 
   list() {
-    return this.store.data.accounts.map((a) => ({
-      ...a,
-      usable: this.usable(a),
-      quotaPaused: a.status === 'ready' && a.enabled !== false && this.#pauseExhausted() && limitExhausted(a),
-      login: this.logins.get(a.id) || null,
-      loginResult: this.loginResults.get(a.id) || null,
-      running: this.clients.has(a.id),
-      queue: this.queue.snapshot(a.id),
-      limited: this.queue.blocked(a.id)?.limit ?? null,
-      credentials: this.#credentialsInfo(a.id),
-    }));
+    const now = Date.now();
+    return this.store.data.accounts.map((a) => {
+      const cooling = this.cooldownInfo?.(a.id, now) || null;
+      return {
+        ...a,
+        proxy: proxySummary(a.proxy),
+        proxyCheck: a.proxyCheck || null,
+        usable: this.usable(a),
+        quotaPaused: a.status === 'ready' && a.enabled !== false && this.#pauseExhausted() && limitExhausted(a),
+        coolingUntil: cooling ? cooling.until : null,
+        cooldownReason: cooling ? cooling.reason : null,
+        login: this.logins.get(a.id) || null,
+        loginResult: this.loginResults.get(a.id) || null,
+        running: this.clients.has(a.id),
+        queue: this.queue.snapshot(a.id),
+        limited: this.queue.blocked(a.id)?.limit ?? null,
+        credentials: this.#credentialsInfo(a.id),
+      };
+    });
   }
 
   // 只取 auth.json 的大小和修改时间（Codex 刷新令牌时会重写它），不读内容。
@@ -191,6 +212,7 @@ export class AccountManager {
         planType: account.planType || null,
         enabled: account.enabled !== false,
         weight: Number.isInteger(account.weight) ? account.weight : 1,
+        ...(account.proxy ? { proxy: account.proxy } : {}),
       },
       auth,
     };
@@ -199,7 +221,7 @@ export class AccountManager {
   // 导入时始终生成新的内部账号 ID，避免覆盖本机已有账号或写入可控路径。
   async importAccount(bundle) {
     const parsed = validateAccountExport(bundle);
-    const account = this.createAccount(parsed.account.label);
+    const account = this.createAccount(parsed.account.label, { proxy: parsed.account.proxy });
     const id = account.id;
     const { home, workspace } = this.paths(id);
     try {
@@ -227,7 +249,7 @@ export class AccountManager {
 
   // ---- app-server 进程 ----
 
-  #writeCodexConfig(home) {
+  #writeCodexConfig(home, account = null) {
     const settings = this.store.data.settings;
     const lines = [
       '# 由 codex_local_gateway 生成，每次启动该账号的 app-server 时覆盖',
@@ -242,6 +264,12 @@ export class AccountManager {
     ];
     if (settings.serviceTierMode === 'fast') lines.push('fast_mode = true');
     if (settings.serviceTierMode === 'standard') lines.push('fast_mode = false');
+    // 配置了专属代理 IP 时，禁止 Codex 走宿主系统代理或在代理不可用时回退直连，防止真实出口 IP 泄漏
+    if (account?.proxy) {
+      for (const name of ['respect_system_proxy', 'system_proxy_fallback']) {
+        if (this.featureNames.size === 0 || this.featureNames.has(name)) lines.push(`${name} = false`);
+      }
+    }
     for (const name of CHAT_ONLY_DISABLED_FEATURES) {
       if (this.featureNames.size === 0 || this.featureNames.has(name)) lines.push(`${name} = false`);
     }
@@ -254,6 +282,11 @@ export class AccountManager {
     fs.writeFileSync(path.join(home, 'config.toml'), `${lines.join('\n')}\n`);
   }
 
+  async clientEnv(id) {
+    const account = this.store.getAccount(id);
+    return account?.proxy ? this.proxyBridges.envFor(account.proxy) : null;
+  }
+
   async getClient(id) {
     if (this.suspended) throw httpError(503, 'Codex 正在升级，请稍后重试', 'codex_upgrading');
     const existing = this.clients.get(id);
@@ -261,35 +294,64 @@ export class AccountManager {
       await existing.start();
       return existing;
     }
+    const pending = this.clientStarts.get(id);
+    if (pending) return pending;
 
-    const { home, workspace } = this.paths(id);
-    fs.mkdirSync(home, { recursive: true });
-    fs.mkdirSync(workspace, { recursive: true });
-    this.#writeCodexConfig(home);
+    const startPromise = (async () => {
+      const account = this.store.getAccount(id);
+      const proxyEnv = account?.proxy ? await this.proxyBridges.envFor(account.proxy) : null;
+      const { home, workspace } = this.paths(id);
+      fs.mkdirSync(home, { recursive: true });
+      fs.mkdirSync(workspace, { recursive: true });
+      this.#writeCodexConfig(home, account);
 
-    const client = new AppServerClient({ cmd: this.cmd, codexHome: home, cwd: workspace, label: id });
-    this.clients.set(id, client);
-    client.on('exit', () => {
-      if (this.clients.get(id) === client) this.clients.delete(id);
+      const client = new AppServerClient({ cmd: this.cmd, codexHome: home, cwd: workspace, label: id, env: proxyEnv });
+      this.clients.set(id, client);
+      client.on('exit', () => {
+        if (this.clients.get(id) === client) this.clients.delete(id);
+      });
+      client.on('notification', (method, params) => this.#onNotification(id, method, params));
+      try {
+        observeAppServerUserAgent((await client.start())?.userAgent);
+      } catch (err) {
+        if (this.clients.get(id) === client) this.clients.delete(id);
+        client.close();
+        throw err;
+      }
+      return client;
+    })().finally(() => {
+      if (this.clientStarts.get(id) === startPromise) this.clientStarts.delete(id);
     });
-    client.on('notification', (method, params) => this.#onNotification(id, method, params));
-    try {
-      observeAppServerUserAgent((await client.start())?.userAgent);
-    } catch (err) {
+
+    this.clientStarts.set(id, startPromise);
+    return startPromise;
+  }
+
+  restartAccount(id) {
+    this.clientStarts.delete(id);
+    const client = this.clients.get(id);
+    if (client) {
       this.clients.delete(id);
-      client.close();
-      throw err;
+      if (!client.exited) client.close();
     }
-    return client;
   }
 
   restartAll() {
+    this.clientStarts.clear();
     for (const client of this.clients.values()) client.close();
     this.clients.clear();
   }
 
   shutdown() {
+    this.clientStarts.clear();
     for (const client of this.clients.values()) client.close();
+    this.proxyBridges.closeAll();
+  }
+
+  #releaseUnusedBridge(proxyUrl) {
+    if (!proxyUrl) return;
+    const stillUsed = this.store.data.accounts.some((a) => a.proxy === proxyUrl);
+    if (!stillUsed) this.proxyBridges.close(proxyUrl);
   }
 
   #onNotification(id, method, params) {
@@ -353,9 +415,10 @@ export class AccountManager {
     this.store.upsertAccount(patch);
   }
 
-  // ---- 登录 ----
+  // ---- 登录与代理配置 ----
 
-  createAccount(label) {
+  createAccount(label, { proxy = null, defaultProtocol = 'socks5' } = {}) {
+    const normalizedProxy = proxy != null ? normalizeProxyUrl(proxy, { defaultProtocol }) : null;
     const id = crypto.randomUUID().slice(0, 8);
     return this.store.upsertAccount({
       id,
@@ -364,6 +427,8 @@ export class AccountManager {
       email: null,
       planType: null,
       error: null,
+      proxy: normalizedProxy,
+      proxyCheck: null,
       rateLimits: null,
       rateLimitResetCredits: null,
       rateLimitResetCreditsCheckedAt: null,
@@ -373,6 +438,47 @@ export class AccountManager {
       createdAt: new Date().toISOString(),
       lastCheckedAt: null,
     });
+  }
+
+  updateProxy(id, rawProxy, { defaultProtocol = 'socks5' } = {}) {
+    const before = this.store.getAccount(id);
+    if (!before) throw httpError(404, '账号不存在');
+    const previousProxy = before.proxy || null;
+    const nextProxy = rawProxy == null
+      ? null
+      : normalizeProxyUrl(rawProxy, { defaultProtocol, existingProxy: previousProxy });
+    const changed = previousProxy !== nextProxy;
+    const saved = this.store.upsertAccount({
+      id,
+      proxy: nextProxy,
+      proxyCheck: changed ? null : (before.proxyCheck || null),
+    });
+    this.clearCooldown?.(id);
+    if (changed) {
+      this.restartAccount(id);
+      this.#releaseUnusedBridge(previousProxy);
+    }
+    return { account: saved, changed, previousProxy };
+  }
+
+  async testProxy(id, { proxy, defaultProtocol = 'socks5', probeUrl, timeoutMs, fetchFn } = {}) {
+    if (id != null) {
+      const before = this.store.getAccount(id);
+      if (!before) throw httpError(404, '账号不存在');
+      const targetProxy = proxy !== undefined
+        ? normalizeProxyUrl(proxy, { defaultProtocol, existingProxy: before.proxy || null })
+        : (before.proxy || null);
+      if (!targetProxy) throw httpError(400, '该账号尚未配置代理 IP，请先输入代理地址', 'invalid_proxy');
+      const result = await probeAccountProxy(targetProxy, { probeUrl, timeoutMs, fetchFn });
+      if (this.store.getAccount(id)?.proxy === targetProxy) {
+        this.store.upsertAccount({ id, proxyCheck: result });
+        if (result.ok) this.clearCooldown?.(id);
+      }
+      return result;
+    }
+    const targetProxy = normalizeProxyUrl(proxy, { defaultProtocol });
+    if (!targetProxy) throw httpError(400, '请先输入要测试的代理地址', 'invalid_proxy');
+    return probeAccountProxy(targetProxy, { probeUrl, timeoutMs, fetchFn });
   }
 
   // method: 'browser' 走本机浏览器 OAuth 回调；'device' 走设备码。
@@ -715,14 +821,20 @@ export class AccountManager {
 
   async remove(id) {
     return this.#changeAccount(id, async () => {
+      const oldProxy = this.store.getAccount(id)?.proxy || null;
       await this.cancelLogin(id);
+      this.clientStarts.delete(id);
       const client = this.clients.get(id);
       if (client && !client.exited) {
         await client.request('account/logout', {}).catch(() => {});
         client.close();
       }
       this.clients.delete(id);
+      this.clearCooldown(id);
+      this.#clearSessionOwnerForAccount(id);
+      this.keyBindings.clearAccount(id);
       this.store.removeAccount(id);
+      this.#releaseUnusedBridge(oldProxy);
       // 等子进程退出后再删目录，Windows 上文件被占用时删除会失败。
       setTimeout(() => {
         fs.rm(this.paths(id).root, { recursive: true, force: true }, () => {});
@@ -759,13 +871,115 @@ export class AccountManager {
     this.refreshStatus(id).catch(() => {});
   }
 
-  // 按调用策略给这次请求选账号。needsImage 只在能生图的账号里选；affinityKey 让同一会话固定在同一个账号；
-  // apiKeyId 在「按 Key 分配」策略下决定用哪个账号。限额（并发、每分钟次数）已满的账号先让给其他账号，见 accountPicker.js。
-  // 没有可参与轮询的账号时退回当前账号；「当前账号」策略下当前账号不能用（停用、额度用完自动停用、登录失效）或已满时改用其他可用账号。
+  cooldownInfo(id, now = Date.now()) {
+    const entry = this.cooldowns.get(id);
+    if (!entry) return null;
+    if (entry.until <= now) {
+      this.cooldowns.delete(id);
+      return null;
+    }
+    return entry;
+  }
+
+  isCooling(id, now = Date.now()) {
+    return Boolean(this.cooldownInfo(id, now));
+  }
+
+  clearCooldown(id) {
+    this.cooldowns.delete(id);
+  }
+
+  // 根据每次上游尝试的真实结果自动维护账号短时冷却（429 限流、代理连接失败、过载、上游连接异常）：
+  // 冷却期间新会话优先分流到其他空闲健康账号，成功后立即解除冷却；下游输入错误不触发冷却。
+  observeAttempt(event, now = Date.now()) {
+    const id = event?.id;
+    if (!id || !this.store.getAccount(id)) return;
+    if (event.ok) {
+      this.cooldowns.delete(id);
+      return;
+    }
+    const status = Number(event.status) || 500;
+    const code = event.code || null;
+    if (CLIENT_ERROR_CODES.has(code) || status === 400 || status === 413 || status === 422 || status === 499) {
+      return;
+    }
+    const prev = this.cooldowns.get(id);
+    const failures = (prev && prev.until > now - 5 * 60_000 ? prev.failures : 0) + 1;
+    let durationMs = 0;
+    let reason = null;
+    if (status === 429) {
+      const retrySec = Number(event.retryAfter);
+      durationMs = Math.min(120_000, Math.max(15_000, Number.isFinite(retrySec) && retrySec > 0 ? retrySec * 1000 : 30_000));
+      reason = 'rate_limit';
+      this.refreshAfterLimit(id);
+    } else if (code === 'proxy_error') {
+      durationMs = Math.min(120_000, 15_000 * (2 ** Math.min(failures - 1, 3)));
+      reason = 'proxy_error';
+    } else if (code === 'account_auth_failed' || code === 'responses_auth_unavailable' || status === 401 || status === 403) {
+      durationMs = Math.min(120_000, 30_000 * (2 ** Math.min(failures - 1, 2)));
+      reason = 'auth_error';
+    } else if (status === 503 || code === 'server_is_overloaded' || code === 'server_overloaded' || code === 'serverOverloaded' || code === 'policy_capacity_unavailable') {
+      durationMs = 10_000;
+      reason = 'overloaded';
+    } else if (status === 502 || status === 504 || code === 'upstream_unreachable' || code === 'websocket_upstream_error' || code === 'upstream_disconnected') {
+      durationMs = Math.min(60_000, 15_000 * (2 ** Math.min(failures - 1, 2)));
+      reason = 'transport_error';
+    }
+    if (durationMs > 0) {
+      this.cooldowns.set(id, {
+        until: Math.max(prev?.until || 0, now + durationMs),
+        reason,
+        status,
+        code,
+        failures,
+        updatedAt: now,
+      });
+    }
+  }
+
+  #sessionScope(apiKeyId, affinity) {
+    if (!affinity) return null;
+    return `${apiKeyId || 'anon'}\0${affinity}`;
+  }
+
+  #rememberSessionOwner(scope, accountId, now = Date.now()) {
+    if (!scope || !accountId) return;
+    this.sessionOwners.delete(scope);
+    this.sessionOwners.set(scope, { accountId, at: now });
+    while (this.sessionOwners.size > MAX_SESSION_OWNERS) {
+      this.sessionOwners.delete(this.sessionOwners.keys().next().value);
+    }
+  }
+
+  #activeSessionOwner(scope, { needsImage, hasRoom, now = Date.now() }) {
+    if (!scope) return null;
+    const entry = this.sessionOwners.get(scope);
+    if (!entry) return null;
+    if (now - entry.at > SESSION_OWNER_TTL_MS) {
+      this.sessionOwners.delete(scope);
+      return null;
+    }
+    const account = this.store.getAccount(entry.accountId);
+    if (!account || !this.usable(account) || accountWeight(account) <= 0) return null;
+    if (needsImage && !this.supportsImageGeneration(account)) return null;
+    if (limitExhausted(account, now) || this.isCooling(account.id, now) || !hasRoom(account.id)) return null;
+    return account;
+  }
+
+  #clearSessionOwnerForAccount(accountId) {
+    for (const [scope, entry] of [...this.sessionOwners.entries()]) {
+      if (entry.accountId === accountId) this.sessionOwners.delete(scope);
+    }
+  }
+
+  // 按调用策略给这次请求选账号。needsImage 只在能生图的账号里选；affinityKey 让同一活跃多轮会话粘在同一账号以复用提示词缓存与持久 WS；
+  // apiKeyId 在「按 Key 分配」策略（或手动固定绑定）下将 Key 固定到一个主账号。限额已满或处于冷却的账号优先切换到其他空闲账号。
+  // 没有可参与轮询的账号时退回当前账号；「当前账号」策略下当前账号不能用（停用、额度用完自动停用、登录失效、冷却）或已满时改用其他空闲可用账号。
   // retry 是这个请求的换账号记录 {tried, current, needsImage}：已经失败过的账号不会再选，见 server.js。
-  // note 是可选的输出：首选账号因为限额满了被跳过时记下 note.skipped。
-  pickAccount({ needsImage = false, affinityKey = null, apiKeyId = null, limitExempt = false, retry = null, note = null } = {}) {
+  // note 是可选的输出：首选账号因为限额满了或冷却被跳过时记下 note.skipped。
+  pickAccount({ needsImage = false, affinityKey = null, apiKeyId = null, limitExempt = false, retry = null, note = null, now = Date.now() } = {}) {
     const pinned = retry?.pinned;
+    const sessionScope = this.#sessionScope(apiKeyId, affinityKey);
     if (pinned) {
       retry.pinned = null;
       retry.current = pinned;
@@ -777,38 +991,58 @@ export class AccountManager {
     }
     const hasRoom = (id) => !this.queue.blocked(id, { limitExempt });
     const account = retry?.tried.size
-      ? this.#pickRetry(retry, needsImage, hasRoom)
-      : this.#pick({ needsImage, affinityKey, apiKeyId, hasRoom, note });
+      ? this.#pickRetry(retry, needsImage, hasRoom, now)
+      : this.#pick({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, note, now });
+    if (sessionScope && account) this.#rememberSessionOwner(sessionScope, account.id, now);
     if (retry) Object.assign(retry, { current: account.id, needsImage });
     return account;
   }
 
-  #pick({ needsImage, affinityKey, apiKeyId, hasRoom, note }) {
+  #pick({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, note, now }) {
+    // 活跃多轮会话（如已经溢出到备用空闲账号的长上下文对话）只要当前所属账号仍健康且有余量，继续固定在该账号上，
+    // 避免主账号恢复后会话中途跳回导致 100k+ 提示词缓存失效与 WebSocket 重连；新会话不受影响，自动回到主账号。
+    const stickyOwner = this.#activeSessionOwner(sessionScope, { needsImage, hasRoom, now });
+    if (stickyOwner) return stickyOwner;
+
     const strategy = this.store.data.settings.accountStrategy;
+    const loadOf = (id) => this.queue.snapshot(id, now);
+    const isCooling = (id) => this.isCooling(id, now);
     const options = {
       affinityKey,
       apiKeyId,
       bindings: this.keyBindings,
       hasRoom,
+      loadOf,
+      isCooling,
+      now,
       note,
       pauseExhausted: this.#pauseExhausted(),
       filter: needsImage ? (a) => this.supportsImageGeneration(a) : undefined,
     };
+    // 手动固定绑定的 Key 即便在非 api_key 全局策略下也优先走其指定账号
+    if (apiKeyId && this.keyBindings.isPinned(apiKeyId)) {
+      const picked = this.picker.pick(this.store.data.accounts, { ...options, strategy: 'api_key' });
+      if (picked) return picked;
+    }
     const active = this.store.getAccount(this.store.data.activeAccountId);
-    const activeUsable = Boolean(active && this.usable(active));
+    const activeUsable = Boolean(active && this.usable(active) && (!needsImage || this.supportsImageGeneration(active)));
     if (!strategy || strategy === 'active') {
-      if (activeUsable && hasRoom(active.id)) return active;
+      if (activeUsable && hasRoom(active.id) && !isCooling(active.id)) return active;
       if (activeUsable) {
-        // 当前账号满了：临时借用其他有余量的账号；都满了仍用当前账号，由限额报繁忙、再走失败兜底。
+        // 当前账号满了或冷却中：临时借用其他最空闲且有余量的账号；都没有时仍用当前账号。
         const other = this.picker.pick(this.store.data.accounts.filter((a) => a.id !== active.id), { ...options, note: null, strategy: 'weighted' });
-        if (!other || !hasRoom(other.id)) return active;
-        if (note) note.skipped = active.id;
+        if (!other || !hasRoom(other.id) || (isCooling(active.id) && isCooling(other.id))) return active;
+        if (note) {
+          note.skipped = active.id;
+          note.reason = !hasRoom(active.id) ? 'limit' : 'cooling';
+        }
         return other;
       }
-      return this.picker.pick(this.store.data.accounts, { ...options, strategy: 'weighted' }) || this.#noAccount();
+      return this.picker.pick(this.store.data.accounts, { ...options, strategy: 'weighted' })
+        || (active && this.usable(active) ? active : this.#noAccount());
     }
     return this.picker.pick(this.store.data.accounts, { ...options, strategy })
-      || (activeUsable ? active : this.#noAccount());
+      || (active && this.usable(active) ? active : this.#noAccount());
   }
 
   // 没有账号可用：报出当前账号为什么不能用。
@@ -820,16 +1054,21 @@ export class AccountManager {
     throw httpError(503, '当前账号的 Codex 额度已用完（已自动停用），也没有其他可用的账号', 'account_quota_exhausted');
   }
 
-  // 换账号重试：在没试过的账号里按权重选（平均轮询时轮流选），优先有限额余量的，不再回到已经失败的账号。
-  #pickRetry(retry, needsImage, hasRoom) {
-    const account = this.picker.pick(this.store.data.accounts.filter((a) => !retry.tried.has(a.id)), {
-      strategy: this.store.data.settings.accountStrategy === 'even' ? 'even' : 'weighted',
-      pauseExhausted: this.#pauseExhausted(),
-      hasRoom,
-      filter: needsImage ? (a) => this.supportsImageGeneration(a) : undefined,
-    });
-    if (!account) throw httpError(503, '没有其他可用的账号可以重试', 'no_retry_account');
-    return account;
+  // 换账号重试：在没试过的可用账号里优先挑选「非冷却 + 完全空闲（active===0）+ 低 RPM + 额度充裕」的账号，不再回到已经失败的账号。
+  #pickRetry(retry, needsImage, hasRoom, now = Date.now()) {
+    const loadOf = (id) => this.queue.snapshot(id, now);
+    const isCooling = (id) => this.isCooling(id, now);
+    const untried = this.store.data.accounts.filter((a) => !retry.tried.has(a.id)
+      && this.usable(a)
+      && accountWeight(a) > 0
+      && (!needsImage || this.supportsImageGeneration(a)));
+    const fresh = untried.filter((a) => !limitExhausted(a, now));
+    const base = fresh.length ? fresh : untried;
+    const open = base.filter((a) => hasRoom(a.id));
+    const candidates = [...(open.length ? open : base)];
+    if (!candidates.length) throw httpError(503, '没有其他可用的账号可以重试', 'no_retry_account');
+    candidates.sort((a, b) => compareIdleLoad(a, b, { loadOf, isCooling, now }));
+    return candidates[0];
   }
 
   // 还有没试过、可以换过去的账号吗：能接请求、权重大于 0、限额没满，需要生图时还要能生图。
@@ -846,9 +1085,11 @@ export class AccountManager {
   }
 
   // 「按 Key 分配」：在 records（这次请求能用的账号）里给这个 Key 选账号，绑定规则见 accountPicker.js 的 KeyBindings。
-  pickForKey(records, apiKeyId, { hasRoom = () => true, note = null } = {}) {
+  pickForKey(records, apiKeyId, { hasRoom = () => true, note = null, now = Date.now() } = {}) {
     const general = this.store.data.accounts.filter((a) => this.usable(a) && accountWeight(a) > 0);
-    return this.keyBindings.pick(apiKeyId, { pool: records, general, hasRoom, note });
+    const loadOf = (id) => this.queue.snapshot(id, now);
+    const isCooling = (id) => this.isCooling(id, now);
+    return this.keyBindings.pick(apiKeyId, { accounts: this.store.data.accounts, pool: records, general, hasRoom, loadOf, isCooling, now, note });
   }
 
   // 选好账号后立即检查限额；已满则交给失败兜底，不等待空位。
@@ -873,7 +1114,7 @@ export class AccountManager {
       const skipped = this.store.getAccount(note.skipped);
       req?.log?.diag?.({ accountLimitSkipped: {
         account: skipped?.email || skipped?.label || note.skipped,
-        limit: this.queue.blocked(note.skipped, { limitExempt: options.limitExempt })?.limit ?? null,
+        limit: this.queue.blocked(note.skipped, { limitExempt: options.limitExempt })?.limit ?? note.reason ?? null,
       } });
     }
     if (res.destroyed) {
@@ -1028,11 +1269,13 @@ function validateAccountExport(bundle) {
   if (!Number.isInteger(weight) || weight < 0 || weight > 100) {
     throw httpError(400, '账号 JSON 的权重必须是 0–100 的整数', 'invalid_account_export');
   }
+  const proxy = source.proxy == null ? null : normalizeProxyUrl(String(source.proxy));
   return {
     account: {
       label: label || '导入账号',
       enabled: source.enabled !== false,
       weight,
+      proxy,
     },
     auth: bundle.auth,
   };

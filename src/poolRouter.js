@@ -148,9 +148,10 @@ export class PoolRouter {
     }
     const tried = new Set();
     const key = affinityKey(body, req.headers);
-    // 受信任 Key 的子 Agent 请求不占账号并发，选节点时也按同样的口径判断账号满没满。
+    // 受信任 Key 的子 Agent 请求不占账号并发，选节点时也按同样的口径判断账号满没满；处于异常冷却的账号也优先让给健康节点。
     const limitExempt = endpoint === 'responses' && subagentLimitExempt(req, body);
-    const room = (node) => node.type !== 'account' || !this.accounts.accountBlocked?.(node.id, { limitExempt });
+    const room = (node) => node.type !== 'account'
+      || (!this.accounts.accountBlocked?.(node.id, { limitExempt }) && !this.accounts.isCooling?.(node.id));
     const previousResponseId = endpoint === 'responses' ? body.previous_response_id : null;
     if (previousResponseId != null && (typeof previousResponseId !== 'string' || !previousResponseId || previousResponseId.length > 512)) {
       throw httpError(400, 'previous_response_id 必须是有效响应 ID', 'invalid_previous_response_id');

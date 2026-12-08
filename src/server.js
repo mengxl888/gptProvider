@@ -56,10 +56,10 @@ const poolRouter = new PoolRouter({ store, accounts, upstreams });
 const updater = new AppUpdater({ config });
 const accountResponses = new CodexResponsesProxy({ accounts, store, codex });
 const alerts = new AlertMonitor({ store, accounts, appVersion: config.appVersion });
-// 每次尝试的结果交给告警统计失败率；账号遇到 429 时尽快刷新额度，额度用完自动停用才能及时生效
+// 每次尝试的结果交给告警统计失败率，并由账号池自动维护短时冷却（429 限流刷新额度、代理异常避让、成功立即解除）
 requestLog.onAttempt = (event) => {
   alerts.record(event);
-  if (!event.ok && event.status === 429 && store.getAccount(event.id)) accounts.refreshAfterLimit(event.id);
+  accounts.observeAttempt(event);
 };
 const fastBenchmark = new FastBenchmark({ accounts, proxy: accountResponses, codex });
 const ctx = { store, accounts, upstreams, images, codex, requestLog, updater, accountResponses, fastBenchmark, alerts, pricing, restart };

@@ -19,6 +19,12 @@ export class RoutingCookies {
     this.#jars.delete(scope);
   }
 
+  clearByPrefix(prefix) {
+    for (const scope of [...this.#jars.keys()]) {
+      if (scope.startsWith(prefix)) this.#jars.delete(scope);
+    }
+  }
+
   // 这次请求要带的 Cookie：header 是请求头的值（没有可带的为 null），names 只用于日志。
   get(scope, url, now = Date.now()) {
     const jar = this.#jars.get(scope);

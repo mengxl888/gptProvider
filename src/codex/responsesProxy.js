@@ -6,6 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 import { affinityKey } from './accountPicker.js';
 import { httpError } from './accounts.js';
+import { ProxiedWebSocket, proxiedFetch, proxySummary } from './proxy.js';
 import { readResponseError } from './responseErrors.js';
 import { codexCliUserAgent, codexIdentityForUserAgent, normalizeSystemMessages, responsesUserAgent } from './clientCompatibility.js';
 import { isOverloaded, responseErrorStatus, waitForOverloadRetry } from './responseRetry.js';
@@ -104,11 +105,15 @@ export function needsNativeResponses(body, headers = {}) {
 }
 
 export class CodexResponsesProxy {
-  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl }) {
+  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl, httpUrl = RESPONSES_URL, wsUrl }) {
     this.accounts = accounts;
     this.store = store;
     this.codex = codex;
+    this.httpUrl = httpUrl;
+    this.wsUrl = wsUrl || httpUrl.replace(/^http/, 'ws');
     this.fetch = fetchImpl;
+    this.customFetch = fetchImpl !== fetch;
+    this.customWebSocket = WebSocketImpl !== undefined;
     this.explicitWebSocket = WebSocketImpl !== undefined || fetchImpl === fetch;
     const wsCandidate = WebSocketImpl !== undefined ? WebSocketImpl : (fetchImpl === fetch ? globalThis.WebSocket : null);
     this.WebSocket = typeof wsCandidate === 'function' ? wsCandidate : null;
@@ -119,6 +124,32 @@ export class CodexResponsesProxy {
 
   closeSessions() {
     this.wsPool.closeAll();
+  }
+
+  resetAccountTransport(accountId) {
+    if (!accountId) return;
+    const prefix = `${accountId}\0`;
+    this.wsPool.closeByPrefix(prefix);
+    this.routingCookies.clearByPrefix(prefix);
+    for (const key of [...this.turnStates.keys()]) {
+      if (key.startsWith(prefix)) this.turnStates.delete(key);
+    }
+  }
+
+  #wsImplFor(account) {
+    if (account?.proxy) {
+      if (this.customWebSocket) return this.WebSocket;
+      return this.customFetch ? null : ProxiedWebSocket;
+    }
+    return this.WebSocket;
+  }
+
+  #fetchFor(account, url, init) {
+    if (account?.proxy) {
+      if (this.customFetch) return this.fetch(url, { ...init, proxyUrl: account.proxy });
+      return proxiedFetch(url, init, account.proxy);
+    }
+    return this.fetch(url, init);
   }
 
   checkFast(req, res, accountId, model) {
@@ -170,6 +201,7 @@ export class CodexResponsesProxy {
     linkFollowUp(req.log, threadKey, startedAt, client.turnId, inputItems);
     const diag = { phase: 'auth', handlerMs: ms(), attempts: 0, events: 0, items: 0, bytes: 0 };
     if (fastCheck) diag.fastCheck = true;
+    if (account.proxy) diag.proxy = proxySummary(account.proxy)?.short || 'configured';
     diag.tier = { requested: clip(body.service_tier, 20), sent: clip(payload.service_tier, 20), early: null, actual: null };
     if (payload.service_tier === 'priority') {
       diag.tier.accountSupports = this.accounts.supportsServiceTier?.(account.id, payload.model, 'priority') ?? null;
@@ -224,12 +256,13 @@ export class CodexResponsesProxy {
       const authState = { auth };
       const rawTransport = this.store?.data?.settings?.responsesTransport;
       const transport = RESPONSES_TRANSPORTS.includes(rawTransport) ? rawTransport : DEFAULT_RESPONSES_TRANSPORT;
+      const wsImpl = this.#wsImplFor(account);
       diag.transportMode = transport;
-      if (transport === 'websocket' && !this.WebSocket && this.explicitWebSocket) {
+      if (transport === 'websocket' && !wsImpl && this.explicitWebSocket) {
         diag.transport = 'websocket';
         throw httpError(502, '当前运行环境不支持 WebSocket v2（已配置为仅 WebSocket v2）', 'websocket_unavailable');
       }
-      const useWebSocket = Boolean(this.WebSocket) && transport !== 'http';
+      const useWebSocket = Boolean(wsImpl) && transport !== 'http';
       const allowHttpFallback = transport === 'auto';
       if (useWebSocket) {
         const wsState = { tracker: null, stream: null, forwardedFailure: false };
@@ -237,7 +270,7 @@ export class CodexResponsesProxy {
           await this.#runWebSocket({
             req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
             systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce: hasTurnId,
-            sessionTurnState, diag, ms, abort, resetIdle, wsState,
+            sessionTurnState, diag, ms, abort, resetIdle, wsState, wsImpl,
           });
           auth = authState.auth;
           tracker = wsState.tracker;
@@ -277,15 +310,15 @@ export class CodexResponsesProxy {
           diag.requestMs ??= ms();
           // 路由 Cookie 还会把请求固定到同一组后端，但不同服务档位不能共用一份
           // Cookie；否则从 default 切到 priority 后，旧的标准档粘性路由可能覆盖 Fast。
-          const routingScope = this.#routingScope(account.id, payload.service_tier);
-          const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, RESPONSES_URL);
+          const routingScope = this.#routingScope(account, payload.service_tier);
+          const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, this.httpUrl);
           const headers = this.#headers(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState);
           diag.wire = {
             originator: headers.originator,
             version: clip(headers.version, 40),
             routingHint: clip(headers['x-codex-routing-hint'], 120),
           };
-          upstream = await this.fetch(RESPONSES_URL, {
+          upstream = await this.#fetchFor(account, this.httpUrl, {
             method: 'POST',
             redirect: 'error',
             signal: abort.signal,
@@ -420,9 +453,9 @@ export class CodexResponsesProxy {
           const tierMismatch = requestedTier && terminalTier !== requestedTier;
           if (tierMismatch) this.routingCookies.clear(pendingRouting.scope);
           const targetScope = tierMismatch
-            ? (terminalTier ? this.#routingScope(account.id, terminalTier) : null)
+            ? (terminalTier ? this.#routingScope(account, terminalTier) : null)
             : pendingRouting.scope;
-          if (targetScope) diag.routing.received = this.routingCookies.store(targetScope, RESPONSES_URL, pendingRouting.setCookies);
+          if (targetScope) diag.routing.received = this.routingCookies.store(targetScope, this.httpUrl, pendingRouting.setCookies);
         }
       }
       const response = tracker.response;
@@ -561,10 +594,10 @@ export class CodexResponsesProxy {
   async #runWebSocket({
     req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
     systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce,
-    sessionTurnState, diag, ms, abort, resetIdle, wsState,
+    sessionTurnState, diag, ms, abort, resetIdle, wsState, wsImpl,
   }) {
-    const wsKey = !fastCheck && threadKey ? `${account.id}\0${threadKey}\0${payload.service_tier || 'auto'}` : null;
-    const routingScope = this.#routingScope(account.id, payload.service_tier);
+    const wsKey = !fastCheck && threadKey ? `${account.id}\0${account.proxy || 'direct'}\0${threadKey}\0${payload.service_tier || 'auto'}` : null;
+    const routingScope = this.#routingScope(account, payload.service_tier);
     let retriedStale = false;
     let refreshedAuth = false;
     let retriedOverload = false;
@@ -576,7 +609,7 @@ export class CodexResponsesProxy {
       diag.transport = 'websocket';
       diag.attempts++;
       diag.requestMs ??= ms();
-      const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, RESPONSES_URL);
+      const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, this.httpUrl);
       const headers = this.#wsHeaders(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState);
       diag.wire = {
         originator: headers.originator,
@@ -590,12 +623,13 @@ export class CodexResponsesProxy {
       if (!entry) {
         try {
           entry = await openWebSocket(
-            this.WebSocket,
-            RESPONSES_WS_URL,
+            wsImpl,
+            this.wsUrl,
             headers,
             abort.signal,
             fastCheck ? FAST_CHECK_TIMEOUT_MS : WS_CONNECT_TIMEOUT_MS,
             auth.accessToken,
+            account.proxy || null,
           );
         } catch (err) {
           if (!abort.signal.aborted && !res.destroyed) err.wsFallbackable = true;
@@ -835,8 +869,10 @@ export class CodexResponsesProxy {
     return this.#headers(clientHeaders, auth, codexCliUserAgent(this.codex.version), payload, null);
   }
 
-  #routingScope(accountId, serviceTier) {
-    return `${accountId}\0${serviceTier || 'auto'}`;
+  #routingScope(account, serviceTier) {
+    const id = typeof account === 'string' ? account : account?.id;
+    const proxyKey = typeof account === 'object' && account?.proxy ? account.proxy : 'direct';
+    return `${id}\0${proxyKey}\0${serviceTier || 'auto'}`;
   }
 
   #getTurnState(accountId, threadKey) {
@@ -1004,18 +1040,27 @@ class WsSessionPool {
     this.#idle.set(key, entry);
   }
 
+  closeByPrefix(prefix) {
+    for (const [key, entry] of [...this.#idle.entries()]) {
+      if (key.startsWith(prefix)) {
+        this.#idle.delete(key);
+        entry.close();
+      }
+    }
+  }
+
   closeAll() {
     for (const entry of this.#idle.values()) entry.close();
     this.#idle.clear();
   }
 }
 
-function openWebSocket(WebSocketImpl, url, headers, signal, timeoutMs, accessToken) {
+function openWebSocket(WebSocketImpl, url, headers, signal, timeoutMs, accessToken, proxyUrl = null) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason || new Error('已取消'));
     let ws;
     try {
-      ws = new WebSocketImpl(url, { headers });
+      ws = new WebSocketImpl(url, proxyUrl ? { headers, proxyUrl, connectTimeoutMs: timeoutMs, signal } : { headers });
     } catch (err) {
       return reject(new Error(`创建 WebSocket 失败：${err.message}`));
     }
@@ -1041,8 +1086,13 @@ function openWebSocket(WebSocketImpl, url, headers, signal, timeoutMs, accessTok
       resolve(new WsSessionEntry(ws, accessToken));
     };
     const onError = (event) => {
-      const message = event?.error?.message || event?.message || '上游拒绝了 WebSocket 握手';
-      fail(new Error(`WebSocket 握手失败：${message}`));
+      const rawErr = event?.error;
+      const message = rawErr?.message || event?.message || '上游拒绝了 WebSocket 握手';
+      const wrapped = new Error(rawErr?.code === 'proxy_error' ? message : `WebSocket 握手失败：${message}`);
+      if (rawErr?.code) wrapped.code = rawErr.code;
+      if (rawErr?.status) wrapped.status = rawErr.status;
+      if (rawErr?.upstreamStatus) wrapped.upstreamStatus = rawErr.upstreamStatus;
+      fail(wrapped);
     };
     const onClose = (event) => {
       fail(new Error(`WebSocket 握手关闭（${event?.code ?? ''}${event?.reason ? ` ${event.reason}` : ''}）`));
@@ -1084,7 +1134,12 @@ function attachWsTurn(entry, signal) {
   const onError = (event) => {
     if (detached || done) return;
     entry.open = false;
-    error ||= new Error(`WebSocket 错误：${event?.error?.message || event?.message || '连接中断'}`);
+    const rawErr = event?.error;
+    if (rawErr?.code === 'proxy_error') {
+      error ||= rawErr;
+    } else {
+      error ||= new Error(`WebSocket 错误：${rawErr?.message || event?.message || '连接中断'}`);
+    }
     done = true;
     wake();
   };
