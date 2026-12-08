@@ -59,14 +59,17 @@ export const ACCOUNT_EXPORT_VERSION = 1;
 const MAX_ACCOUNT_EXPORT_BYTES = 2 * 1024 * 1024;
 
 export class AccountManager {
-  constructor({ store, dataDir, cmd, featureNames }) {
+  constructor({ store, dataDir, cmd, featureNames, fetchImpl = fetch }) {
     this.store = store;
     this.accountsDir = path.join(dataDir, 'accounts');
     this.cmd = cmd;
     this.featureNames = featureNames;
+    this.fetch = fetchImpl;
     this.clients = new Map();
     this.logins = new Map();
     this.loginResults = new Map();
+    this.loginWaiters = new Map();
+    this.loginCallbacks = new Map();
     this.modelRefreshes = new Map();
     this.loggedWarnings = new Set();
     this.responsesAuthRefreshes = new Map();
@@ -291,8 +294,11 @@ export class AccountManager {
       const login = this.logins.get(id);
       if (!login || (params.loginId && params.loginId !== login.loginId)) return;
       this.logins.delete(id);
-      const done = (success, error) =>
-        this.loginResults.set(id, { startedAt: login.startedAt, success, error });
+      const done = (success, error) => {
+        const result = { startedAt: login.startedAt, success, error: error || null };
+        this.loginResults.set(id, result);
+        this.#notifyLoginWaiters(id, result);
+      };
       if (params.success) {
         this.refreshStatus(id).then(
           (account) => {
@@ -399,12 +405,173 @@ export class AccountManager {
     const login = this.logins.get(id);
     if (!login) return;
     this.logins.delete(id);
+    this.#notifyLoginWaiters(id, { startedAt: login.startedAt, success: false, error: '已取消登录', cancelled: true });
     const client = this.clients.get(id);
     if (client && !client.exited) {
       await client.request('account/login/cancel', { loginId: login.loginId }).catch(() => {});
     }
     if (this.store.getAccount(id)?.status === 'pending') {
       this.store.upsertAccount({ id, status: 'failed', error: '已取消登录' });
+    }
+  }
+
+  // 远程访问后台或本机无法自动回调 1455/1457 端口时，允许把浏览器跳转后的本地回调 URL 粘贴给网关：
+  // 校验 URL 属于本次登录的本机回环回调（防 SSRF / 误贴旧链接），转交给 Codex 本机回调监听，
+  // 若 Codex 返回 302 到同端口 /success 则自动完成两步握手（见 codex-rs/login/src/server.rs），
+  // 最后等待 account/login/completed + refreshStatus 确认账号真实就绪。
+  async completeBrowserLogin(id, callbackUrl, { fetchImpl = this.fetch, timeoutMs = 30_000 } = {}) {
+    const existing = this.store.getAccount(id);
+    if (!existing) throw httpError(404, '账号不存在');
+
+    const inflight = this.loginCallbacks.get(id);
+    if (inflight) return inflight;
+
+    const login = this.logins.get(id);
+    if (!login) {
+      const previous = this.loginResults.get(id);
+      if (previous?.success && existing.status === 'ready') {
+        return { ok: true, alreadyCompleted: true, account: existing };
+      }
+      throw httpError(409, '当前没有进行中的浏览器登录，请重新发起浏览器登录', 'no_pending_login');
+    }
+    if (login.method !== 'browser') {
+      throw httpError(400, '当前不是浏览器登录流程，无需提交回调链接', 'invalid_login_method');
+    }
+
+    const expected = parseExpectedBrowserLogin(login.authUrl);
+    const validated = validateBrowserCallbackUrl(callbackUrl, expected);
+
+    const run = (async () => {
+      const waiter = this.#waitForLoginResult(id, login.startedAt, timeoutMs);
+      const targetUrl = `http://127.0.0.1:${validated.port}${validated.pathname}${validated.search}`;
+      let res;
+      try {
+        res = await fetchImpl(targetUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 20_000)),
+        });
+      } catch {
+        const settled = this.loginResults.get(id);
+        if (settled?.startedAt === login.startedAt) {
+          waiter.cancel();
+          return this.#finishBrowserCallback(id, settled);
+        }
+        waiter.cancel();
+        throw httpError(409, '无法连接本机 Codex 登录回调服务（可能已超时或端口已关闭），请重新发起浏览器登录', 'login_server_unavailable');
+      }
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers?.get?.('location') || '';
+        await res.body?.cancel?.().catch(() => {});
+        const localSuccess = resolveLocalSuccessRedirect(location, targetUrl, validated.port);
+        if (localSuccess) {
+          try {
+            const doneRes = await fetchImpl(localSuccess, {
+              method: 'GET',
+              redirect: 'manual',
+              signal: AbortSignal.timeout(Math.min(timeoutMs, 10_000)),
+            });
+            await doneRes.body?.cancel?.().catch(() => {});
+          } catch {
+            // 如果本地服务在回包后立即退出，继续等 account/login/completed 通知即可。
+          }
+        }
+      } else if (res.status === 400) {
+        const snippet = await readShortText(res, 1024);
+        if (/state mismatch/i.test(snippet)) {
+          waiter.cancel();
+          throw httpError(400, '回调链接中的 state 校验失败，请重新打开当前登录页并复制最新的回调链接', 'callback_state_mismatch');
+        }
+      } else {
+        await res.body?.cancel?.().catch(() => {});
+      }
+
+      const result = await waiter.promise;
+      if (!result) {
+        // 极端情况下回调已完成但通知延迟：主动查一次 account/read 做最终确认。
+        const refreshed = await this.refreshStatus(id).catch(() => null);
+        if (refreshed?.status === 'ready') {
+          this.logins.delete(id);
+          const fallbackResult = { startedAt: login.startedAt, success: true, error: null };
+          this.loginResults.set(id, fallbackResult);
+          return { ok: true, account: refreshed };
+        }
+        throw httpError(504, '已提交回调链接，但等待 Codex 完成登录验证超时，请稍后刷新账号状态或重试', 'login_verify_timeout');
+      }
+      return this.#finishBrowserCallback(id, result);
+    })().finally(() => {
+      if (this.loginCallbacks.get(id) === run) this.loginCallbacks.delete(id);
+    });
+
+    this.loginCallbacks.set(id, run);
+    return run;
+  }
+
+  #finishBrowserCallback(id, result) {
+    if (result.success) {
+      const account = this.store.getAccount(id);
+      if (account?.status !== 'ready') {
+        throw httpError(502, account?.error || '回调已处理，但账号尚未就绪，请刷新检查', 'account_not_ready');
+      }
+      return { ok: true, account };
+    }
+    throw httpError(400, result.error || '浏览器登录验证失败，请重新登录', 'login_failed');
+  }
+
+  #waitForLoginResult(id, startedAt, timeoutMs) {
+    const existing = this.loginResults.get(id);
+    if (existing?.startedAt === startedAt) {
+      return { promise: Promise.resolve(existing), cancel() {} };
+    }
+    let settled = false;
+    let timer = null;
+    let entry = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      const set = this.loginWaiters.get(id);
+      if (set && entry) {
+        set.delete(entry);
+        if (set.size === 0) this.loginWaiters.delete(id);
+      }
+    };
+    let resolvePromise;
+    const promise = new Promise((resolve) => {
+      resolvePromise = resolve;
+      entry = {
+        startedAt,
+        resolve: (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        },
+      };
+      let set = this.loginWaiters.get(id);
+      if (!set) this.loginWaiters.set(id, (set = new Set()));
+      set.add(entry);
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => entry.resolve(null), timeoutMs);
+        timer.unref?.();
+      }
+    });
+    return {
+      promise,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise(null);
+      },
+    };
+  }
+
+  #notifyLoginWaiters(id, result) {
+    const set = this.loginWaiters.get(id);
+    if (!set) return;
+    for (const waiter of [...set]) {
+      if (waiter.startedAt === result.startedAt) waiter.resolve(result);
     }
   }
 
@@ -895,6 +1062,101 @@ function rateLimitsPatch(limits) {
     rateLimitResetCreditsError: error,
     rateLimitResetSupported: supported,
   };
+}
+
+const DEFAULT_LOGIN_CALLBACK_PORT = 1455;
+const DEFAULT_LOGIN_CALLBACK_PATH = '/auth/callback';
+const MAX_CALLBACK_URL_LENGTH = 8192;
+
+function isLoopbackHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+
+export function parseExpectedBrowserLogin(authUrl) {
+  const fallback = { port: DEFAULT_LOGIN_CALLBACK_PORT, pathname: DEFAULT_LOGIN_CALLBACK_PATH, state: null };
+  if (typeof authUrl !== 'string' || !authUrl.trim()) return fallback;
+  let parsed;
+  try { parsed = new URL(authUrl); } catch { return fallback; }
+  const state = parsed.searchParams.get('state') || null;
+  const redirectUri = parsed.searchParams.get('redirect_uri');
+  if (!redirectUri) return { ...fallback, state };
+  try {
+    const redirect = new URL(redirectUri);
+    const port = Number(redirect.port || (redirect.protocol === 'http:' ? 80 : 0));
+    if (redirect.protocol === 'http:' && isLoopbackHost(redirect.hostname) && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return { port, pathname: redirect.pathname || DEFAULT_LOGIN_CALLBACK_PATH, state };
+    }
+  } catch {}
+  return { ...fallback, state };
+}
+
+export function validateBrowserCallbackUrl(rawUrl, expected = {}) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw httpError(400, '请粘贴浏览器登录完成后的完整回调链接', 'invalid_callback_url');
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length > MAX_CALLBACK_URL_LENGTH) {
+    throw httpError(400, '回调链接过长，请确认只复制了浏览器地址栏中的回调地址', 'invalid_callback_url');
+  }
+  let parsed;
+  try { parsed = new URL(trimmed); } catch {
+    throw httpError(400, '回调链接格式无效，请粘贴完整的 http://localhost:1455/auth/callback?... 链接', 'invalid_callback_url');
+  }
+  if (parsed.protocol !== 'http:') {
+    throw httpError(400, '回调链接必须以 http:// 开头（本机回调地址）', 'invalid_callback_url');
+  }
+  if (!isLoopbackHost(parsed.hostname)) {
+    throw httpError(400, '回调链接必须是本机地址（localhost 或 127.0.0.1）', 'invalid_callback_host');
+  }
+  const expectedPath = expected.pathname || DEFAULT_LOGIN_CALLBACK_PATH;
+  if (parsed.pathname !== expectedPath) {
+    throw httpError(400, `回调链接路径不正确，应为 ${expectedPath}`, 'invalid_callback_path');
+  }
+  const port = Number(parsed.port || 80);
+  const expectedPort = expected.port || DEFAULT_LOGIN_CALLBACK_PORT;
+  if (port !== expectedPort) {
+    throw httpError(400, `回调链接端口不匹配（当前等待 ${expectedPort} 端口，收到 ${port} 端口），请粘贴本次登录跳转后的链接`, 'callback_port_mismatch');
+  }
+  const code = parsed.searchParams.get('code');
+  const oauthError = parsed.searchParams.get('error');
+  if (!code && !oauthError) {
+    throw httpError(400, '回调链接缺少授权码（code），请确认已登录完成并复制完整地址', 'missing_callback_code');
+  }
+  if (expected.state && parsed.searchParams.get('state') !== expected.state) {
+    throw httpError(400, '回调链接中的 state 与本次登录不匹配，请重新打开当前登录页并复制最新的回调链接', 'callback_state_mismatch');
+  }
+  return { port: expectedPort, pathname: parsed.pathname, search: parsed.search, hasError: Boolean(oauthError) };
+}
+
+function resolveLocalSuccessRedirect(location, baseUrl, expectedPort) {
+  if (!location) return null;
+  let loc;
+  try { loc = new URL(location, baseUrl); } catch { return null; }
+  const port = Number(loc.port || (loc.protocol === 'http:' ? 80 : 0));
+  if (loc.protocol !== 'http:' || !isLoopbackHost(loc.hostname) || port !== expectedPort || loc.pathname !== '/success') {
+    return null;
+  }
+  return `http://127.0.0.1:${expectedPort}${loc.pathname}${loc.search}`;
+}
+
+async function readShortText(res, maxBytes) {
+  if (!res?.body) return typeof res?.text === 'function' ? (await res.text().catch(() => '')).slice(0, maxBytes) : '';
+  const chunks = [];
+  let total = 0;
+  try {
+    for await (const chunk of res.body) {
+      const buf = Buffer.from(chunk);
+      const take = Math.min(buf.length, maxBytes - total);
+      if (take > 0) chunks.push(buf.subarray(0, take));
+      total += take;
+      if (total >= maxBytes) {
+        await res.body.cancel?.().catch(() => {});
+        break;
+      }
+    }
+  } catch {}
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 export function httpError(status, message, code) {

@@ -4,17 +4,34 @@
 // 模型产出的条目；其中第一条开始（对应上游 response.output_item.added）就是首字时间
 const OUTPUT_ITEM_TYPES = new Set(['agentMessage', 'reasoning', 'webSearch', 'imageGeneration']);
 
-export async function runTurn(client, { thread, input, turn, onEvent = () => {}, signal }) {
-  const started = await client.request('thread/start', {
-    ...thread,
-    approvalPolicy: 'never',
-    sandbox: 'read-only',
-    ephemeral: true,
-  });
-  const threadId = started.thread.id;
+export async function runTurn(client, {
+  thread,
+  existingThreadId = null,
+  existingModel = null,
+  previousTotalUsage = null,
+  keepThreadOpen = false,
+  input,
+  turn,
+  onEvent = () => {},
+  signal,
+}) {
+  let threadId = existingThreadId;
+  let resolvedModel = existingModel || thread?.model || null;
+  if (!threadId) {
+    const started = await client.request('thread/start', {
+      ...thread,
+      approvalPolicy: 'never',
+      sandbox: 'read-only',
+      ephemeral: true,
+    });
+    threadId = started.thread.id;
+    resolvedModel = started.model;
+  }
   const result = {
-    model: started.model,
+    threadId,
+    model: resolvedModel,
     usage: null,
+    threadTotalUsage: previousTotalUsage,
     messages: [],
     images: [],
     status: null,
@@ -22,7 +39,7 @@ export async function runTurn(client, { thread, input, turn, onEvent = () => {},
   };
   const phases = new Map();
   let outputStarted = false;
-  onEvent({ type: 'started', model: started.model });
+  onEvent({ type: 'started', model: resolvedModel });
 
   return new Promise((resolve, reject) => {
     let turnId = null;
@@ -33,7 +50,10 @@ export async function runTurn(client, { thread, input, turn, onEvent = () => {},
       settled = true;
       unsubscribe();
       signal?.removeEventListener('abort', onAbort);
-      client.request('thread/unsubscribe', { threadId }).catch(() => {});
+      // 仅在调用方明确要求复用且本回合正常完成时保留线程，其余情况立刻取消订阅释放资源。
+      if (err || !keepThreadOpen) {
+        client.request('thread/unsubscribe', { threadId }).catch(() => {});
+      }
       if (err) reject(err);
       else resolve(result);
     };
@@ -92,11 +112,14 @@ export async function runTurn(client, { thread, input, turn, onEvent = () => {},
             onEvent({ type: 'image', image });
           }
           break;
-        case 'thread/tokenUsage/updated':
-          // 线程是本次请求新建的，total 就是本回合的用量。
-          result.usage = params.tokenUsage.total;
+        case 'thread/tokenUsage/updated': {
+          // 复用已有线程时 total 是整条线程的累计用量，按与上一回合累计值的差计算本回合增量。
+          const total = params.tokenUsage?.total || null;
+          result.threadTotalUsage = total;
+          result.usage = previousTotalUsage ? diffTokenUsage(total, previousTotalUsage, params.tokenUsage?.last) : total;
           onEvent({ type: 'usage', usage: result.usage });
           break;
+        }
         case 'error':
           if (!params.willRetry) result.error = params.error;
           break;
@@ -125,6 +148,25 @@ export async function runTurn(client, { thread, input, turn, onEvent = () => {},
       })
       .catch((err) => finish(err));
   });
+}
+
+function diffTokenUsage(total, previous, fallbackLast) {
+  if (!total || !previous) return total || fallbackLast || null;
+  const delta = (key) => {
+    const cur = total[key];
+    const prev = previous[key];
+    if (typeof cur !== 'number' || typeof prev !== 'number') return cur ?? 0;
+    return cur - prev;
+  };
+  const inputTokens = delta('inputTokens');
+  const outputTokens = delta('outputTokens');
+  const cachedInputTokens = delta('cachedInputTokens');
+  const reasoningOutputTokens = delta('reasoningOutputTokens');
+  const totalTokens = delta('totalTokens');
+  if (inputTokens < 0 || outputTokens < 0 || cachedInputTokens < 0 || reasoningOutputTokens < 0 || totalTokens < 0) {
+    return fallbackLast || total;
+  }
+  return { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens };
 }
 
 // 回合最终文本：partial_answer（稳定的回答片段）和 final_answer 都是正式回答，commentary 是中间说明。

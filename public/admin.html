@@ -451,6 +451,12 @@ dialog::backdrop { background: rgba(10,12,18,.5); backdrop-filter: blur(2px); }
 .waiting .ring.bad { background: var(--danger-soft); color: var(--danger); }
 .waiting .ring svg.i { width: 24px; height: 24px; }
 .device-code { font-size: 30px; font-weight: 700; letter-spacing: 6px; padding: 14px 22px; border-radius: 12px; background: var(--surface-2); border: 1px dashed var(--border-strong); }
+.callback-box { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; text-align: left; }
+.callback-row { display: flex; gap: 8px; align-items: center; }
+.callback-row .input { flex: 1; min-width: 0; }
+.callback-msg { min-height: 18px; }
+.callback-msg.err { color: var(--danger); }
+.callback-msg.ok { color: var(--success); }
 dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
 .lb { display: grid; grid-template-columns: minmax(0, 1fr) 300px; }
 .lb .img { background: repeating-conic-gradient(var(--surface-2) 0 25%, var(--surface) 0 50%) 0 0 / 20px 20px; display: grid; place-items: center; border-radius: 16px 0 0 16px; min-height: 360px; }
@@ -905,6 +911,11 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
               <button data-v="always">统一改写</button><button data-v="non_codex">只改写异常 UA</button></div></div>
           </div>
           <div class="setting">
+            <div class="desc"><b>Codex 原生转发传输</b><span>带工具调用的 Responses 请求连接上游的方式。WebSocket v2 优先（推荐，与官方 Codex CLI 一致）：优先使用持久 WebSocket v2 并复用同会话连接，握手失败或网络不支持时自动回退到 HTTP SSE；仅 HTTP SSE：始终使用 HTTP POST 事件流。</span></div>
+            <div class="control"><div class="segmented" id="set-responses-transport">
+              <button data-v="auto">WebSocket v2 优先</button><button data-v="http">仅 HTTP SSE</button></div></div>
+          </div>
+          <div class="setting">
             <div class="desc"><b>对话中允许生图</b><span>开启后，普通对话里用户要求画图时 Codex 会调用生图工具，图片以 Markdown 链接返回</span></div>
             <div class="control"><label class="switch"><input type="checkbox" id="set-chat-image"><span></span></label></div>
           </div>
@@ -968,7 +979,7 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
           <label class="option"><input type="radio" name="method" value="device">
             <div class="ico"><svg class="i" data-icon="phone"></svg></div><b>设备码登录</b><span>在任意设备输入代码，需在 ChatGPT 安全设置中开启</span></label>
         </div>
-        <p class="small text-2" id="login-remote-hint" style="margin:10px 0 0" hidden>你正在通过远程地址访问后台：浏览器登录完成后会跳转到你电脑上的 localhost:1455，需要先建好 1455 端口的隧道才能完成，建议直接用设备码登录。</p>
+        <p class="small text-2" id="login-remote-hint" style="margin:10px 0 0" hidden>你正在通过远程地址访问后台：选择浏览器登录时，完成授权后会跳转到无法访问的 localhost 回调页，直接把地址栏里的完整回调链接粘贴回下一步弹窗即可完成验证（也可使用设备码登录）。</p>
       </div>
     </div>
     <div id="login-step-wait" hidden></div>
@@ -2440,12 +2451,79 @@ function waitView(kind, title, body) {
   const ic = { wait: icon('loader', 'spin'), ok: icon('check'), bad: icon('alert') }[kind];
   return `<div class="waiting"><div class="ring ${kind}">${ic}</div><div><b>${title}</b><div class="small text-2" style="margin-top:4px">${body}</div></div></div>`;
 }
+function browserCallbackExample(authUrl) {
+  try {
+    const redirect = new URL(authUrl).searchParams.get('redirect_uri');
+    if (redirect) return `${redirect}?code=...&state=...`;
+  } catch {}
+  return 'http://localhost:1455/auth/callback?code=...&state=...';
+}
+function finishLoginWait(box, ok, detail) {
+  stopLoginPoll();
+  box.innerHTML = ok
+    ? waitView('ok', '登录成功', esc(detail || ''))
+    : waitView('bad', '登录失败', esc(detail || ''));
+  $('login-cancel').textContent = ok ? '完成' : '关闭';
+  refreshState().catch(() => {});
+}
 function showLoginWait(login) {
   $('login-step-form').hidden = true; $('login-step-wait').hidden = false; $('login-submit').hidden = true;
   const box = $('login-step-wait');
   if (login.method === 'browser') {
-    box.innerHTML = `${waitView('wait', '等待浏览器完成登录', '已在新标签页打开 ChatGPT 登录页，登录完成后这里会自动更新')}
-      <div style="text-align:center;margin-top:14px"><a class="btn" href="${esc(login.authUrl)}" target="_blank" rel="noopener">${icon('external')}重新打开登录页</a></div>`;
+    const example = browserCallbackExample(login.authUrl);
+    box.innerHTML = `${waitView('wait', '等待浏览器完成登录', '已在新标签页打开 ChatGPT 登录页；本机访问会自动完成，远程访问可在下方粘贴回调链接完成验证')}
+      <div class="inline-actions" style="justify-content:center;margin-top:12px">
+        <a class="btn sm" href="${esc(login.authUrl)}" target="_blank" rel="noopener">${icon('external')}重新打开登录页</a>
+        <button class="btn sm" type="button" id="copy-auth-url">${icon('copy')}复制登录链接</button>
+      </div>
+      <div class="callback-box">
+        <div class="small"><b>手动提交回调链接</b></div>
+        <div class="small text-2">完成 ChatGPT 登录后，如果浏览器跳转到 <code class="mono">${esc(example.split('?')[0])}</code> 且提示无法连接，复制地址栏中的完整链接粘贴到下方并提交验证：</div>
+        <div class="callback-row">
+          <input id="login-callback-url" class="input mono" autocomplete="off" spellcheck="false" placeholder="${esc(example)}">
+          <button class="btn primary sm" type="button" id="login-callback-submit">提交验证</button>
+        </div>
+        <div class="small muted callback-msg" id="login-callback-msg" role="status"></div>
+      </div>`;
+    $('copy-auth-url').onclick = () => copyText(login.authUrl);
+    const input = $('login-callback-url');
+    const submitBtn = $('login-callback-submit');
+    const msg = $('login-callback-msg');
+    const submitCallback = async () => {
+      const callbackUrl = input.value.trim();
+      if (!callbackUrl) {
+        msg.className = 'small callback-msg err';
+        msg.textContent = '请先粘贴浏览器跳转后的完整回调链接';
+        input.focus();
+        return;
+      }
+      submitBtn.disabled = true;
+      input.disabled = true;
+      submitBtn.innerHTML = `${icon('loader', 'spin')}验证中…`;
+      msg.className = 'small muted callback-msg';
+      msg.textContent = '正在向本机 Codex 回调服务提交并核验登录状态…';
+      try {
+        const res = await api('POST', `/accounts/${loginTarget.id}/login-callback`, { callbackUrl });
+        finishLoginWait(box, true, res.account?.email || '');
+      } catch (e) {
+        // 如果本次登录已经被服务端终止（例如授权码失败/过期），直接展示失败态；否则保留输入框让用户改贴正确链接。
+        const st = await api('GET', '/state').catch(() => null);
+        if (st) S.state = st;
+        const a = S.state?.accounts?.find((x) => x.id === loginTarget.id);
+        const r = a?.loginResult;
+        if (r && r.startedAt === login.startedAt) {
+          return finishLoginWait(box, r.success, r.success ? (a.email || '') : (r.error || e.message));
+        }
+        submitBtn.disabled = false;
+        input.disabled = false;
+        submitBtn.textContent = '提交验证';
+        msg.className = 'small callback-msg err';
+        msg.textContent = e.message || '验证失败，请检查回调链接后重试';
+        input.focus();
+      }
+    };
+    submitBtn.onclick = submitCallback;
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitCallback(); } });
     window.open(login.authUrl, '_blank', 'noopener');
   } else {
     box.innerHTML = `<div class="waiting">
@@ -2463,12 +2541,7 @@ function showLoginWait(login) {
     const r = a?.loginResult;
     if (!a) return stopLoginPoll();
     if (!r || r.startedAt !== login.startedAt) return;
-    stopLoginPoll();
-    box.innerHTML = r.success
-      ? waitView('ok', '登录成功', esc(a.email || ''))
-      : waitView('bad', '登录失败', esc(r.error || ''));
-    $('login-cancel').textContent = r.success ? '完成' : '关闭';
-    refreshState().catch(() => {});
+    finishLoginWait(box, r.success, r.success ? (a.email || '') : (r.error || ''));
   }), 2000);
 }
 function stopLoginPoll() { clearInterval(loginPoll); loginPoll = null; }
@@ -3078,6 +3151,8 @@ function logDiagnostics(r) {
       u.firstOutputMs != null && `首个输出 ${esc(fmtMs(u.firstOutputMs))}`, u.committedMs != null && `发出响应头 ${esc(fmtMs(u.committedMs))}`,
       u.lastEventMs != null && `最后事件 ${esc(fmtMs(u.lastEventMs))}`, u.terminalMs != null && `结束事件 ${esc(fmtMs(u.terminalMs))}`,
     ])}</div><div class="small">${joinDot([
+      u.transport === 'websocket' && `传输 <span class="mono">WebSocket v2</span>${u.wsReused ? '（复用连接）' : ''}`,
+      u.transport === 'http' && `传输 <span class="mono">HTTP SSE</span>${u.wsFallback ? `（WS 回退：${esc(u.wsFallback)}）` : ''}`,
       `结果 <span class="mono">${esc(u.end || '—')}</span>`, `尝试 ${esc(u.attempts)} 次`, `事件 ${fmtNum(u.events)} 个`,
       `${esc(fmtBytes(u.bytes || 0))}`, u.drainWaits && `等客户端读取 ${esc(u.drainWaits)} 次 / ${esc(fmtMs(u.drainMs))}`,
       u.requestId && `x-request-id <span class="mono">${esc(u.requestId)}</span>`,
@@ -3560,6 +3635,7 @@ function renderSettings() {
   $('set-chat-image').disabled = activeAccount()?.planType === 'free';
   document.querySelectorAll('#set-service-tier button').forEach((b) => b.classList.toggle('on', b.dataset.v === (s.serviceTierMode || 'client')));
   document.querySelectorAll('#set-ua-mode button').forEach((b) => b.classList.toggle('on', b.dataset.v === (s.userAgentMode || 'always')));
+  document.querySelectorAll('#set-responses-transport button').forEach((b) => b.classList.toggle('on', b.dataset.v === (s.responsesTransport || 'auto')));
   $('set-ua-value').textContent = S.state.codexUserAgent || '';
   document.querySelectorAll('#set-web button').forEach((b) => b.classList.toggle('on', b.dataset.v === s.webSearch));
   $('set-account-retry').checked = s.accountRetry;
@@ -3636,6 +3712,7 @@ $('set-backup-models').addEventListener('click', (e) => {
 $('set-web').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && !b.classList.contains('on')) saveSettings({ webSearch: b.dataset.v }); });
 $('set-service-tier').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && !b.classList.contains('on')) saveSettings({ serviceTierMode: b.dataset.v }); });
 $('set-ua-mode').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && !b.classList.contains('on')) saveSettings({ userAgentMode: b.dataset.v }); });
+$('set-responses-transport').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && !b.classList.contains('on')) saveSettings({ responsesTransport: b.dataset.v }); });
 
 // ============ 入口 ============
 hydrateIcons();

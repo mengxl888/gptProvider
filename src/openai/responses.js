@@ -35,15 +35,17 @@ export async function handleResponses(req, res, body, ctx) {
   req.log?.request({ model: body.model, stream: body.stream });
   if (body.background) throw httpError(400, '不支持 background 模式', 'unsupported_parameter');
   const tools = hostedTools(body.tools);
-  const previous = body.previous_response_id ? loadHistory(body.previous_response_id) : [];
-  const messages = [...previous, ...inputToMessages(body.input)];
+  const previousEntry = body.previous_response_id ? loadHistoryEntry(body.previous_response_id) : null;
+  const incomingMessages = inputToMessages(body.input);
+  const messages = [...(previousEntry?.messages || []), ...incomingMessages];
 
   const imageMode = isImageModel(body.model);
   const imageGeneration = imageMode || tools.imageGeneration;
+  const requestAffinity = affinityKey(body, req.headers) || previousEntry?.thread?.affinityKey || null;
   const { account, client } = await accounts.pickClient({
     needsImage: imageGeneration,
     limitExempt,
-    affinityKey: affinityKey(body, req.headers),
+    affinityKey: requestAffinity,
     retry: req.accountRetry,
     req,
     res,
@@ -53,10 +55,16 @@ export async function handleResponses(req, res, body, ctx) {
     throw httpError(403, 'Free 套餐的账号不能使用 Codex 生图', 'image_generation_unavailable');
   }
   const format = body.text?.format;
-  const { developerInstructions, input } = buildPrompt({
+  const fullPrompt = buildPrompt({
     messages: body.instructions ? [{ role: 'developer', content: body.instructions }, ...messages] : messages,
     response_format: format?.type === 'json_object' ? { type: 'json_object' } : undefined,
   });
+  const fullDeveloperInstructions = [
+    imageMode ? IMAGE_CHAT_INSTRUCTIONS : imageGeneration ? null : NO_IMAGE_INSTRUCTIONS,
+    fullPrompt.developerInstructions,
+  ]
+    .filter(Boolean)
+    .join('\n\n') || null;
 
   const settings = store.data.settings;
   const model = (imageMode ? null : body.model) || settings.defaultModel || null;
@@ -77,19 +85,47 @@ export async function handleResponses(req, res, body, ctx) {
   const saveImage = (image) =>
     images.save(image, { prompt: lastUserText(messages), source: 'chat', accountId: account.id, codexImagesDir });
   const builder = new ResponseBuilder({ body, model: imageMode ? IMAGE_MODEL_ID : model, saveImage });
+
+  // previous_response_id 续聊优先复用原 app-server 线程（官方多轮会话路由与服务端缓存），
+  // 仅当账号、进程、模型、工具和指令一致且线程空闲时复用；否则回退到新建线程并带上完整历史。
+  const priorThread = previousEntry?.thread || null;
+  let reusedThread = null;
+  let turnInput = fullPrompt.input;
+  if (priorThread && !priorThread.busy && priorThread.accountId === account.id
+    && priorThread.client === client && !client.exited
+    && priorThread.imageGeneration === imageGeneration
+    && priorThread.webSearch === tools.webSearch
+    && (!model || model === priorThread.model)
+    && fullDeveloperInstructions === priorThread.developerInstructions
+    && incomingMessages.some((m) => m.role !== 'system' && m.role !== 'developer')) {
+    try {
+      const deltaPrompt = buildPrompt({
+        messages: body.instructions ? [{ role: 'developer', content: body.instructions }, ...incomingMessages] : incomingMessages,
+        response_format: format?.type === 'json_object' ? { type: 'json_object' } : undefined,
+      });
+      if (deltaPrompt.input.length > 0) {
+        reusedThread = priorThread;
+        reusedThread.busy = true;
+        turnInput = deltaPrompt.input;
+      }
+    } catch {}
+  }
+
+  const keepThreadOpen = body.store !== false;
   const turnArgs = {
     thread: {
       model,
-      developerInstructions: [
-        imageMode ? IMAGE_CHAT_INSTRUCTIONS : imageGeneration ? null : NO_IMAGE_INSTRUCTIONS,
-        developerInstructions,
-      ]
-        .filter(Boolean)
-        .join('\n\n') || null,
+      developerInstructions: fullDeveloperInstructions,
       // Responses 的语义：只有请求里带了对应工具才允许生图 / 联网搜索
       config: { 'features.image_generation': imageGeneration, web_search: tools.webSearch ? 'live' : 'disabled' },
     },
-    input,
+    ...(reusedThread ? {
+      existingThreadId: reusedThread.threadId,
+      existingModel: reusedThread.model,
+      previousTotalUsage: reusedThread.totalUsage,
+    } : {}),
+    keepThreadOpen,
+    input: turnInput,
     turn: turnOptions,
     signal: abort.signal,
   };
@@ -104,10 +140,31 @@ export async function handleResponses(req, res, body, ctx) {
     if (event.type === 'usage') req.log?.usage(event.usage);
     queue = queue.then(() => builder.handle(event)).catch(() => {});
   };
+  const releaseReusedOnFailure = () => {
+    if (!reusedThread) return;
+    reusedThread.busy = false;
+    if (previousEntry?.thread === reusedThread) previousEntry.thread = null;
+  };
   const remember = (result) => {
+    if (reusedThread) {
+      reusedThread.busy = false;
+      if (previousEntry?.thread === reusedThread) previousEntry.thread = null;
+    }
     if (body.store === false) return;
     const turns = messages.filter((m) => m.role !== 'system' && m.role !== 'developer');
-    saveHistory(builder.response.id, [...turns, { role: 'assistant', content: finalText(result.messages) }]);
+    const threadHandle = result.threadId && !client.exited ? {
+      threadId: result.threadId,
+      accountId: account.id,
+      client,
+      model: result.model || model,
+      imageGeneration,
+      webSearch: tools.webSearch,
+      developerInstructions: fullDeveloperInstructions,
+      totalUsage: result.threadTotalUsage ?? result.usage ?? null,
+      affinityKey: requestAffinity || result.threadId,
+      busy: false,
+    } : null;
+    saveHistory(builder.response.id, [...turns, { role: 'assistant', content: finalText(result.messages) }], threadHandle);
   };
   const logResult = (result) => {
     req.log?.resolvedModel(result.model);
@@ -116,7 +173,13 @@ export async function handleResponses(req, res, body, ctx) {
   };
 
   if (!body.stream) {
-    const result = await runTurn(client, { ...turnArgs, onEvent });
+    let result;
+    try {
+      result = await runTurn(client, { ...turnArgs, onEvent });
+    } catch (err) {
+      releaseReusedOnFailure();
+      throw err;
+    }
     await queue;
     builder.finish(result);
     logResult(result);
@@ -154,6 +217,7 @@ export async function handleResponses(req, res, body, ctx) {
     logResult(result);
     remember(result);
   } catch (err) {
+    releaseReusedOnFailure();
     if (err.aborted) {
       req.log?.fail(err);
       return;
@@ -444,20 +508,25 @@ function toUsage(usage) {
   };
 }
 
-function loadHistory(id) {
+function loadHistoryEntry(id) {
   const entry = history.get(id);
   if (!entry || Date.now() - entry.at > HISTORY_TTL_MS) {
+    if (entry) {
+      history.delete(id);
+      closeStoredThread(entry.thread);
+    }
     throw httpError(400, `找不到 previous_response_id=${id} 对应的对话（网关重启后或 6 小时后失效），请改为在 input 里带上完整对话`, 'previous_response_not_found');
   }
-  return entry.messages;
+  return entry;
 }
 
-function saveHistory(id, messages) {
+function saveHistory(id, messages, thread = null) {
   // 太大的记录（通常是带了大图）去掉图片，只留文字
-  let entry = { messages, at: Date.now() };
+  let entry = { messages, at: Date.now(), thread };
   if (JSON.stringify(messages).length > HISTORY_ENTRY_MAX_BYTES) {
     entry = {
       at: entry.at,
+      thread,
       messages: messages.map((m) => ({
         ...m,
         content: Array.isArray(m.content) ? m.content.map((p) => (p.type === 'image_url' ? { type: 'text', text: '[图片]' } : p)) : m.content,
@@ -465,7 +534,17 @@ function saveHistory(id, messages) {
     };
   }
   history.set(id, entry);
-  while (history.size > HISTORY_MAX) history.delete(history.keys().next().value);
+  while (history.size > HISTORY_MAX) {
+    const oldestKey = history.keys().next().value;
+    const oldest = history.get(oldestKey);
+    history.delete(oldestKey);
+    closeStoredThread(oldest?.thread);
+  }
+}
+
+function closeStoredThread(thread) {
+  if (!thread || thread.busy || !thread.client || thread.client.exited) return;
+  thread.client.request('thread/unsubscribe', { threadId: thread.threadId }).catch(() => {});
 }
 
 function lastUserText(messages) {

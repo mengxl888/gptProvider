@@ -9,6 +9,7 @@ import { IMAGE_MODEL_ID, IMAGE_MODEL_IDS, handleImageGenerations } from '../open
 import { MAX_EXPORT_ROWS, withLog } from '../requestLog.js';
 import { SERVICE_TIER_MODES } from '../codex/serviceTier.js';
 import { USER_AGENT_MODES, codexCliUserAgent } from '../codex/clientCompatibility.js';
+import { RESPONSES_TRANSPORTS } from '../codex/responsesProxy.js';
 import { config } from '../config.js';
 import { MAX_BACKUP_MODELS, normalizeBackupModels } from '../failover.js';
 import { PricingCatalog } from '../pricingCatalog.js';
@@ -141,6 +142,7 @@ export async function handleAdmin(req, res, url, body, ctx) {
     if (!id) throw httpError(404, '未知接口');
 
     if (method === 'POST' && action === 'login') return ok({ login: await accounts.startLogin(id, body.method) });
+    if (method === 'POST' && action === 'login-callback') return ok(await accounts.completeBrowserLogin(id, body?.callbackUrl));
     if (method === 'POST' && action === 'cancel-login') {
       await accounts.cancelLogin(id);
       return ok();
@@ -309,9 +311,14 @@ export async function handleAdmin(req, res, url, body, ctx) {
       if (!USER_AGENT_MODES.includes(body.userAgentMode)) throw httpError(400, 'userAgentMode 取值无效');
       settings.userAgentMode = body.userAgentMode;
     }
+    if ('responsesTransport' in body) {
+      if (!RESPONSES_TRANSPORTS.includes(body.responsesTransport)) throw httpError(400, 'responsesTransport 取值无效');
+      settings.responsesTransport = body.responsesTransport;
+    }
     const previous = store.data.settings;
     store.data.settings = settings;
     try { store.save(); } catch (err) { store.data.settings = previous; throw err; }
+    if (settings.responsesTransport === 'http') ctx.accountResponses?.closeSessions?.();
     // web_search 和 service_tier 写在每个账号的 config.toml 里，变更后重启 app-server 生效。
     if (settings.webSearch !== before || settings.serviceTierMode !== beforeServiceTier) accounts.restartAll();
     return ok({ settings });

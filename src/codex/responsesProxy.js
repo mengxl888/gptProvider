@@ -15,6 +15,16 @@ import { DeferredStream, sendJson } from '../http.js';
 import { clip } from '../requestLog.js';
 
 const RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses';
+const RESPONSES_WS_URL = RESPONSES_URL.replace(/^http/, 'ws');
+// 官方客户端 WebSocket 握手带的协议版本（codex-rs/core/src/client.rs RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE）
+const WEBSOCKET_BETA = 'responses_websockets=2026-02-06';
+const WS_CONNECT_TIMEOUT_MS = 15_000;
+const WS_IDLE_TTL_MS = 5 * 60_000;
+const WS_POOL_MAX = 64;
+const TURN_STATE_TTL_MS = 6 * 3600_000;
+const TURN_STATE_MAX = 500;
+export const RESPONSES_TRANSPORTS = ['auto', 'http'];
+export const DEFAULT_RESPONSES_TRANSPORT = 'auto';
 const LOCAL_TOOLS = new Set(['image_generation', 'web_search', 'web_search_preview']);
 const NATIVE_ITEMS = new Set([
   'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output',
@@ -29,8 +39,10 @@ const REQUEST_HEADERS = [
   'openai-beta', 'idempotency-key', 'session_id', 'conversation_id', 'x-client-request-id',
   'session-id', 'thread-id', 'x-codex-turn-state', 'x-codex-beta-features',
   'x-openai-internal-codex-responses-lite',
-  // 官方客户端随每个请求发的会话标识（core/src/responses_metadata.rs compatibility_headers），原样带给上游
+  // 官方客户端随每个请求发的会话标识与路由/诊断头（core/src/client.rs + core/src/responses_metadata.rs）
   'x-codex-window-id', 'x-codex-turn-metadata', 'x-codex-parent-thread-id', 'x-openai-subagent',
+  'x-codex-installation-id', 'x-codex-exclude', 'x-codex-exclude-stream-fields',
+  'x-responsesapi-include-timing-metrics', 'traceparent', 'tracestate',
 ];
 // 只回传协议需要的头，避免把登录账户、cookie 或其他认证信息交给下游。
 const RESPONSE_HEADERS = [
@@ -75,12 +87,19 @@ export function needsNativeResponses(body, headers = {}) {
 }
 
 export class CodexResponsesProxy {
-  constructor({ accounts, store, codex, fetchImpl = fetch }) {
+  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl = (fetchImpl === fetch ? globalThis.WebSocket : null) }) {
     this.accounts = accounts;
     this.store = store;
     this.codex = codex;
     this.fetch = fetchImpl;
+    this.WebSocket = typeof WebSocketImpl === 'function' ? WebSocketImpl : null;
     this.routingCookies = new RoutingCookies();
+    this.wsPool = new WsSessionPool();
+    this.turnStates = new Map();
+  }
+
+  closeSessions() {
+    this.wsPool.closeAll();
   }
 
   checkFast(req, res, accountId, model) {
@@ -172,160 +191,196 @@ export class CodexResponsesProxy {
       let auth = await this.accounts.responsesAuth(account.id);
       const secrets = [auth.accessToken, req.headers.authorization, req.headers.authorization?.replace(/^Bearer\s+/i, '')];
       if (typeof body.input === 'string' && body.input.length >= 8 && body.input.length <= 64 * 1024) secrets.push(body.input);
-      let upstream;
-      let upstreamError;
-      let refreshedAuth = false;
-      let retriedOverload = false;
+      const sessionTurnState = fastCheck ? null : this.#getTurnState(account.id, threadKey);
+      let upstream = null;
       let pendingRouting = null;
-      for (;;) {
-        req.log?.upstreamRequest?.({ userAgent, userAgentRewritten, systemMessagesConverted });
-        diag.phase = 'connecting';
-        diag.attempts++;
-        diag.requestMs ??= ms();
-        // 路由 Cookie 还会把请求固定到同一组后端，但不同服务档位不能共用一份
-        // Cookie；否则从 default 切到 priority 后，旧的标准档粘性路由可能覆盖 Fast。
-        const routingScope = this.#routingScope(account.id, payload.service_tier);
-        const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, RESPONSES_URL);
-        const headers = this.#headers(clientHeaders, auth, userAgent, payload, routing.header);
-        diag.wire = {
-          originator: headers.originator,
-          version: clip(headers.version, 40),
-          routingHint: clip(headers['x-codex-routing-hint'], 120),
-        };
-        upstream = await this.fetch(RESPONSES_URL, {
-          method: 'POST',
-          redirect: 'error',
-          signal: abort.signal,
-          headers,
-          body: JSON.stringify(payload),
-        });
-        diag.status = upstream.status;
-        diag.requestId = clip(upstream.headers.get('x-request-id'), 80);
-        diag.headersMs = ms();
-        const setCookies = upstream.headers.getSetCookie?.() ?? [];
-        pendingRouting = { scope: routingScope, requestedTier: payload.service_tier || null, setCookies };
-        // 只记 Cookie 名字，不记值；cf-ray 末尾是 Cloudflare 接入点，用来看请求是不是每次落在不同地方
-        diag.routing = {
-          sent: routing.names,
-          received: [],
-          cfRay: clip(upstream.headers.get('cf-ray'), 40),
-        };
-        if (!fastCheck && upstream.status === 401 && !refreshedAuth) {
-          refreshedAuth = true;
-          await upstream.body?.cancel();
-          auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
-          secrets.push(auth.accessToken);
-          continue;
-        }
-        if (!upstream.ok) {
-          upstreamError = await readResponseError(upstream, { secrets });
-          if (!fastCheck && !req.accountRetry?.overloadInPlace && isOverloaded(upstreamError, upstream.status) && !retriedOverload) {
-            retriedOverload = true;
-            if (await waitForOverloadRetry(upstream.headers, abort.signal)) continue;
+      let completedViaWs = false;
+
+      // 官方 Codex 客户端默认先走 WebSocket v2（wss://chatgpt.com/backend-api/codex/responses），
+      // 握手失败或连接异常（尚未产生输出前）自动回退到 HTTP SSE，与 codex-rs/core/src/client.rs 一致。
+      const useWebSocket = Boolean(this.WebSocket) && this.store?.data?.settings?.responsesTransport !== 'http';
+      if (useWebSocket) {
+        const wsState = { tracker: null, stream: null, forwardedFailure: false };
+        try {
+          await this.#runWebSocket({
+            req, res, body, payload, clientHeaders, account, auth, userAgent, userAgentRewritten,
+            systemMessagesConverted, fastCheck, threadKey, sessionTurnState, diag, ms, abort, resetIdle, wsState,
+          });
+          tracker = wsState.tracker;
+          stream = wsState.stream;
+          forwardedFailure = wsState.forwardedFailure;
+          completedViaWs = true;
+        } catch (wsErr) {
+          if (wsState.stream && !wsState.stream.committed) wsState.stream.close();
+          const canFallback = wsErr?.wsFallbackable && !wsState.stream?.committed && !wsState.tracker?.output
+            && !res.headersSent && !res.destroyed && !abort.signal.aborted;
+          if (!canFallback) {
+            tracker = wsState.tracker;
+            stream = wsState.stream;
+            forwardedFailure = wsState.forwardedFailure;
+            throw wsErr;
           }
+          diag.wsFallback = clip(wsErr.message || wsErr.code || 'websocket_failed', 120);
         }
-        break;
       }
-      if (!upstream.ok) {
-        const error = upstreamError;
-        const err = httpError(responseErrorStatus(error, upstream.status === 401 ? 503 : upstream.status),
-          error.message,
-          error.code || (upstream.status === 401 ? 'account_auth_failed' : 'upstream_error'));
-        if (error.type) err.type = error.type;
-        if (error.param !== undefined) err.param = error.param;
-        err.details = error.details;
-        if (req.accountRetry?.overloadInPlace && isOverloaded(error, upstream.status)) {
-          err.upstreamOverloaded = true;
-          err.retryAfter = error.headers['retry-after'];
-        }
-        for (const [name, value] of Object.entries(error.headers)) res.setHeader(name, value);
-        throw err;
-      }
-      // Codex 原生后端有时不发送 Content-Type；此时由 SSE 解析及终态校验确认协议。
-      const contentType = upstream.headers.get('content-type');
-      if ((contentType && !contentType.includes('text/event-stream')) || !upstream.body) {
-        await upstream.body?.cancel();
-        throw httpError(502, 'Codex Responses 上游未返回事件流', 'invalid_upstream_response');
-      }
-      tracker = new ResponsesTracker();
-      diag.phase = 'waiting_output';
-      // 响应头等到第一段输出再发：在这之前失败，还能换账号或改用 API 上游重试。
-      if (body.stream) {
-        stream = new DeferredStream(res, {
-          ...responseHeaders(upstream.headers),
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache',
-          'x-accel-buffering': 'no',
-        });
-        // DeferredStream 延迟提交响应头期间不发送空事件；提交后定期发注释，
-        // 避免下游按空闲超时断开长时间没有正文的 Responses 回合。
-        // 上游分片可能停在半个事件中间（tracker.buffer 非空），这时插入注释会拆坏这个事件。
-        keepAlive = setInterval(() => {
-          if (stream.committed && !res.destroyed && !tracker.buffer) stream.write(': keep-alive\n\n');
-        }, KEEP_ALIVE_MS);
-        keepAlive.unref?.();
-      }
-      for await (const chunk of upstream.body) {
-        resetIdle();
-        diag.bytes += chunk.length;
-        diag.firstChunkMs ??= ms();
-        tracker.feed(chunk);
-        const observedResponseId = tracker.response?.id || tracker.initial?.id;
-        if (observedResponseId) req.log?.responseId?.(observedResponseId);
-        const failure = tracker.failure;
-        if (failure && !tracker.failureAfterOutput) failure.retryAfter = upstream.headers.get('retry-after');
-        if (tracker.output && diag.firstOutputMs == null) {
-          diag.firstOutputMs = ms();
-          req.log?.firstToken?.();
-        }
-        // A bare `error` event is terminal even without response.failed. Keep
-        // response.failed on the normal terminal path so usage/output metadata
-        // is still assembled before the failure is surfaced to failover.
-        if (!body.stream && tracker.error) throw tracker.error;
-        if (body.stream) {
-          if (res.destroyed) throw abortedError();
-          // 客户端还什么都没收到就失败了，按普通错误抛出
-          if (!stream.committed && failure && !tracker.failureAfterOutput) throw failure;
-          if (!(tracker.output ? stream.write(chunk) : stream.hold(chunk))) {
-            const waitStarted = Date.now();
-            diag.drainWaits = (diag.drainWaits || 0) + 1;
-            try {
-              await once(res, 'drain', { signal: abort.signal });
-            } finally {
-              diag.drainMs = (diag.drainMs || 0) + Date.now() - waitStarted;
+
+      if (!completedViaWs) {
+        let upstreamError;
+        let refreshedAuth = false;
+        let retriedOverload = false;
+        for (;;) {
+          req.log?.upstreamRequest?.({ userAgent, userAgentRewritten, systemMessagesConverted });
+          diag.phase = 'connecting';
+          diag.transport = 'http';
+          diag.attempts++;
+          diag.requestMs ??= ms();
+          // 路由 Cookie 还会把请求固定到同一组后端，但不同服务档位不能共用一份
+          // Cookie；否则从 default 切到 priority 后，旧的标准档粘性路由可能覆盖 Fast。
+          const routingScope = this.#routingScope(account.id, payload.service_tier);
+          const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, RESPONSES_URL);
+          const headers = this.#headers(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState);
+          diag.wire = {
+            originator: headers.originator,
+            version: clip(headers.version, 40),
+            routingHint: clip(headers['x-codex-routing-hint'], 120),
+          };
+          upstream = await this.fetch(RESPONSES_URL, {
+            method: 'POST',
+            redirect: 'error',
+            signal: abort.signal,
+            headers,
+            body: JSON.stringify(payload),
+          });
+          diag.status = upstream.status;
+          diag.requestId = clip(upstream.headers.get('x-request-id'), 80);
+          diag.headersMs = ms();
+          const turnState = upstream.headers.get('x-codex-turn-state');
+          if (!fastCheck && turnState) this.#saveTurnState(account.id, threadKey, turnState);
+          const setCookies = upstream.headers.getSetCookie?.() ?? [];
+          pendingRouting = { scope: routingScope, requestedTier: payload.service_tier || null, setCookies };
+          // 只记 Cookie 名字，不记值；cf-ray 末尾是 Cloudflare 接入点，用来看请求是不是每次落在不同地方
+          diag.routing = {
+            sent: routing.names,
+            received: [],
+            cfRay: clip(upstream.headers.get('cf-ray'), 40),
+          };
+          if (!fastCheck && upstream.status === 401 && !refreshedAuth) {
+            refreshedAuth = true;
+            await upstream.body?.cancel();
+            auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+            secrets.push(auth.accessToken);
+            continue;
+          }
+          if (!upstream.ok) {
+            upstreamError = await readResponseError(upstream, { secrets });
+            if (!fastCheck && !req.accountRetry?.overloadInPlace && isOverloaded(upstreamError, upstream.status) && !retriedOverload) {
+              retriedOverload = true;
+              if (await waitForOverloadRetry(upstream.headers, abort.signal)) continue;
             }
           }
-          if (stream.committed) {
-            diag.committedMs ??= ms();
-            diag.phase = 'streaming';
+          break;
+        }
+        if (!upstream.ok) {
+          const error = upstreamError;
+          const err = httpError(responseErrorStatus(error, upstream.status === 401 ? 503 : upstream.status),
+            error.message,
+            error.code || (upstream.status === 401 ? 'account_auth_failed' : 'upstream_error'));
+          if (error.type) err.type = error.type;
+          if (error.param !== undefined) err.param = error.param;
+          err.details = error.details;
+          if (req.accountRetry?.overloadInPlace && isOverloaded(error, upstream.status)) {
+            err.upstreamOverloaded = true;
+            err.retryAfter = error.headers['retry-after'];
+          }
+          for (const [name, value] of Object.entries(error.headers)) res.setHeader(name, value);
+          throw err;
+        }
+        // Codex 原生后端有时不发送 Content-Type；此时由 SSE 解析及终态校验确认协议。
+        const contentType = upstream.headers.get('content-type');
+        if ((contentType && !contentType.includes('text/event-stream')) || !upstream.body) {
+          await upstream.body?.cancel();
+          throw httpError(502, 'Codex Responses 上游未返回事件流', 'invalid_upstream_response');
+        }
+        tracker = new ResponsesTracker();
+        diag.phase = 'waiting_output';
+        // 响应头等到第一段输出再发：在这之前失败，还能换账号或改用 API 上游重试。
+        if (body.stream) {
+          stream = new DeferredStream(res, {
+            ...responseHeaders(upstream.headers),
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+            'x-accel-buffering': 'no',
+          });
+          // DeferredStream 延迟提交响应头期间不发送空事件；提交后定期发注释，
+          // 避免下游按空闲超时断开长时间没有正文的 Responses 回合。
+          // 上游分片可能停在半个事件中间（tracker.buffer 非空），这时插入注释会拆坏这个事件。
+          keepAlive = setInterval(() => {
+            if (stream.committed && !res.destroyed && !tracker.buffer) stream.write(': keep-alive\n\n');
+          }, KEEP_ALIVE_MS);
+          keepAlive.unref?.();
+        }
+        for await (const chunk of upstream.body) {
+          resetIdle();
+          diag.bytes += chunk.length;
+          diag.firstChunkMs ??= ms();
+          tracker.feed(chunk);
+          const observedResponseId = tracker.response?.id || tracker.initial?.id;
+          if (observedResponseId) req.log?.responseId?.(observedResponseId);
+          const failure = tracker.failure;
+          if (failure && !tracker.failureAfterOutput) failure.retryAfter = upstream.headers.get('retry-after');
+          if (tracker.output && diag.firstOutputMs == null) {
+            diag.firstOutputMs = ms();
+            req.log?.firstToken?.();
+          }
+          // A bare `error` event is terminal even without response.failed. Keep
+          // response.failed on the normal terminal path so usage/output metadata
+          // is still assembled before the failure is surfaced to failover.
+          if (!body.stream && tracker.error) throw tracker.error;
+          if (body.stream) {
+            if (res.destroyed) throw abortedError();
+            // 客户端还什么都没收到就失败了，按普通错误抛出
+            if (!stream.committed && failure && !tracker.failureAfterOutput) throw failure;
+            if (!(tracker.output ? stream.write(chunk) : stream.hold(chunk))) {
+              const waitStarted = Date.now();
+              diag.drainWaits = (diag.drainWaits || 0) + 1;
+              try {
+                await once(res, 'drain', { signal: abort.signal });
+              } finally {
+                diag.drainMs = (diag.drainMs || 0) + Date.now() - waitStarted;
+              }
+            }
+            if (stream.committed) {
+              diag.committedMs ??= ms();
+              diag.phase = 'streaming';
+            }
+          }
+          // `error` 是 Responses 流的终态错误。客户端收到它后会主动结束
+          // 自己的读取；网关必须在这里收尾，不能继续等待一个永远不会来的
+          // response.completed/EOF。
+          if (tracker.failure && stream?.committed) {
+            forwardedFailure = Boolean(tracker.error);
+            diag.phase = 'terminal';
+            diag.terminalMs = ms();
+            break;
+          }
+          // Codex 后端在终态事件后可以继续保持 HTTP 连接；无需等待 EOF。
+          if (tracker.response) {
+            diag.phase = 'terminal';
+            diag.terminalMs = ms();
+            break;
           }
         }
-        // `error` 是 Responses 流的终态错误。客户端收到它后会主动结束
-        // 自己的读取；网关必须在这里收尾，不能继续等待一个永远不会来的
-        // response.completed/EOF。
-        if (tracker.failure && stream?.committed) {
-          forwardedFailure = Boolean(tracker.error);
-          diag.phase = 'terminal';
-          diag.terminalMs = ms();
-          break;
+        tracker.finish();
+        if (!fastCheck && pendingRouting) {
+          const terminalTier = tracker.terminalTier;
+          const requestedTier = pendingRouting.requestedTier;
+          const tierMismatch = requestedTier && terminalTier !== requestedTier;
+          if (tierMismatch) this.routingCookies.clear(pendingRouting.scope);
+          const targetScope = tierMismatch
+            ? (terminalTier ? this.#routingScope(account.id, terminalTier) : null)
+            : pendingRouting.scope;
+          if (targetScope) diag.routing.received = this.routingCookies.store(targetScope, RESPONSES_URL, pendingRouting.setCookies);
         }
-        // Codex 后端在终态事件后可以继续保持 HTTP 连接；无需等待 EOF。
-        if (tracker.response) {
-          diag.phase = 'terminal';
-          diag.terminalMs = ms();
-          break;
-        }
-      }
-      tracker.finish();
-      if (!fastCheck && pendingRouting) {
-        const terminalTier = tracker.terminalTier;
-        const requestedTier = pendingRouting.requestedTier;
-        const tierMismatch = requestedTier && terminalTier !== requestedTier;
-        if (tierMismatch) this.routingCookies.clear(pendingRouting.scope);
-        const targetScope = tierMismatch
-          ? (terminalTier ? this.#routingScope(account.id, terminalTier) : null)
-          : pendingRouting.scope;
-        if (targetScope) diag.routing.received = this.routingCookies.store(targetScope, RESPONSES_URL, pendingRouting.setCookies);
       }
       const response = tracker.response;
       req.log?.responseId?.(response.id);
@@ -339,7 +394,7 @@ export class CodexResponsesProxy {
         const failure = failedError(response.error);
         // 非流式还没写出任何内容，按普通错误抛出，交给 failover.js 换账号或改用 API 上游
         if (!body.stream) {
-          failure.retryAfter = upstream.headers.get('retry-after');
+          failure.retryAfter = upstream?.headers?.get('retry-after') ?? null;
           throw failure;
         }
         req.log?.fail(failure);
@@ -357,7 +412,9 @@ export class CodexResponsesProxy {
         stream.commit();
         res.end();
       } else {
-        for (const [name, value] of Object.entries(responseHeaders(upstream.headers))) res.setHeader(name, value);
+        if (upstream?.headers) {
+          for (const [name, value] of Object.entries(responseHeaders(upstream.headers))) res.setHeader(name, value);
+        }
         sendJson(res, 200, response);
       }
       diag.phase = 'finished';
@@ -457,7 +514,190 @@ export class CodexResponsesProxy {
     return payload;
   }
 
-  #headers(clientHeaders, auth, userAgent, payload, cookie) {
+  async #runWebSocket({
+    req, res, body, payload, clientHeaders, account, auth, userAgent, userAgentRewritten,
+    systemMessagesConverted, fastCheck, threadKey, sessionTurnState, diag, ms, abort, resetIdle, wsState,
+  }) {
+    const wsKey = !fastCheck && threadKey ? `${account.id}\0${threadKey}\0${payload.service_tier || 'auto'}` : null;
+    const routingScope = this.#routingScope(account.id, payload.service_tier);
+    let retriedStale = false;
+
+    for (;;) {
+      req.log?.upstreamRequest?.({ userAgent, userAgentRewritten, systemMessagesConverted });
+      diag.phase = 'connecting';
+      diag.transport = 'websocket';
+      diag.attempts++;
+      diag.requestMs ??= ms();
+      const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, RESPONSES_URL);
+      const headers = this.#wsHeaders(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState);
+      diag.wire = {
+        originator: headers.originator,
+        version: clip(headers.version, 40),
+        routingHint: clip(headers['x-codex-routing-hint'], 120),
+      };
+      diag.routing = { sent: routing.names, received: [], cfRay: null };
+
+      let entry = wsKey ? this.wsPool.checkout(wsKey, auth.accessToken) : null;
+      const reused = Boolean(entry);
+      if (!entry) {
+        try {
+          entry = await openWebSocket(
+            this.WebSocket,
+            RESPONSES_WS_URL,
+            headers,
+            abort.signal,
+            fastCheck ? FAST_CHECK_TIMEOUT_MS : WS_CONNECT_TIMEOUT_MS,
+            auth.accessToken,
+          );
+        } catch (err) {
+          if (!abort.signal.aborted && !res.destroyed) err.wsFallbackable = true;
+          throw err;
+        }
+      }
+      diag.wsReused = reused;
+      diag.status = 101;
+      diag.headersMs = ms();
+
+      const wsTracker = new ResponsesTracker();
+      wsState.tracker = wsTracker;
+      wsState.forwardedFailure = false;
+      diag.phase = 'waiting_output';
+
+      let wsStream = null;
+      let wsKeepAlive = null;
+      if (body.stream) {
+        wsStream = new DeferredStream(res, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          'x-accel-buffering': 'no',
+        });
+        wsKeepAlive = setInterval(() => {
+          if (wsStream.committed && !res.destroyed) wsStream.write(': keep-alive\n\n');
+        }, KEEP_ALIVE_MS);
+        wsKeepAlive.unref?.();
+      }
+      wsState.stream = wsStream;
+
+      const pump = attachWsTurn(entry, abort.signal);
+      let recycled = false;
+      try {
+        try {
+          entry.ws.send(JSON.stringify(wsCreateFrame(payload)));
+        } catch (sendErr) {
+          throw Object.assign(new Error(`WebSocket 发送失败：${sendErr.message}`), { wsTransportError: true });
+        }
+
+        for await (const rawText of pump.messages) {
+          resetIdle();
+          diag.bytes += Buffer.byteLength(rawText, 'utf8');
+          diag.firstChunkMs ??= ms();
+          const eventType = wsTracker.feedMessage(rawText);
+          const observedResponseId = wsTracker.response?.id || wsTracker.initial?.id;
+          if (observedResponseId) req.log?.responseId?.(observedResponseId);
+          const failure = wsTracker.failure;
+          if (wsTracker.output && diag.firstOutputMs == null) {
+            diag.firstOutputMs = ms();
+            req.log?.firstToken?.();
+          }
+          if (!body.stream && wsTracker.error) {
+            throw this.#classifyWsFailure(wsTracker.error, req, wsTracker, wsStream);
+          }
+          if (body.stream) {
+            if (res.destroyed) throw abortedError();
+            if (!wsStream.committed && failure && !wsTracker.failureAfterOutput) {
+              throw this.#classifyWsFailure(failure, req, wsTracker, wsStream);
+            }
+            const frame = formatSseFrame(eventType, rawText);
+            if (!(wsTracker.output ? wsStream.write(frame) : wsStream.hold(frame))) {
+              const waitStarted = Date.now();
+              diag.drainWaits = (diag.drainWaits || 0) + 1;
+              try {
+                await once(res, 'drain', { signal: abort.signal });
+              } finally {
+                diag.drainMs = (diag.drainMs || 0) + Date.now() - waitStarted;
+              }
+            }
+            if (wsStream.committed) {
+              diag.committedMs ??= ms();
+              diag.phase = 'streaming';
+            }
+          }
+          if (wsTracker.failure && wsStream?.committed) {
+            wsState.forwardedFailure = Boolean(wsTracker.error);
+            diag.phase = 'terminal';
+            diag.terminalMs = ms();
+            break;
+          }
+          if (wsTracker.response) {
+            diag.phase = 'terminal';
+            diag.terminalMs = ms();
+            break;
+          }
+        }
+
+        if (!wsTracker.response && !wsState.forwardedFailure) {
+          if (abort.signal.aborted) {
+            throw res.destroyed ? abortedError() : new Error('Codex Responses 上游响应超时');
+          }
+          const closeErr = pump.error || new Error('Codex Responses WebSocket 连接在完成前关闭');
+          if (!wsStream?.committed && !wsTracker.output) {
+            throw Object.assign(closeErr, { wsTransportError: true });
+          }
+          throw httpError(502, 'Codex Responses 上游连接中断', 'upstream_disconnected');
+        }
+
+        wsTracker.finish();
+        const tierMismatch = payload.service_tier && wsTracker.terminalTier !== payload.service_tier;
+        if (!fastCheck && tierMismatch) this.routingCookies.clear(routingScope);
+        if (wsKey && !fastCheck && !abort.signal.aborted && !tierMismatch
+          && wsTracker.response?.status === 'completed' && !wsTracker.error && entry.isOpen()) {
+          pump.detach();
+          this.wsPool.checkin(wsKey, entry);
+          recycled = true;
+        }
+        return;
+      } catch (err) {
+        pump.detach();
+        if (!recycled) entry.close();
+        if (wsKeepAlive) { clearInterval(wsKeepAlive); wsKeepAlive = null; }
+        const canRetryFresh = reused && !retriedStale && !wsStream?.committed && !wsTracker.output
+          && !abort.signal.aborted && !res.destroyed
+          && (err?.wsTransportError || err?.code === 'websocket_connection_limit_reached')
+          && (wsTracker.events === 0 || err?.code === 'websocket_connection_limit_reached');
+        if (canRetryFresh) {
+          wsStream?.close();
+          wsState.stream = null;
+          wsState.tracker = null;
+          retriedStale = true;
+          continue;
+        }
+        if ((err?.wsTransportError || err?.code === 'websocket_connection_limit_reached')
+          && !wsStream?.committed && !wsTracker.output && !abort.signal.aborted && !res.destroyed) {
+          err.wsFallbackable = true;
+        }
+        throw err;
+      } finally {
+        if (wsKeepAlive) clearInterval(wsKeepAlive);
+        if (!recycled) {
+          pump.detach();
+          entry.close();
+        }
+      }
+    }
+  }
+
+  #classifyWsFailure(failure, req, wsTracker, wsStream) {
+    if (failure?.code === 'websocket_connection_limit_reached' && !wsStream?.committed && !wsTracker.output) {
+      failure.wsFallbackable = true;
+      return failure;
+    }
+    if (req.accountRetry?.overloadInPlace && isOverloaded(failure, failure.status)) {
+      failure.upstreamOverloaded = true;
+    }
+    return failure;
+  }
+
+  #headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null) {
     const { originator, version } = codexIdentityForUserAgent(userAgent);
     const headers = {
       'content-type': 'application/json',
@@ -469,6 +709,7 @@ export class CodexResponsesProxy {
     };
     if (cookie) headers.cookie = cookie;
     if (version) headers.version = version;
+    if (sessionTurnState) headers['x-codex-turn-state'] = sessionTurnState;
     // 官方客户端直连 Codex 后端时每个请求都带路由提示（codex-rs/core/src/client.rs build_routing_hint_header），
     // 后端据此按模型和速度档位分流。客户端连网关时不会发这个头，由网关按实际发给上游的模型和档位补上。
     const routingHint = payload.service_tier ? `model=${payload.model};tier=${payload.service_tier}` : `model=${payload.model}`;
@@ -476,6 +717,16 @@ export class CodexResponsesProxy {
     for (const name of REQUEST_HEADERS) {
       if (typeof clientHeaders[name] === 'string') headers[name] = clientHeaders[name];
     }
+    return headers;
+  }
+
+  #wsHeaders(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null) {
+    const headers = this.#headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState);
+    delete headers['content-type'];
+    delete headers.accept;
+    const beta = typeof headers['openai-beta'] === 'string' ? headers['openai-beta'].trim() : '';
+    headers['openai-beta'] = !beta ? WEBSOCKET_BETA
+      : beta.includes('responses_websockets=') ? beta : `${beta}, ${WEBSOCKET_BETA}`;
     return headers;
   }
 
@@ -487,6 +738,28 @@ export class CodexResponsesProxy {
   #routingScope(accountId, serviceTier) {
     return `${accountId}\0${serviceTier || 'auto'}`;
   }
+
+  #getTurnState(accountId, threadKey) {
+    if (!threadKey) return null;
+    const key = `${accountId}\0${threadKey}`;
+    const entry = this.turnStates.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.at > TURN_STATE_TTL_MS) {
+      this.turnStates.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  #saveTurnState(accountId, threadKey, value) {
+    if (!threadKey || typeof value !== 'string' || !value) return;
+    const key = `${accountId}\0${threadKey}`;
+    this.turnStates.delete(key);
+    this.turnStates.set(key, { value, at: Date.now() });
+    while (this.turnStates.size > TURN_STATE_MAX) {
+      this.turnStates.delete(this.turnStates.keys().next().value);
+    }
+  }
 }
 
 // 官方客户端把 model、stream、service_tier 放在请求体最前面（codex-rs/codex-api/src/common.rs ResponsesApiRequest）：
@@ -495,6 +768,223 @@ export class CodexResponsesProxy {
 function routingFieldsFirst(payload) {
   const { model, stream, service_tier: serviceTier, ...rest } = payload;
   return { model, stream, ...(serviceTier === undefined ? {} : { service_tier: serviceTier }), ...rest };
+}
+
+// 官方 WebSocket v2 帧格式（codex-rs/codex-api/src/common.rs ResponseCreateWsRequest）：
+// type 置顶，紧跟 model、stream、service_tier。
+function wsCreateFrame(payload) {
+  const { model, stream, service_tier: serviceTier, ...rest } = payload;
+  return { type: 'response.create', model, stream, ...(serviceTier === undefined ? {} : { service_tier: serviceTier }), ...rest };
+}
+
+function formatSseFrame(eventType, rawJson) {
+  return eventType ? `event: ${eventType}\ndata: ${rawJson}\n\n` : `data: ${rawJson}\n\n`;
+}
+
+// 按 (账号, 线程, 速度档位) 复用空闲的 WebSocket v2 连接，对应官方客户端的 ModelClientSession。
+// 同一条连接同时只服务一个回合；并发请求另开独立连接，互不串帧。
+class WsSessionEntry {
+  constructor(ws, accessToken) {
+    this.ws = ws;
+    this.accessToken = accessToken;
+    this.open = true;
+    this.idleTimer = null;
+    this.onIdleClose = null;
+  }
+
+  isOpen() {
+    if (!this.open) return false;
+    return this.ws.readyState == null || this.ws.readyState === 1;
+  }
+
+  close() {
+    this.clearIdle();
+    this.open = false;
+    try { this.ws.close(); } catch {}
+  }
+
+  clearIdle() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    if (this.onIdleClose) {
+      this.ws.removeEventListener('close', this.onIdleClose);
+      this.ws.removeEventListener('error', this.onIdleClose);
+      this.onIdleClose = null;
+    }
+  }
+}
+
+class WsSessionPool {
+  #idle = new Map();
+
+  checkout(key, accessToken) {
+    if (!key) return null;
+    const entry = this.#idle.get(key);
+    if (!entry) return null;
+    this.#idle.delete(key);
+    entry.clearIdle();
+    if (!entry.isOpen() || entry.accessToken !== accessToken) {
+      entry.close();
+      return null;
+    }
+    return entry;
+  }
+
+  checkin(key, entry) {
+    if (!key || !entry?.isOpen()) {
+      entry?.close();
+      return;
+    }
+    const existing = this.#idle.get(key);
+    if (existing) {
+      this.#idle.delete(key);
+      existing.close();
+    }
+    while (this.#idle.size >= WS_POOL_MAX) {
+      const oldestKey = this.#idle.keys().next().value;
+      const oldest = this.#idle.get(oldestKey);
+      this.#idle.delete(oldestKey);
+      oldest?.close();
+    }
+    const evict = () => {
+      if (this.#idle.get(key) === entry) this.#idle.delete(key);
+      entry.close();
+    };
+    entry.onIdleClose = evict;
+    entry.ws.addEventListener('close', evict, { once: true });
+    entry.ws.addEventListener('error', evict, { once: true });
+    entry.idleTimer = setTimeout(evict, WS_IDLE_TTL_MS);
+    entry.idleTimer.unref?.();
+    this.#idle.set(key, entry);
+  }
+
+  closeAll() {
+    for (const entry of this.#idle.values()) entry.close();
+    this.#idle.clear();
+  }
+}
+
+function openWebSocket(WebSocketImpl, url, headers, signal, timeoutMs, accessToken) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error('已取消'));
+    let ws;
+    try {
+      ws = new WebSocketImpl(url, { headers });
+    } catch (err) {
+      return reject(new Error(`创建 WebSocket 失败：${err.message}`));
+    }
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener('open', onOpen);
+      ws.removeEventListener('error', onError);
+      ws.removeEventListener('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { ws.close(); } catch {}
+      reject(err);
+    };
+    const onOpen = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(new WsSessionEntry(ws, accessToken));
+    };
+    const onError = (event) => {
+      const message = event?.error?.message || event?.message || '上游拒绝了 WebSocket 握手';
+      fail(new Error(`WebSocket 握手失败：${message}`));
+    };
+    const onClose = (event) => {
+      fail(new Error(`WebSocket 握手关闭（${event?.code ?? ''}${event?.reason ? ` ${event.reason}` : ''}）`));
+    };
+    const onAbort = () => fail(signal.reason || new Error('已取消'));
+    const timer = setTimeout(() => fail(new Error('WebSocket 握手超时')), timeoutMs);
+    timer.unref?.();
+    ws.addEventListener('open', onOpen);
+    ws.addEventListener('error', onError);
+    ws.addEventListener('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function attachWsTurn(entry, signal) {
+  const queue = [];
+  let notify = null;
+  let done = false;
+  let error = null;
+  let detached = false;
+
+  const wake = () => {
+    if (notify) {
+      const fn = notify;
+      notify = null;
+      fn();
+    }
+  };
+  const onMessage = (event) => {
+    if (detached || done) return;
+    const text = typeof event.data === 'string' ? event.data
+      : event.data instanceof ArrayBuffer ? Buffer.from(event.data).toString('utf8')
+      : ArrayBuffer.isView(event.data) ? Buffer.from(event.data.buffer, event.data.byteOffset, event.data.byteLength).toString('utf8')
+      : null;
+    if (text == null) return;
+    queue.push(text);
+    wake();
+  };
+  const onError = (event) => {
+    if (detached || done) return;
+    entry.open = false;
+    error ||= new Error(`WebSocket 错误：${event?.error?.message || event?.message || '连接中断'}`);
+    done = true;
+    wake();
+  };
+  const onClose = (event) => {
+    if (detached || done) return;
+    entry.open = false;
+    error ||= new Error(`WebSocket 连接关闭（${event?.code ?? ''}${event?.reason ? ` ${event.reason}` : ''}）`);
+    done = true;
+    wake();
+  };
+  const onAbort = () => {
+    if (detached || done) return;
+    done = true;
+    wake();
+  };
+  entry.ws.addEventListener('message', onMessage);
+  entry.ws.addEventListener('error', onError);
+  entry.ws.addEventListener('close', onClose);
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    done = true;
+    entry.ws.removeEventListener('message', onMessage);
+    entry.ws.removeEventListener('error', onError);
+    entry.ws.removeEventListener('close', onClose);
+    signal?.removeEventListener('abort', onAbort);
+    wake();
+  };
+
+  async function* messages() {
+    for (;;) {
+      while (queue.length > 0) yield queue.shift();
+      if (done) return;
+      await new Promise((resolve) => { notify = resolve; });
+    }
+  }
+
+  return {
+    messages: messages(),
+    detach,
+    get error() { return error; },
+  };
 }
 
 // 旁路解析只用于用量和非流式汇总，流式原始字节直接写回客户端。
@@ -542,17 +1032,28 @@ class ResponsesTracker {
     }
   }
 
+  feedMessage(rawJson) {
+    if (Buffer.byteLength(rawJson, 'utf8') > MAX_EVENT_BYTES) {
+      throw httpError(502, 'Codex Responses 事件过大', 'invalid_upstream_response');
+    }
+    return this.#eventData(rawJson);
+  }
+
   #event(text) {
     if (Buffer.byteLength(text) > MAX_EVENT_BYTES) {
       throw httpError(502, 'Codex Responses 事件过大', 'invalid_upstream_response');
     }
     const data = text.split(/\r?\n/).filter((line) => line.startsWith('data:'))
       .map((line) => line.slice(5).trimStart()).join('\n');
-    if (!data || data === '[DONE]') return;
+    if (!data || data === '[DONE]') return null;
+    return this.#eventData(data);
+  }
+
+  #eventData(data) {
     let event;
     try { event = JSON.parse(data); } catch {
       // Codex 上游把 error 当作终态；尾随的非 JSON 帧不能覆盖这个真实错误。
-      if (this.error) return;
+      if (this.error) return null;
       throw httpError(502, 'Codex Responses 上游事件不是合法 JSON', 'invalid_upstream_response');
     }
     this.#observe(event);
@@ -583,6 +1084,7 @@ class ResponsesTracker {
       this.terminalTier = event.response.service_tier ?? null;
       this.response = { object: 'response', ...this.initial, ...event.response, status, output };
     }
+    return typeof event.type === 'string' ? event.type : null;
   }
 
   #observe(event) {

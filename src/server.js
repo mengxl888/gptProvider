@@ -359,6 +359,7 @@ function sendError(res, err) {
 // 一键更新完成后调用：停掉 app-server，以退出码 75 退出，由启动器重启到新版本。
 function restart() {
   pricing.stop();
+  accountResponses.closeSessions();
   accounts.shutdown();
   server.close();
   setTimeout(() => process.exit(RESTART_EXIT_CODE), 800).unref();
@@ -391,6 +392,7 @@ server.listen(config.port, config.host, () => {
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
     pricing.stop();
+    accountResponses.closeSessions();
     accounts.shutdown();
     server.close();
     setTimeout(() => process.exit(0), 500).unref();
