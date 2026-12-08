@@ -1055,16 +1055,16 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
         </div>
       </div>
       <div class="proxy-input-row">
-        <select id="acc-cfg-proto" class="select" aria-label="默认代理协议">
+        <select id="acc-cfg-proto" class="select" aria-label="代理协议">
           <option value="socks5">SOCKS5（推荐）</option>
+          <option value="http">HTTP / HTTPS（常用）</option>
           <option value="socks5h">SOCKS5h</option>
-          <option value="http">HTTP 代理</option>
-          <option value="https">HTTPS 代理</option>
+          <option value="https">HTTPS 加密（TLS）</option>
           <option value="socks4">SOCKS4 / 4a</option>
         </select>
         <input id="acc-cfg-proxy" class="input mono" autocomplete="off" spellcheck="false" placeholder="ip:port:user:pass 或 socks5://user:pass@ip:port（留空直连）">
       </div>
-      <div class="small muted" style="margin-top:6px">支持 <code>socks5://user:pass@1.2.3.4:1080</code>、<code>http://1.2.3.4:8080</code>、<code>1.2.3.4:1080</code> 或代理商四段式 <code>1.2.3.4:1080:user:pass</code>。保存后该账号的 WebSocket v2、HTTP SSE 与官方 <code>codex</code> 进程全部经此代理出站，不泄漏宿主机真实 IP。</div>
+      <div class="small muted" style="margin-top:6px">支持 <code>socks5://user:pass@ip:port</code>、<code>http://user:pass@ip:port</code> 或代理商四段式 <code>ip:port:user:pass</code>。常规 HTTP/HTTPS 代理端口请选「HTTP / HTTPS（常用）」，切换左侧协议会自动同步地址前缀。</div>
       <div id="acc-cfg-probe-box" class="proxy-probe-box" style="margin-top:8px" hidden></div>
     </div>
 
@@ -1100,9 +1100,9 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
         <div class="proxy-input-row">
           <select id="login-proxy-proto" class="select" aria-label="代理协议">
             <option value="socks5">SOCKS5（推荐）</option>
+            <option value="http">HTTP / HTTPS（常用）</option>
             <option value="socks5h">SOCKS5h</option>
-            <option value="http">HTTP 代理</option>
-            <option value="https">HTTPS 代理</option>
+            <option value="https">HTTPS 加密（TLS）</option>
             <option value="socks4">SOCKS4 / 4a</option>
           </select>
           <input id="login-proxy" class="input mono" autocomplete="off" spellcheck="false" placeholder="例如 1.2.3.4:1080:user:pass（也可添加后点击账号配置）">
@@ -2656,6 +2656,23 @@ function openAccountConfig(a) {
   $('account-dialog').showModal();
   $('acc-cfg-proxy').focus();
 }
+
+function bindProxyProtocolSync(selectEl, inputEl) {
+  selectEl.addEventListener('change', () => {
+    const val = inputEl.value.trim();
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(val)) {
+      inputEl.value = val.replace(/^[a-z][a-z0-9+.-]*:\/\//i, `${selectEl.value}://`);
+    }
+  });
+  inputEl.addEventListener('input', () => {
+    const m = /^([a-z][a-z0-9+.-]*):\/\//i.exec(inputEl.value.trim());
+    if (!m) return;
+    const proto = m[1].toLowerCase();
+    if ([...selectEl.options].some((o) => o.value === proto)) selectEl.value = proto;
+  });
+}
+bindProxyProtocolSync($('acc-cfg-proto'), $('acc-cfg-proxy'));
+bindProxyProtocolSync($('login-proxy-proto'), $('login-proxy'));
 
 document.querySelectorAll('[data-close-acc-cfg]').forEach((b) => b.addEventListener('click', () => $('account-dialog').close()));
 $('acc-cfg-clear-proxy').addEventListener('click', () => {

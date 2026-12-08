@@ -180,6 +180,9 @@ export async function connectThroughProxy(proxyInput, targetHost, targetPort, { 
     try { socket?.destroy(); } catch {}
     if (signal?.aborted && !err?.code) throw err;
     if (err?.code === 'proxy_error' || err?.code === 'invalid_proxy') throw err;
+    if (proxy.protocol === 'https' && /wrong version number|packet length too long|ssl|tls/i.test(String(err?.message || ''))) {
+      throw proxyError(`HTTPS 加密代理 TLS 握手失败（${label}）：常规代理商提供的 HTTP/HTTPS 代理请改用 http:// 协议`, { proxy: label });
+    }
     throw proxyError(`代理连接失败（${label}）：${err?.message || err}`, { proxy: label });
   }
 }
@@ -1062,6 +1065,22 @@ export async function probeAccountProxy(proxyUrl, { probeUrl = 'https://chatgpt.
       checkedAt: new Date().toISOString(),
     };
   } catch (err) {
+    let errorMsg = err?.message || String(err);
+    // SOCKS5 握手超时时顺手探测一下该端口是不是 HTTP 代理（如 gost/squid 等 HTTP CONNECT 监听在等待 \r\n\r\n），给出明确排查建议
+    if ((summary?.protocol === 'socks5' || summary?.protocol === 'socks5h') && /超时/.test(errorMsg) && fetchFn === proxiedFetch) {
+      const altHttp = canonical.replace(/^socks5h?:\/\//i, 'http://');
+      const target = new URL(probeUrl);
+      const targetPort = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+      try {
+        const s = await connectThroughProxy(altHttp, target.hostname, targetPort, { timeoutMs: 2500 });
+        try { s.destroy(); } catch {}
+        errorMsg = 'SOCKS5 握手超时：检测到该端口实际是 HTTP 代理，请将协议改为 http://（选择「HTTP / HTTPS 代理」）后重试';
+      } catch (altErr) {
+        if (/HTTP 407/.test(String(altErr?.message || ''))) {
+          errorMsg = 'SOCKS5 握手超时：检测到该端口实际是 HTTP 代理（返回 HTTP 407），请将协议改为 http:// 并核对账号密码';
+        }
+      }
+    }
     return {
       ok: false,
       proxy: summary,
@@ -1069,7 +1088,7 @@ export async function probeAccountProxy(proxyUrl, { probeUrl = 'https://chatgpt.
       loc: null,
       colo: null,
       latencyMs: Date.now() - startedAt,
-      error: err?.message || String(err),
+      error: errorMsg,
       checkedAt: new Date().toISOString(),
     };
   } finally {
