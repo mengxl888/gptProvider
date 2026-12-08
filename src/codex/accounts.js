@@ -328,6 +328,12 @@ export class AccountManager {
     }
   }
 
+  // 供原生 Responses 转发（WebSocket codex.rate_limits 事件或 HTTP 限额响应头）实时同步账号额度。
+  observeRateLimits(id, update) {
+    if (!update || typeof update !== 'object') return;
+    this.#mergeRateLimits(id, update);
+  }
+
   // 滚动更新是稀疏的：只覆盖有值的字段，null 不清掉已知值。
   #mergeRateLimits(id, update) {
     const account = this.store.getAccount(id);

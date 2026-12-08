@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-const OVERLOAD_CODES = new Set(['server_is_overloaded', 'server_overloaded']);
+const OVERLOAD_CODES = new Set(['server_is_overloaded', 'server_overloaded', 'policy_capacity_unavailable']);
 const MAX_INLINE_RETRY_MS = 2000;
 
 export function isOverloaded(error, status) {

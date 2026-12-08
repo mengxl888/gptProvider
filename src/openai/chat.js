@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 
 import { affinityKey } from '../codex/accountPicker.js';
 import { httpError } from '../codex/accounts.js';
-import { finalText, runTurn } from '../codex/turn.js';
+import { finalReasoning, finalText, runTurn } from '../codex/turn.js';
 import { DeferredStream, sendJson } from '../http.js';
 import { publicImageUrl } from '../images.js';
 import { IMAGE_MODEL_ID, isImageModel } from './images.js';
@@ -110,10 +110,7 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
   req.log?.resolvedModel(result.model);
   req.log?.usage(result.usage);
   if (imageLinks.length) req.log?.images(imageLinks.length);
-  const reasoning = result.messages
-    .filter((m) => m.phase === 'commentary')
-    .map((m) => m.text)
-    .join('\n\n');
+  const reasoning = finalReasoning(result);
   const content = [finalText(result.messages), ...imageLinks].filter(Boolean).join('\n\n');
   const message = { role: 'assistant', content };
   if (reasoning) message.reasoning_content = reasoning;
@@ -155,6 +152,7 @@ async function streamCompletion(res, client, turnArgs, { id, created, model, bod
   };
   let lastTextItem = null;
   let wroteText = false;
+  let wroteReasoning = false;
   let imageCount = 0;
   const keepAlive = setInterval(() => {
     if (!res.destroyed) stream.write(': keep-alive\n\n');
@@ -178,7 +176,12 @@ async function streamCompletion(res, client, turnArgs, { id, created, model, bod
           lastTextItem = event.itemId;
           wroteText = true;
           enqueue(() => send(chunk({ content: prefix + event.delta })));
-        } else if (event.type === 'reasoning') {
+        } else if (event.type === 'reasoning_part') {
+          if (wroteReasoning && (event.summaryIndex ?? 0) > 0) {
+            enqueue(() => send(chunk({ reasoning_content: '\n\n' })));
+          }
+        } else if (event.type === 'reasoning' || event.type === 'reasoning_text') {
+          wroteReasoning = true;
           enqueue(() => send(chunk({ reasoning_content: event.delta })));
         } else if (event.type === 'image') {
           enqueue(async () => {

@@ -33,11 +33,13 @@ export async function runTurn(client, {
     usage: null,
     threadTotalUsage: previousTotalUsage,
     messages: [],
+    reasonings: [],
     images: [],
     status: null,
     error: null,
   };
   const phases = new Map();
+  const streamedReasonings = new Map();
   let outputStarted = false;
   onEvent({ type: 'started', model: resolvedModel });
 
@@ -65,6 +67,9 @@ export async function runTurn(client, {
 
     const unsubscribe = client.subscribeThread(threadId, (method, params) => {
       switch (method) {
+        case 'turn/started':
+          turnId ||= params?.turn?.id || null;
+          break;
         case 'item/started':
           if (!outputStarted && OUTPUT_ITEM_TYPES.has(params.item?.type)) {
             outputStarted = true;
@@ -80,9 +85,25 @@ export async function runTurn(client, {
           onEvent({ type, delta: params.delta, itemId: params.itemId });
           break;
         }
-        case 'item/reasoning/summaryTextDelta':
-          onEvent({ type: 'reasoning', delta: params.delta, itemId: params.itemId });
+        case 'item/reasoning/summaryPartAdded':
+          onEvent({ type: 'reasoning_part', itemId: params.itemId, summaryIndex: params.summaryIndex ?? 0 });
           break;
+        case 'item/reasoning/summaryTextDelta': {
+          const idx = params.summaryIndex ?? 0;
+          let parts = streamedReasonings.get(params.itemId);
+          if (!parts) streamedReasonings.set(params.itemId, (parts = []));
+          parts[idx] = (parts[idx] || '') + (params.delta || '');
+          onEvent({ type: 'reasoning', delta: params.delta, itemId: params.itemId, summaryIndex: idx });
+          break;
+        }
+        case 'item/reasoning/textDelta': {
+          const idx = params.contentIndex ?? 0;
+          let parts = streamedReasonings.get(`${params.itemId}:content`);
+          if (!parts) streamedReasonings.set(`${params.itemId}:content`, (parts = []));
+          parts[idx] = (parts[idx] || '') + (params.delta || '');
+          onEvent({ type: 'reasoning_text', delta: params.delta, itemId: params.itemId, contentIndex: idx });
+          break;
+        }
         case 'item/completed':
           if (params.item?.type === 'agentMessage') {
             result.messages.push({ text: params.item.text, phase: params.item.phase });
@@ -93,7 +114,16 @@ export async function runTurn(client, {
               text: params.item.text,
             });
           } else if (params.item?.type === 'reasoning') {
-            onEvent({ type: 'item_done', itemId: params.item.id, kind: 'reasoning' });
+            const summary = Array.isArray(params.item.summary) && params.item.summary.length
+              ? params.item.summary
+              : (streamedReasonings.get(params.item.id) || []).filter(Boolean);
+            const content = Array.isArray(params.item.content) && params.item.content.length
+              ? params.item.content
+              : (streamedReasonings.get(`${params.item.id}:content`) || []).filter(Boolean);
+            if (summary.length || content.length) result.reasonings.push({ summary, content });
+            streamedReasonings.delete(params.item.id);
+            streamedReasonings.delete(`${params.item.id}:content`);
+            onEvent({ type: 'item_done', itemId: params.item.id, kind: 'reasoning', summary, content });
           } else if (params.item?.type === 'webSearch') {
             onEvent({ type: 'search', item: params.item });
           } else if (params.item?.type === 'imageGeneration') {
@@ -175,6 +205,21 @@ export function finalText(messages) {
   const answers = messages.filter((m) => m.phase === 'final_answer' || m.phase === 'partial_answer');
   const picked = answers.length ? answers : messages.filter((m) => m.phase !== 'commentary');
   return picked.map((m) => m.text).join('\n\n');
+}
+
+// 非流式对话的完整推理文本：包含 reasoning 条目的 summary/content 与模型的 commentary 中间说明。
+export function finalReasoning(result) {
+  const blocks = [];
+  for (const r of result?.reasonings || []) {
+    const parts = r.summary?.length ? r.summary : (r.content || []);
+    for (const p of parts) {
+      if (p) blocks.push(p);
+    }
+  }
+  for (const m of result?.messages || []) {
+    if (m.phase === 'commentary' && m.text) blocks.push(m.text);
+  }
+  return blocks.join('\n\n');
 }
 
 const ERROR_STATUS = {

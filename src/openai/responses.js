@@ -282,11 +282,17 @@ class ResponseBuilder {
       case 'text':
         this.textDelta(event.itemId, event.delta);
         break;
+      case 'reasoning_part':
+        this.reasoningSummaryPart(event.itemId, event.summaryIndex ?? 0);
+        break;
       case 'reasoning':
-        this.reasoningDelta(event.itemId, event.delta);
+        this.reasoningDelta(event.itemId, event.delta, event.summaryIndex ?? 0);
+        break;
+      case 'reasoning_text':
+        this.reasoningContentDelta(event.itemId, event.delta, event.contentIndex ?? 0);
         break;
       case 'item_done':
-        this.closeItem(event.itemId, event.text);
+        this.closeItem(event.itemId, event.text, event.summary, event.content);
         break;
       case 'search_started':
         this.searchStarted(event.itemId);
@@ -327,23 +333,85 @@ class ResponseBuilder {
     this.emit('response.output_text.delta', { item_id: entry.item.id, output_index: entry.outputIndex, content_index: 0, delta });
   }
 
-  reasoningDelta(codexId, delta) {
+  #ensureReasoningEntry(codexId) {
     let entry = this.items.get(codexId);
     if (!entry) {
-      entry = this.#add(codexId, { id: newId('rs'), type: 'reasoning', summary: [] }, { kind: 'reasoning' });
-      this.emit('response.reasoning_summary_part.added', {
-        item_id: entry.item.id,
-        output_index: entry.outputIndex,
-        summary_index: 0,
-        part: { type: 'summary_text', text: '' },
+      entry = this.#add(codexId, { id: newId('rs'), type: 'reasoning', summary: [] }, {
+        kind: 'reasoning',
+        summaryParts: new Map(),
+        activeSummaryIndex: null,
+        contentParts: new Map(),
+        activeContentIndex: null,
       });
     }
-    entry.text += delta;
-    this.emit('response.reasoning_summary_text.delta', { item_id: entry.item.id, output_index: entry.outputIndex, summary_index: 0, delta });
+    return entry;
   }
 
-  closeItem(codexId, fullText) {
-    const entry = this.items.get(codexId);
+  #closeSummaryPart(entry, index) {
+    if (index == null || !entry.summaryParts?.has(index)) return;
+    const partState = entry.summaryParts.get(index);
+    if (partState.closed) return;
+    partState.closed = true;
+    const ids = { item_id: entry.item.id, output_index: entry.outputIndex };
+    const part = { type: 'summary_text', text: partState.text };
+    this.emit('response.reasoning_summary_text.done', { ...ids, summary_index: index, text: partState.text });
+    this.emit('response.reasoning_summary_part.done', { ...ids, summary_index: index, part });
+    entry.item.summary[index] = part;
+  }
+
+  reasoningSummaryPart(codexId, summaryIndex = 0) {
+    const entry = this.#ensureReasoningEntry(codexId);
+    if (entry.summaryParts.has(summaryIndex)) return entry;
+    if (entry.activeSummaryIndex != null && entry.activeSummaryIndex !== summaryIndex) {
+      this.#closeSummaryPart(entry, entry.activeSummaryIndex);
+    }
+    entry.activeSummaryIndex = summaryIndex;
+    entry.summaryParts.set(summaryIndex, { text: '', closed: false });
+    this.emit('response.reasoning_summary_part.added', {
+      item_id: entry.item.id,
+      output_index: entry.outputIndex,
+      summary_index: summaryIndex,
+      part: { type: 'summary_text', text: '' },
+    });
+    return entry;
+  }
+
+  reasoningDelta(codexId, delta, summaryIndex = 0) {
+    const entry = this.reasoningSummaryPart(codexId, summaryIndex);
+    const partState = entry.summaryParts.get(summaryIndex);
+    partState.text += delta;
+    entry.text += delta;
+    this.emit('response.reasoning_summary_text.delta', {
+      item_id: entry.item.id,
+      output_index: entry.outputIndex,
+      summary_index: summaryIndex,
+      delta,
+    });
+  }
+
+  reasoningContentDelta(codexId, delta, contentIndex = 0) {
+    const entry = this.#ensureReasoningEntry(codexId);
+    let partState = entry.contentParts.get(contentIndex);
+    if (!partState) {
+      partState = { text: '', closed: false };
+      entry.contentParts.set(contentIndex, partState);
+    }
+    entry.activeContentIndex = contentIndex;
+    partState.text += delta;
+    this.emit('response.reasoning_text.delta', {
+      item_id: entry.item.id,
+      output_index: entry.outputIndex,
+      content_index: contentIndex,
+      delta,
+    });
+  }
+
+  closeItem(codexId, fullText, fullSummary, fullContent) {
+    let entry = this.items.get(codexId);
+    // 推理条目没有收到增量事件、直接以 item/completed 给出完整 summary/content 时，补齐条目和事件
+    if (!entry && (Array.isArray(fullSummary) && fullSummary.length || Array.isArray(fullContent) && fullContent.length)) {
+      entry = this.#ensureReasoningEntry(codexId);
+    }
     if (!entry?.open || (entry.kind !== 'text' && entry.kind !== 'reasoning')) return;
     entry.open = false;
     const text = fullText ?? entry.text;
@@ -354,10 +422,47 @@ class ResponseBuilder {
       this.emit('response.content_part.done', { ...ids, content_index: 0, part });
       Object.assign(entry.item, { status: 'completed', content: [part] });
     } else {
-      const part = { type: 'summary_text', text };
-      this.emit('response.reasoning_summary_text.done', { ...ids, summary_index: 0, text });
-      this.emit('response.reasoning_summary_part.done', { ...ids, summary_index: 0, part });
-      entry.item.summary = [part];
+      if (entry.summaryParts?.size) {
+        for (const [idx] of [...entry.summaryParts.entries()].sort(([a], [b]) => a - b)) {
+          if (Array.isArray(fullSummary) && typeof fullSummary[idx] === 'string' && !entry.summaryParts.get(idx).text) {
+            entry.summaryParts.get(idx).text = fullSummary[idx];
+          }
+          this.#closeSummaryPart(entry, idx);
+        }
+        entry.item.summary = entry.item.summary.filter(Boolean);
+      } else if (Array.isArray(fullSummary) && fullSummary.length) {
+        fullSummary.forEach((s, idx) => {
+          const part = { type: 'summary_text', text: s };
+          this.emit('response.reasoning_summary_part.added', { ...ids, summary_index: idx, part: { type: 'summary_text', text: '' } });
+          if (s) this.emit('response.reasoning_summary_text.delta', { ...ids, summary_index: idx, delta: s });
+          this.emit('response.reasoning_summary_text.done', { ...ids, summary_index: idx, text: s });
+          this.emit('response.reasoning_summary_part.done', { ...ids, summary_index: idx, part });
+          entry.item.summary.push(part);
+        });
+      } else if (fullText != null) {
+        // commentary 助手消息归为单段 reasoning summary
+        const part = { type: 'summary_text', text };
+        this.emit('response.reasoning_summary_text.done', { ...ids, summary_index: 0, text });
+        this.emit('response.reasoning_summary_part.done', { ...ids, summary_index: 0, part });
+        entry.item.summary = [part];
+      }
+      if (entry.contentParts?.size) {
+        const contentOut = [];
+        for (const [idx, partState] of [...entry.contentParts.entries()].sort(([a], [b]) => a - b)) {
+          if (!partState.closed) {
+            partState.closed = true;
+            this.emit('response.reasoning_text.done', { ...ids, content_index: idx, text: partState.text });
+          }
+          contentOut.push({ type: 'reasoning_text', text: partState.text });
+        }
+        if (contentOut.length) entry.item.content = contentOut;
+      } else if (Array.isArray(fullContent) && fullContent.length) {
+        entry.item.content = fullContent.map((c, idx) => {
+          if (c) this.emit('response.reasoning_text.delta', { ...ids, content_index: idx, delta: c });
+          this.emit('response.reasoning_text.done', { ...ids, content_index: idx, text: c });
+          return { type: 'reasoning_text', text: c };
+        });
+      }
     }
     this.emit('response.output_item.done', { output_index: entry.outputIndex, item: structuredClone(entry.item) });
   }

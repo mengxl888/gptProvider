@@ -159,6 +159,9 @@ export class AppServerClient extends EventEmitter {
       case 'item/fileChange/requestApproval':
         this.#write({ id: msg.id, result: { decision: 'decline' } });
         return;
+      case 'item/permissions/requestApproval':
+        this.#write({ id: msg.id, result: { permissions: {}, scope: 'turn' } });
+        return;
       case 'execCommandApproval':
       case 'applyPatchApproval':
         this.#write({

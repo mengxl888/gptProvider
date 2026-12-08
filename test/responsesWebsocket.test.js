@@ -5,6 +5,7 @@ import test from 'node:test';
 
 import { handleAdmin } from '../src/admin/routes.js';
 import { CodexResponsesProxy } from '../src/codex/responsesProxy.js';
+import { handleChatCompletions } from '../src/openai/chat.js';
 import { handleResponses } from '../src/openai/responses.js';
 
 class ResponseSink extends Writable {
@@ -430,4 +431,232 @@ test('upstream API errors on an open WebSocket are surfaced directly without rep
     (err) => err.code === 'invalid_request_error' && /Bad tool schema/.test(err.message),
   );
   assert.equal(h.fetchCalls.length, 0);
+});
+
+test('WebSocket internal control frames sync quota and turn-state headers without leaking into downstream SSE', async () => {
+  const observedLimits = [];
+  const { FakeWebSocket, sockets } = createMockWebSocketClass({
+    onSend(ws) {
+      queueMicrotask(() => {
+        ws.emitJson({
+          type: 'codex.response.metadata',
+          headers: { 'x-models-etag': 'etag-ws-1', 'x-request-id': 'req_ws_meta', 'set-cookie': 'SECRET_COOKIE=1' },
+        });
+        ws.emitJson({
+          type: 'response.metadata',
+          headers: { 'x-codex-turn-state': 'ws-turn-state-1', 'openai-model': 'gpt-6.1-sol-actual' },
+        });
+        ws.emitJson({
+          type: 'codex.rate_limits',
+          metered_limit_name: 'codex',
+          rate_limits: {
+            primary: { used_percent: 42.5, window_minutes: 300, reset_at: 1999999999 },
+            secondary: { used_percent: 10, window_minutes: 10080, reset_at: 2000000000 },
+          },
+        });
+        ws.emitJson({ type: 'responsesapi.websocket_timing', duration_ms: 12 });
+        for (const ev of completedEvents('resp_ws_meta', 'priority', 'clean output')) {
+          if (ev.type === 'response.completed') delete ev.response.model;
+          ws.emitJson(ev);
+        }
+      });
+    },
+  });
+  const account = { id: 'acc-meta', label: 'Meta', status: 'ready', planType: 'pro' };
+  const accounts = {
+    reserveAccount: async () => account,
+    responsesAuth: async () => ({ accessToken: 'synthetic-token', accountId: 'ws-workspace' }),
+    observeRateLimits: (id, snap) => observedLimits.push({ id, snap }),
+  };
+  const proxy = new CodexResponsesProxy({
+    accounts,
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol' } } },
+    codex: { version: '0.170.0' },
+    fetchImpl: async () => assert.fail('must stay on WebSocket'),
+    WebSocketImpl: FakeWebSocket,
+  });
+
+  const req1 = request({ 'thread-id': 'thread-meta' });
+  const res1 = new ResponseSink();
+  await proxy.handle(req1, res1, toolBody({ stream: true }));
+
+  // x-client-request-id 默认从 thread-id 补齐（对齐 codex-rs/codex-api/src/endpoint/responses.rs）
+  assert.equal(sockets[0].options.headers['x-client-request-id'], 'thread-meta');
+  // 内部控制帧不能泄漏到下游 SSE 流
+  assert.doesNotMatch(res1.text, /codex\.rate_limits/);
+  assert.doesNotMatch(res1.text, /codex\.response\.metadata/);
+  assert.doesNotMatch(res1.text, /responsesapi\.websocket_timing/);
+  assert.match(res1.text, /clean output/);
+  // 但响应头和实时额度必须同步成功，敏感 set-cookie 不得透传
+  assert.equal(res1.headers['x-models-etag'], 'etag-ws-1');
+  assert.equal(res1.headers['x-request-id'], 'req_ws_meta');
+  assert.equal(res1.headers['x-codex-turn-state'], 'ws-turn-state-1');
+  assert.equal(res1.headers['x-codex-primary-used-percent'], '42.5');
+  assert.equal(res1.headers['x-codex-primary-window-minutes'], '300');
+  assert.equal(res1.headers['set-cookie'], undefined);
+  assert.equal(observedLimits.length, 1);
+  assert.deepEqual(observedLimits[0], {
+    id: 'acc-meta',
+    snap: {
+      limitId: 'codex',
+      primary: { usedPercent: 42.5, windowDurationMins: 300, resetsAt: 1999999999 },
+      secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 2000000000 },
+    },
+  });
+  assert.equal(req1.events.find((e) => e.name === 'resolvedModel')?.value, 'gpt-6.1-sol-actual');
+
+  // 下一轮换新连接时自动带回从 WebSocket response.metadata 学到的 x-codex-turn-state
+  proxy.closeSessions();
+  await proxy.handle(request({ 'thread-id': 'thread-meta' }), new ResponseSink(), toolBody({ stream: false }));
+  assert.equal(sockets[1].options.headers['x-codex-turn-state'], 'ws-turn-state-1');
+  proxy.closeSessions();
+});
+
+test('wrapped WebSocket 401 refreshes token once and policy_capacity_unavailable retries inline', async () => {
+  let attempt = 0;
+  const authCalls = [];
+  const { FakeWebSocket, sockets } = createMockWebSocketClass({
+    onSend(ws) {
+      attempt++;
+      queueMicrotask(() => {
+        if (attempt === 1) {
+          ws.emitJson({
+            type: 'error',
+            status: 401,
+            error: { code: 'token_expired', message: 'Expired token synthetic-old' },
+            headers: { 'x-request-id': 'req_401_ws' },
+          });
+          return;
+        }
+        if (attempt === 2) {
+          ws.emitJson({
+            type: 'error',
+            status_code: 503,
+            error: { code: 'policy_capacity_unavailable', message: 'Capacity busy', headers: { 'retry-after': '0.01' } },
+          });
+          return;
+        }
+        for (const ev of completedEvents('resp_after_refresh_and_retry', 'default', 'recovered')) ws.emitJson(ev);
+      });
+    },
+  });
+  const accounts = {
+    reserveAccount: async () => ({ id: 'acc-401', label: 'Auth', status: 'ready' }),
+    responsesAuth: async (id, opts) => {
+      authCalls.push(opts);
+      return { accessToken: opts?.rejectedToken ? 'synthetic-fresh' : 'synthetic-old', accountId: 'ws-workspace' };
+    },
+  };
+  const proxy = new CodexResponsesProxy({
+    accounts,
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol' } } },
+    codex: { version: '0.170.0' },
+    fetchImpl: async () => assert.fail('should recover on WebSocket without HTTP fallback'),
+    WebSocketImpl: FakeWebSocket,
+  });
+
+  const res = new ResponseSink();
+  await proxy.handle(request({ 'thread-id': 'thread-recover' }), res, toolBody({ stream: false }));
+  assert.equal(res.json.id, 'resp_after_refresh_and_retry');
+  assert.equal(authCalls.length, 2);
+  assert.equal(authCalls[1].rejectedToken, 'synthetic-old');
+  assert.equal(sockets.length, 3);
+  assert.equal(sockets[1].options.headers.authorization, 'Bearer synthetic-fresh');
+  proxy.closeSessions();
+});
+
+test('client disconnect mid-turn sends response.interrupt over WebSocket before closing', async () => {
+  let activeWs = null;
+  const { FakeWebSocket } = createMockWebSocketClass({
+    onSend(ws, frame) {
+      activeWs = ws;
+      if (frame.type === 'response.create') {
+        queueMicrotask(() => {
+          ws.emitJson({ type: 'response.created', response: { id: 'resp_to_interrupt', model: 'gpt-6.1-sol', status: 'in_progress' } });
+          ws.emitJson({ type: 'response.output_text.delta', delta: 'part-1' });
+        });
+      }
+    },
+  });
+  const h = wsHarness({ WebSocketImpl: FakeWebSocket });
+  const req = request({ 'thread-id': 'thread-abort' });
+  const res = new ResponseSink();
+  const origWrite = res._write.bind(res);
+  res._write = (chunk, enc, done) => {
+    origWrite(chunk, enc, () => {
+      // 收到第一段输出后模拟客户端主动断开
+      res.destroy();
+      done();
+    });
+  };
+
+  await assert.rejects(
+    h.proxy.handle(req, res, toolBody({ stream: true })),
+    (err) => err.aborted === true && err.status === 499,
+  );
+  assert.ok(activeWs);
+  const interruptFrame = activeWs.sent.find((f) => f.type === 'response.interrupt');
+  assert.deepEqual(interruptFrame, {
+    type: 'response.interrupt',
+    response_id: 'resp_to_interrupt',
+    mode: 'discard_partial_items',
+  });
+  assert.equal(activeWs.closed, true);
+});
+
+test('app-server multi-part reasoning summaries and raw reasoning text work in both Responses and non-stream Chat', async () => {
+  const handlers = new Map();
+  let turnCount = 0;
+  const fakeClient = {
+    exited: false,
+    subscribeThread(threadId, fn) {
+      handlers.set(threadId, fn);
+      return () => handlers.delete(threadId);
+    },
+    async request(method, params) {
+      if (method === 'thread/start') return { thread: { id: `thr_r_${++turnCount}` }, model: 'gpt-6.1-sol' };
+      if (method === 'turn/start') {
+        const fn = handlers.get(params.threadId);
+        queueMicrotask(() => {
+          fn?.('turn/started', { turn: { id: 'turn_early_1' } });
+          fn?.('item/started', { item: { type: 'reasoning', id: 'rs_1' } });
+          fn?.('item/reasoning/summaryPartAdded', { itemId: 'rs_1', summaryIndex: 0 });
+          fn?.('item/reasoning/summaryTextDelta', { itemId: 'rs_1', summaryIndex: 0, delta: '思考第一段' });
+          fn?.('item/reasoning/summaryPartAdded', { itemId: 'rs_1', summaryIndex: 1 });
+          fn?.('item/reasoning/summaryTextDelta', { itemId: 'rs_1', summaryIndex: 1, delta: '思考第二段' });
+          fn?.('item/reasoning/textDelta', { itemId: 'rs_1', contentIndex: 0, delta: '原始推理内容' });
+          fn?.('item/completed', { item: { type: 'reasoning', id: 'rs_1', summary: ['思考第一段', '思考第二段'], content: ['原始推理内容'] } });
+          fn?.('item/started', { item: { type: 'agentMessage', id: 'm_1', phase: 'final_answer' } });
+          fn?.('item/agentMessage/delta', { itemId: 'm_1', delta: '最终回答' });
+          fn?.('item/completed', { item: { type: 'agentMessage', id: 'm_1', phase: 'final_answer', text: '最终回答' } });
+          fn?.('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 12, totalTokens: 30 } } });
+          fn?.('turn/completed', { turn: { status: 'completed' } });
+        });
+        return { turn: { id: 'turn_early_1' } };
+      }
+      return {};
+    },
+  };
+  const ctx = {
+    accounts: {
+      pickClient: async () => ({ account: { id: 'acc-r', planType: 'pro' }, client: fakeClient }),
+      supportsImageGeneration: () => true,
+      generatedImagesDir: () => '/tmp/unused',
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', serviceTierMode: 'client' } } },
+    images: { save: async () => null },
+  };
+
+  // 1) Responses 流式输出包含多段 summary_index=0/1 和 reasoning_text.delta
+  const resStream = new ResponseSink();
+  await handleResponses(request(), resStream, { model: 'gpt-6.1-sol', input: '请思考', stream: true, store: false }, ctx);
+  assert.match(resStream.text, /"summary_index":0,"delta":"思考第一段"/);
+  assert.match(resStream.text, /"summary_index":1,"delta":"思考第二段"/);
+  assert.match(resStream.text, /event: response\.reasoning_text\.delta/);
+
+  // 2) Chat Completions 非流式也完整保留 reasoning_content（不再丢失 reasoning 条目）
+  const chatRes = new ResponseSink();
+  await handleChatCompletions(request(), chatRes, { model: 'gpt-6.1-sol', messages: [{ role: 'user', content: '请思考' }], stream: false }, ctx);
+  assert.equal(chatRes.json.choices[0].message.content, '最终回答');
+  assert.equal(chatRes.json.choices[0].message.reasoning_content, '思考第一段\n\n思考第二段');
 });

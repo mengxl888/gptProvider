@@ -60,8 +60,25 @@ export const PREAMBLE_EVENTS = new Set(['response.created', 'response.in_progres
 // metadata/content-part 等结构事件不能阻止尚未输出时的账号重试。
 const OUTPUT_EVENT_TYPES = new Set([
   'response.output_item.added', 'response.output_item.done',
-  'response.output_text.delta', 'response.reasoning_summary_text.delta',
-  'response.custom_tool_call_input.delta',
+  'response.output_text.delta', 'response.output_text.done',
+  'response.reasoning_summary_text.delta', 'response.reasoning_summary_text.done',
+  'response.reasoning_text.delta', 'response.reasoning_text.done',
+  'response.function_call_arguments.delta', 'response.function_call_arguments.done',
+  'response.custom_tool_call_input.delta', 'response.custom_tool_call_input.done',
+  'response.refusal.delta', 'response.refusal.done',
+]);
+// WebSocket v2 专用的内部控制/元数据帧（见 codex-rs/codex-api/src/endpoint/responses_websocket.rs）：
+// 由网关内部消费（同步额度、提取 x-codex-turn-state / x-models-etag / x-request-id 等响应头），不作为 SSE 事件透传给下游 HTTP 客户端。
+const WS_INTERNAL_EVENTS = new Set([
+  'codex.rate_limits',
+  'codex.response.metadata',
+  'responsesapi.websocket_timing',
+  'response.interrupt.accepted',
+  'response.interrupt.failed',
+]);
+const WS_RECOVERABLE_ERROR_CODES = new Set([
+  'websocket_connection_limit_reached',
+  'previous_response_not_found',
 ]);
 
 // 诊断：客户端断开后，同一线程在这段时间内的下一次请求会和它互相关联（间隔、是否同一回合、新增了哪些输入项），
@@ -198,19 +215,22 @@ export class CodexResponsesProxy {
 
       // 官方 Codex 客户端默认先走 WebSocket v2（wss://chatgpt.com/backend-api/codex/responses），
       // 握手失败或连接异常（尚未产生输出前）自动回退到 HTTP SSE，与 codex-rs/core/src/client.rs 一致。
+      const authState = { auth };
       const useWebSocket = Boolean(this.WebSocket) && this.store?.data?.settings?.responsesTransport !== 'http';
       if (useWebSocket) {
         const wsState = { tracker: null, stream: null, forwardedFailure: false };
         try {
           await this.#runWebSocket({
-            req, res, body, payload, clientHeaders, account, auth, userAgent, userAgentRewritten,
+            req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
             systemMessagesConverted, fastCheck, threadKey, sessionTurnState, diag, ms, abort, resetIdle, wsState,
           });
+          auth = authState.auth;
           tracker = wsState.tracker;
           stream = wsState.stream;
           forwardedFailure = wsState.forwardedFailure;
           completedViaWs = true;
         } catch (wsErr) {
+          auth = authState.auth;
           if (wsState.stream && !wsState.stream.committed) wsState.stream.close();
           const canFallback = wsErr?.wsFallbackable && !wsState.stream?.committed && !wsState.tracker?.output
             && !res.headersSent && !res.destroyed && !abort.signal.aborted;
@@ -218,6 +238,9 @@ export class CodexResponsesProxy {
             tracker = wsState.tracker;
             stream = wsState.stream;
             forwardedFailure = wsState.forwardedFailure;
+            if (!res.headersSent && wsErr?.responseHeaders) {
+              for (const [name, value] of Object.entries(wsErr.responseHeaders)) res.setHeader(name, value);
+            }
             throw wsErr;
           }
           diag.wsFallback = clip(wsErr.message || wsErr.code || 'websocket_failed', 120);
@@ -256,6 +279,8 @@ export class CodexResponsesProxy {
           diag.headersMs = ms();
           const turnState = upstream.headers.get('x-codex-turn-state');
           if (!fastCheck && turnState) this.#saveTurnState(account.id, threadKey, turnState);
+          const httpRateLimits = parseHttpRateLimitHeaders(upstream.headers);
+          if (!fastCheck && httpRateLimits) this.accounts.observeRateLimits?.(account.id, httpRateLimits);
           const setCookies = upstream.headers.getSetCookie?.() ?? [];
           pendingRouting = { scope: routingScope, requestedTier: payload.service_tier || null, setCookies };
           // 只记 Cookie 名字，不记值；cf-ray 末尾是 Cloudflare 接入点，用来看请求是不是每次落在不同地方
@@ -301,7 +326,7 @@ export class CodexResponsesProxy {
           await upstream.body?.cancel();
           throw httpError(502, 'Codex Responses 上游未返回事件流', 'invalid_upstream_response');
         }
-        tracker = new ResponsesTracker();
+        tracker = new ResponsesTracker({ secrets });
         diag.phase = 'waiting_output';
         // 响应头等到第一段输出再发：在这之前失败，还能换账号或改用 API 上游重试。
         if (body.stream) {
@@ -384,17 +409,17 @@ export class CodexResponsesProxy {
       }
       const response = tracker.response;
       req.log?.responseId?.(response.id);
-      response.model ||= payload.model;
+      response.model ||= tracker.serverModel || payload.model;
       req.log?.resolvedModel(response.model);
       if (response.usage) {
         req.log?.usage(toUsage(response.usage));
         usageLogged = true;
       }
       if (response.status === 'failed') {
-        const failure = failedError(response.error);
+        const failure = failedError(response.error, tracker.failedRetryAfter);
         // 非流式还没写出任何内容，按普通错误抛出，交给 failover.js 换账号或改用 API 上游
         if (!body.stream) {
-          failure.retryAfter = upstream?.headers?.get('retry-after') ?? null;
+          failure.retryAfter ??= upstream?.headers?.get('retry-after') ?? null;
           throw failure;
         }
         req.log?.fail(failure);
@@ -412,6 +437,7 @@ export class CodexResponsesProxy {
         stream.commit();
         res.end();
       } else {
+        for (const [name, value] of Object.entries(tracker.safeResponseHeaders)) res.setHeader(name, value);
         if (upstream?.headers) {
           for (const [name, value] of Object.entries(responseHeaders(upstream.headers))) res.setHeader(name, value);
         }
@@ -515,14 +541,17 @@ export class CodexResponsesProxy {
   }
 
   async #runWebSocket({
-    req, res, body, payload, clientHeaders, account, auth, userAgent, userAgentRewritten,
+    req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
     systemMessagesConverted, fastCheck, threadKey, sessionTurnState, diag, ms, abort, resetIdle, wsState,
   }) {
     const wsKey = !fastCheck && threadKey ? `${account.id}\0${threadKey}\0${payload.service_tier || 'auto'}` : null;
     const routingScope = this.#routingScope(account.id, payload.service_tier);
     let retriedStale = false;
+    let refreshedAuth = false;
+    let retriedOverload = false;
 
     for (;;) {
+      const auth = authState.auth;
       req.log?.upstreamRequest?.({ userAgent, userAgentRewritten, systemMessagesConverted });
       diag.phase = 'connecting';
       diag.transport = 'websocket';
@@ -558,7 +587,7 @@ export class CodexResponsesProxy {
       diag.status = 101;
       diag.headersMs = ms();
 
-      const wsTracker = new ResponsesTracker();
+      const wsTracker = new ResponsesTracker({ secrets });
       wsState.tracker = wsTracker;
       wsState.forwardedFailure = false;
       diag.phase = 'waiting_output';
@@ -592,6 +621,20 @@ export class CodexResponsesProxy {
           diag.bytes += Buffer.byteLength(rawText, 'utf8');
           diag.firstChunkMs ??= ms();
           const eventType = wsTracker.feedMessage(rawText);
+          if (wsTracker.requestId) diag.requestId = clip(wsTracker.requestId, 80);
+          if (!fastCheck && wsTracker.turnState) {
+            this.#saveTurnState(account.id, threadKey, wsTracker.turnState);
+            sessionTurnState = wsTracker.turnState;
+          }
+          if (!fastCheck && wsTracker.pendingRateLimits.length > 0) {
+            for (const snap of wsTracker.pendingRateLimits.splice(0)) {
+              this.accounts.observeRateLimits?.(account.id, snap);
+            }
+          }
+          if (wsStream && !wsStream.committed) {
+            Object.assign(wsStream.headers, wsTracker.safeResponseHeaders);
+          }
+
           const observedResponseId = wsTracker.response?.id || wsTracker.initial?.id;
           if (observedResponseId) req.log?.responseId?.(observedResponseId);
           const failure = wsTracker.failure;
@@ -601,6 +644,9 @@ export class CodexResponsesProxy {
           }
           if (!body.stream && wsTracker.error) {
             throw this.#classifyWsFailure(wsTracker.error, req, wsTracker, wsStream);
+          }
+          if (WS_INTERNAL_EVENTS.has(eventType)) {
+            continue;
           }
           if (body.stream) {
             if (res.destroyed) throw abortedError();
@@ -658,12 +704,45 @@ export class CodexResponsesProxy {
         return;
       } catch (err) {
         pump.detach();
+        // 下游已主动中断且本回合已拿到 response_id、尚未结束时，向 WebSocket 发生命周期中断指令，避免上游继续空跑消耗额度
+        if (abort.signal.aborted && !recycled && wsTracker.responseId && !wsTracker.response && entry.isOpen()) {
+          try {
+            entry.ws.send(JSON.stringify({
+              type: 'response.interrupt',
+              response_id: wsTracker.responseId,
+              mode: 'discard_partial_items',
+            }));
+          } catch {}
+        }
         if (!recycled) entry.close();
         if (wsKeepAlive) { clearInterval(wsKeepAlive); wsKeepAlive = null; }
-        const canRetryFresh = reused && !retriedStale && !wsStream?.committed && !wsTracker.output
-          && !abort.signal.aborted && !res.destroyed
-          && (err?.wsTransportError || err?.code === 'websocket_connection_limit_reached')
-          && (wsTracker.events === 0 || err?.code === 'websocket_connection_limit_reached');
+
+        const beforeOutput = !wsStream?.committed && !wsTracker.output && !abort.signal.aborted && !res.destroyed;
+        if (beforeOutput && !fastCheck && err?.upstreamStatus === 401 && !refreshedAuth) {
+          refreshedAuth = true;
+          wsStream?.close();
+          wsState.stream = null;
+          wsState.tracker = null;
+          authState.auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+          secrets.push(authState.auth.accessToken);
+          continue;
+        }
+        if (beforeOutput && !fastCheck && !req.accountRetry?.overloadInPlace && isOverloaded(err, err.status) && !retriedOverload) {
+          retriedOverload = true;
+          const waited = await waitForOverloadRetry({
+            get: (name) => (String(name).toLowerCase() === 'retry-after' ? err.retryAfter ?? null : null),
+          }, abort.signal);
+          if (waited) {
+            wsStream?.close();
+            wsState.stream = null;
+            wsState.tracker = null;
+            continue;
+          }
+        }
+        const recoverableWsCode = WS_RECOVERABLE_ERROR_CODES.has(err?.code);
+        const canRetryFresh = reused && !retriedStale && beforeOutput
+          && (err?.wsTransportError || recoverableWsCode)
+          && (wsTracker.events === 0 || recoverableWsCode);
         if (canRetryFresh) {
           wsStream?.close();
           wsState.stream = null;
@@ -671,8 +750,7 @@ export class CodexResponsesProxy {
           retriedStale = true;
           continue;
         }
-        if ((err?.wsTransportError || err?.code === 'websocket_connection_limit_reached')
-          && !wsStream?.committed && !wsTracker.output && !abort.signal.aborted && !res.destroyed) {
+        if ((err?.wsTransportError || recoverableWsCode) && beforeOutput) {
           err.wsFallbackable = true;
         }
         throw err;
@@ -687,7 +765,7 @@ export class CodexResponsesProxy {
   }
 
   #classifyWsFailure(failure, req, wsTracker, wsStream) {
-    if (failure?.code === 'websocket_connection_limit_reached' && !wsStream?.committed && !wsTracker.output) {
+    if (WS_RECOVERABLE_ERROR_CODES.has(failure?.code) && !wsStream?.committed && !wsTracker.output) {
       failure.wsFallbackable = true;
       return failure;
     }
@@ -716,6 +794,10 @@ export class CodexResponsesProxy {
     if (/^[\x21-\x7e]+$/.test(routingHint)) headers['x-codex-routing-hint'] = routingHint;
     for (const name of REQUEST_HEADERS) {
       if (typeof clientHeaders[name] === 'string') headers[name] = clientHeaders[name];
+    }
+    // 对齐 codex-rs/codex-api/src/endpoint/responses.rs：有 thread-id 但未显式带 x-client-request-id 时默认复用 thread-id
+    if (headers['thread-id'] && !headers['x-client-request-id']) {
+      headers['x-client-request-id'] = headers['thread-id'];
     }
     return headers;
   }
@@ -989,17 +1071,25 @@ function attachWsTurn(entry, signal) {
 
 // 旁路解析只用于用量和非流式汇总，流式原始字节直接写回客户端。
 class ResponsesTracker {
-  constructor() {
+  constructor({ secrets = [] } = {}) {
+    this.secrets = secrets.filter((s) => typeof s === 'string' && s.length > 0);
     this.decoder = new StringDecoder('utf8');
     this.buffer = '';
     this.response = null;
     this.terminalTier = null;
     this.error = null;
+    this.failedRetryAfter = null;
     // 收到过有语义内容的事件，即客户端会看到的输出
     this.output = false;
     this.failureAfterOutput = false;
     this.initial = {};
     this.items = new Map();
+    // WebSocket 事件内嵌的响应头、额度和元数据（对齐 codex-rs/codex-api/src/sse/responses.rs & responses_websocket.rs）
+    this.safeResponseHeaders = {};
+    this.turnState = null;
+    this.serverModel = null;
+    this.requestId = null;
+    this.pendingRateLimits = [];
     // 诊断用：事件数、最后一个事件、已完成 / 正在输出的条目类型
     this.events = 0;
     this.lastEvent = null;
@@ -1016,7 +1106,7 @@ class ResponsesTracker {
   // 目前为止收到的失败：error 事件或 response.failed
   get failure() {
     if (this.error) return this.error;
-    return this.response?.status === 'failed' ? failedError(this.response.error) : null;
+    return this.response?.status === 'failed' ? failedError(this.response.error, this.failedRetryAfter) : null;
   }
 
   feed(chunk) {
@@ -1056,11 +1146,58 @@ class ResponsesTracker {
       if (this.error) return null;
       throw httpError(502, 'Codex Responses 上游事件不是合法 JSON', 'invalid_upstream_response');
     }
-    this.#observe(event);
+    if (event.type !== 'responsesapi.websocket_timing') this.#observe(event);
+
+    const responseHdrs = extractJsonHeaders(event.response?.headers);
+    const topHdrs = extractJsonHeaders(event.headers);
+    this.#recordEventHeaders(topHdrs);
+    this.#recordEventHeaders(responseHdrs);
+    // 优先级同 sse/responses.rs response_model()：response.headers 优先于顶层 headers
+    const reportedModel = responseHdrs['openai-model'] || topHdrs['openai-model'];
+    if (reportedModel) this.serverModel = reportedModel;
+    if ((event.type === 'response.metadata' || event.type === 'codex.response.metadata') && topHdrs['x-codex-turn-state']) {
+      this.turnState = topHdrs['x-codex-turn-state'];
+    }
+    if (event.type === 'codex.rate_limits') {
+      const parsedLimits = parseWsRateLimitEvent(event);
+      if (parsedLimits) {
+        this.pendingRateLimits.push(parsedLimits.snapshot);
+        this.#recordEventHeaders(parsedLimits.headers);
+      }
+      return event.type;
+    }
+
     if (event.type === 'error' || event.error) {
-      const error = event.error || event;
+      const error = (event.error && typeof event.error === 'object') ? event.error : event;
       if (this.output) this.failureAfterOutput = true;
-      this.error ||= httpError(responseErrorStatus(error), error.message || 'Codex Responses 上游错误', error.code || 'upstream_error');
+      if (!this.error) {
+        const rawStatus = Number.isInteger(event.status) ? event.status
+          : Number.isInteger(event.status_code) ? event.status_code : null;
+        const errHdrs = { ...topHdrs, ...extractJsonHeaders(error.headers) };
+        this.#recordEventHeaders(errHdrs);
+        const fallbackStatus = rawStatus === 401 ? 503
+          : (rawStatus != null && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : undefined);
+        const status = responseErrorStatus(error, fallbackStatus);
+        const code = error.code || (rawStatus === 401 ? 'account_auth_failed' : 'upstream_error');
+        let msg = redactWsErrorMessage(error.message, this.secrets)
+          || (rawStatus ? `Codex Responses 上游返回 HTTP ${rawStatus}` : 'Codex Responses 上游错误');
+        const reqId = errHdrs['x-request-id'] || this.requestId;
+        if (reqId && !msg.includes(reqId)) msg = `${msg} [request_id: ${reqId}]`;
+        const err = httpError(status, msg, code);
+        if (typeof error.type === 'string' && error.type !== 'error') err.type = clip(error.type, 128);
+        if (error.param !== undefined) err.param = error.param === null ? null : clip(error.param, 256);
+        if (rawStatus != null) {
+          err.upstreamStatus = rawStatus;
+          err.details = { upstreamStatus: rawStatus, ...(reqId ? { requestId: reqId } : {}) };
+        }
+        if (errHdrs['retry-after']) err.retryAfter = errHdrs['retry-after'];
+        const safeErrHdrs = {};
+        for (const name of RESPONSE_HEADERS) {
+          if (errHdrs[name] != null) safeErrHdrs[name] = errHdrs[name];
+        }
+        if (Object.keys(safeErrHdrs).length > 0) err.responseHeaders = safeErrHdrs;
+        this.error = err;
+      }
     } else if (isOutputEvent(event)) {
       this.output = true;
     }
@@ -1073,7 +1210,12 @@ class ResponsesTracker {
     }
     if (['response.completed', 'response.failed', 'response.incomplete'].includes(event.type)) {
       const status = event.type.slice('response.'.length);
-      if (status === 'failed' && this.output) this.failureAfterOutput = true;
+      if (status === 'failed') {
+        if (this.output) this.failureAfterOutput = true;
+        const failHdrs = { ...topHdrs, ...extractJsonHeaders(event.response?.error?.headers) };
+        this.#recordEventHeaders(failHdrs);
+        if (failHdrs['retry-after']) this.failedRetryAfter = failHdrs['retry-after'];
+      }
       if (!event.response || typeof event.response.id !== 'string'
         || (event.response.status != null && event.response.status !== status)
         || (event.response.output != null && !Array.isArray(event.response.output))) {
@@ -1081,10 +1223,19 @@ class ResponsesTracker {
       }
       const output = event.response.output?.length ? event.response.output
         : [...this.items.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
+      const model = event.response.model || this.serverModel || this.initial.model;
       this.terminalTier = event.response.service_tier ?? null;
-      this.response = { object: 'response', ...this.initial, ...event.response, status, output };
+      this.response = { object: 'response', ...this.initial, ...event.response, ...(model ? { model } : {}), status, output };
     }
     return typeof event.type === 'string' ? event.type : null;
+  }
+
+  #recordEventHeaders(hdrs) {
+    if (!hdrs) return;
+    if (hdrs['x-request-id']) this.requestId = hdrs['x-request-id'];
+    for (const name of RESPONSE_HEADERS) {
+      if (hdrs[name] != null) this.safeResponseHeaders[name] = hdrs[name];
+    }
   }
 
   #observe(event) {
@@ -1115,13 +1266,114 @@ class ResponsesTracker {
 
 export function isOutputEvent(event) {
   const type = event?.type;
-  if (!type || PREAMBLE_EVENTS.has(type)) return false;
+  if (!type || PREAMBLE_EVENTS.has(type) || WS_INTERNAL_EVENTS.has(type)) return false;
   if (OUTPUT_EVENT_TYPES.has(type)) return true;
   return type.endsWith('.delta') && typeof event.delta === 'string' && event.delta.length > 0;
 }
 
-function failedError(error) {
-  return httpError(responseErrorStatus(error), error?.message || 'Codex Responses 请求失败', error?.code || 'upstream_error');
+function failedError(error, retryAfter = null) {
+  const err = httpError(responseErrorStatus(error), error?.message || 'Codex Responses 请求失败', error?.code || 'upstream_error');
+  if (retryAfter) err.retryAfter = retryAfter;
+  return err;
+}
+
+// 对齐 codex-rs/codex-api/src/responses_headers.rs json_headers_to_http_headers
+function extractJsonHeaders(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const mapped = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const name = String(k || '').trim().toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name)) continue;
+    if (typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean') {
+      const str = String(v);
+      if (/^[\x20-\x7e]*$/.test(str)) mapped[name] = str;
+    }
+  }
+  return mapped;
+}
+
+function normalizeLimitId(value) {
+  const text = String(value || '').trim().toLowerCase().replaceAll('-', '_');
+  return text || 'codex';
+}
+
+function mapWsLimitWindow(w) {
+  if (!w || typeof w !== 'object') return null;
+  const usedPercent = Number(w.used_percent);
+  if (!Number.isFinite(usedPercent)) return null;
+  const mins = w.window_minutes == null ? null : Number(w.window_minutes);
+  const reset = w.reset_at == null ? null : Number(w.reset_at);
+  return {
+    usedPercent,
+    ...(Number.isFinite(mins) ? { windowDurationMins: mins } : {}),
+    ...(Number.isFinite(reset) ? { resetsAt: reset } : {}),
+  };
+}
+
+// 对齐 codex-rs/codex-api/src/rate_limits.rs parse_rate_limit_event
+function parseWsRateLimitEvent(event) {
+  if (event?.type !== 'codex.rate_limits') return null;
+  const limitId = normalizeLimitId(event.metered_limit_name || event.limit_name || 'codex');
+  const primary = mapWsLimitWindow(event.rate_limits?.primary);
+  const secondary = mapWsLimitWindow(event.rate_limits?.secondary);
+  if (!primary && !secondary) return null;
+  const snapshot = {
+    limitId,
+    ...(primary ? { primary } : {}),
+    ...(secondary ? { secondary } : {}),
+  };
+  const headers = {};
+  if (limitId === 'codex') {
+    if (primary) {
+      headers['x-codex-primary-used-percent'] = String(primary.usedPercent);
+      if (primary.windowDurationMins != null) headers['x-codex-primary-window-minutes'] = String(primary.windowDurationMins);
+      if (primary.resetsAt != null) headers['x-codex-primary-reset-at'] = String(primary.resetsAt);
+    }
+    if (secondary) {
+      headers['x-codex-secondary-used-percent'] = String(secondary.usedPercent);
+      if (secondary.windowDurationMins != null) headers['x-codex-secondary-window-minutes'] = String(secondary.windowDurationMins);
+      if (secondary.resetsAt != null) headers['x-codex-secondary-reset-at'] = String(secondary.resetsAt);
+    }
+  }
+  return { snapshot, headers };
+}
+
+function parseHttpRateLimitWindow(headers, prefix) {
+  const used = headers.get(`${prefix}-used-percent`);
+  if (used == null || used.trim() === '') return null;
+  const usedPercent = Number(used);
+  if (!Number.isFinite(usedPercent)) return null;
+  const minsRaw = headers.get(`${prefix}-window-minutes`);
+  const resetRaw = headers.get(`${prefix}-reset-at`);
+  const mins = minsRaw != null && minsRaw.trim() !== '' ? Number(minsRaw) : NaN;
+  const reset = resetRaw != null && resetRaw.trim() !== '' ? Number(resetRaw) : NaN;
+  return {
+    usedPercent,
+    ...(Number.isFinite(mins) ? { windowDurationMins: mins } : {}),
+    ...(Number.isFinite(reset) ? { resetsAt: reset } : {}),
+  };
+}
+
+function parseHttpRateLimitHeaders(headers) {
+  if (!headers?.get) return null;
+  const primary = parseHttpRateLimitWindow(headers, 'x-codex-primary');
+  const secondary = parseHttpRateLimitWindow(headers, 'x-codex-secondary');
+  if (!primary && !secondary) return null;
+  return {
+    limitId: 'codex',
+    ...(primary ? { primary } : {}),
+    ...(secondary ? { secondary } : {}),
+  };
+}
+
+function redactWsErrorMessage(message, secrets) {
+  if (typeof message !== 'string' || !message.trim()) return '';
+  let text = message;
+  for (const secret of secrets) text = text.replaceAll(secret, '[REDACTED]');
+  text = text.replace(/\bBearer\s+[^\s,;"'<>]+/gi, 'Bearer [REDACTED]');
+  text = text.replace(/\b(?:eyJ|e30)[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]');
+  text = text.replace(/\bsk-(?:proj-|local-)?[A-Za-z0-9_-]{6,}\b/g, '[REDACTED]');
+  return text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 1536);
 }
 
 function responseHeaders(headers) {

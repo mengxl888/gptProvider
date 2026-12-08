@@ -38,7 +38,7 @@ export function shouldFallback(err, { res, settings, upstreams }) {
 
 // 模型过载：原生 Responses 的 server_is_overloaded / server_overloaded，app-server 的 serverOverloaded，
 // 以及只带「overloaded」提示的 503（例如 Our servers are currently overloaded）。
-const OVERLOAD_CODES = new Set(['server_is_overloaded', 'server_overloaded', 'serverOverloaded']);
+const OVERLOAD_CODES = new Set(['server_is_overloaded', 'server_overloaded', 'serverOverloaded', 'policy_capacity_unavailable']);
 export function isOverloadError(err) {
   return Boolean(err?.upstreamOverloaded) || OVERLOAD_CODES.has(err?.code) || (err?.status === 503 && /overloaded/i.test(String(err?.message || '')));
 }
