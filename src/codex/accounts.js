@@ -245,6 +245,9 @@ export class AccountManager {
     for (const name of CHAT_ONLY_DISABLED_FEATURES) {
       if (this.featureNames.size === 0 || this.featureNames.has(name)) lines.push(`${name} = false`);
     }
+    if (this.featureNames.size > 0 && !this.featureNames.has('multi_agent')) {
+      lines.push('', '[agents]', 'enabled = false');
+    }
     // Codex 自带的系统技能（imagegen、openai-docs、plugin-creator 等）对网关没用，
     // 还会让模型去读 SKILL.md、白白消耗 token。生图走 image_gen.imagegen 工具，不依赖技能。
     lines.push('', '[skills]', 'include_instructions = false', '', '[skills.bundled]', 'enabled = false');

@@ -112,6 +112,7 @@ export async function handleResponses(req, res, body, ctx) {
   }
 
   const keepThreadOpen = body.store !== false;
+  req.log?.diag?.({ channel: { mode: 'app-server', reusedThread: Boolean(reusedThread) } });
   const turnArgs = {
     thread: {
       model,

@@ -23,8 +23,8 @@ const WS_IDLE_TTL_MS = 5 * 60_000;
 const WS_POOL_MAX = 64;
 const TURN_STATE_TTL_MS = 6 * 3600_000;
 const TURN_STATE_MAX = 500;
-export const RESPONSES_TRANSPORTS = ['auto', 'http'];
-export const DEFAULT_RESPONSES_TRANSPORT = 'auto';
+export const RESPONSES_TRANSPORTS = ['websocket', 'auto', 'http'];
+export const DEFAULT_RESPONSES_TRANSPORT = 'websocket';
 const LOCAL_TOOLS = new Set(['image_generation', 'web_search', 'web_search_preview']);
 const NATIVE_ITEMS = new Set([
   'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output',
@@ -104,12 +104,14 @@ export function needsNativeResponses(body, headers = {}) {
 }
 
 export class CodexResponsesProxy {
-  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl = (fetchImpl === fetch ? globalThis.WebSocket : null) }) {
+  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl }) {
     this.accounts = accounts;
     this.store = store;
     this.codex = codex;
     this.fetch = fetchImpl;
-    this.WebSocket = typeof WebSocketImpl === 'function' ? WebSocketImpl : null;
+    this.explicitWebSocket = WebSocketImpl !== undefined || fetchImpl === fetch;
+    const wsCandidate = WebSocketImpl !== undefined ? WebSocketImpl : (fetchImpl === fetch ? globalThis.WebSocket : null);
+    this.WebSocket = typeof wsCandidate === 'function' ? wsCandidate : null;
     this.routingCookies = new RoutingCookies();
     this.wsPool = new WsSessionPool();
     this.turnStates = new Map();
@@ -208,21 +210,34 @@ export class CodexResponsesProxy {
       let auth = await this.accounts.responsesAuth(account.id);
       const secrets = [auth.accessToken, req.headers.authorization, req.headers.authorization?.replace(/^Bearer\s+/i, '')];
       if (typeof body.input === 'string' && body.input.length >= 8 && body.input.length <= 64 * 1024) secrets.push(body.input);
-      const sessionTurnState = fastCheck ? null : this.#getTurnState(account.id, threadKey);
+      // 对齐 codex-rs/core/src/client.rs ModelClientSession：x-codex-turn-state 是单回合（turn_id）级粘性路由令牌，
+      // 同一 turn_id 内锁定首次收到值不变，跨 turn_id 新回合绝不重放旧回合令牌；无 turn_id 的通用客户端才退回按线程缓存。
+      const hasTurnId = Boolean(client.turnId);
+      const turnStateScope = hasTurnId ? `${threadKey || ''}\0turn:${client.turnId}` : threadKey;
+      const sessionTurnState = fastCheck ? null : this.#getTurnState(account.id, turnStateScope);
       let upstream = null;
       let pendingRouting = null;
       let completedViaWs = false;
 
-      // 官方 Codex 客户端默认先走 WebSocket v2（wss://chatgpt.com/backend-api/codex/responses），
-      // 握手失败或连接异常（尚未产生输出前）自动回退到 HTTP SSE，与 codex-rs/core/src/client.rs 一致。
+      // 传输策略：websocket（默认，仅走官方持久 WebSocket v2，不回退 HTTP）、
+      // auto（优先 WebSocket v2，首包前异常自动回退 HTTP SSE）、http（仅走 HTTP SSE）。
       const authState = { auth };
-      const useWebSocket = Boolean(this.WebSocket) && this.store?.data?.settings?.responsesTransport !== 'http';
+      const rawTransport = this.store?.data?.settings?.responsesTransport;
+      const transport = RESPONSES_TRANSPORTS.includes(rawTransport) ? rawTransport : DEFAULT_RESPONSES_TRANSPORT;
+      diag.transportMode = transport;
+      if (transport === 'websocket' && !this.WebSocket && this.explicitWebSocket) {
+        diag.transport = 'websocket';
+        throw httpError(502, '当前运行环境不支持 WebSocket v2（已配置为仅 WebSocket v2）', 'websocket_unavailable');
+      }
+      const useWebSocket = Boolean(this.WebSocket) && transport !== 'http';
+      const allowHttpFallback = transport === 'auto';
       if (useWebSocket) {
         const wsState = { tracker: null, stream: null, forwardedFailure: false };
         try {
           await this.#runWebSocket({
             req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
-            systemMessagesConverted, fastCheck, threadKey, sessionTurnState, diag, ms, abort, resetIdle, wsState,
+            systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce: hasTurnId,
+            sessionTurnState, diag, ms, abort, resetIdle, wsState,
           });
           auth = authState.auth;
           tracker = wsState.tracker;
@@ -232,7 +247,7 @@ export class CodexResponsesProxy {
         } catch (wsErr) {
           auth = authState.auth;
           if (wsState.stream && !wsState.stream.committed) wsState.stream.close();
-          const canFallback = wsErr?.wsFallbackable && !wsState.stream?.committed && !wsState.tracker?.output
+          const canFallback = allowHttpFallback && wsErr?.wsFallbackable && !wsState.stream?.committed && !wsState.tracker?.output
             && !res.headersSent && !res.destroyed && !abort.signal.aborted;
           if (!canFallback) {
             tracker = wsState.tracker;
@@ -240,6 +255,9 @@ export class CodexResponsesProxy {
             forwardedFailure = wsState.forwardedFailure;
             if (!res.headersSent && wsErr?.responseHeaders) {
               for (const [name, value] of Object.entries(wsErr.responseHeaders)) res.setHeader(name, value);
+            }
+            if (!wsErr?.status && !abort.signal.aborted && !res.destroyed) {
+              throw httpError(502, wsErr?.message || '连接 Codex Responses WebSocket 上游失败', wsErr?.code || 'websocket_upstream_error');
             }
             throw wsErr;
           }
@@ -278,7 +296,7 @@ export class CodexResponsesProxy {
           diag.requestId = clip(upstream.headers.get('x-request-id'), 80);
           diag.headersMs = ms();
           const turnState = upstream.headers.get('x-codex-turn-state');
-          if (!fastCheck && turnState) this.#saveTurnState(account.id, threadKey, turnState);
+          if (!fastCheck && turnState) this.#saveTurnState(account.id, turnStateScope, turnState, hasTurnId);
           const httpRateLimits = parseHttpRateLimitHeaders(upstream.headers);
           if (!fastCheck && httpRateLimits) this.accounts.observeRateLimits?.(account.id, httpRateLimits);
           const setCookies = upstream.headers.getSetCookie?.() ?? [];
@@ -542,7 +560,8 @@ export class CodexResponsesProxy {
 
   async #runWebSocket({
     req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
-    systemMessagesConverted, fastCheck, threadKey, sessionTurnState, diag, ms, abort, resetIdle, wsState,
+    systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce,
+    sessionTurnState, diag, ms, abort, resetIdle, wsState,
   }) {
     const wsKey = !fastCheck && threadKey ? `${account.id}\0${threadKey}\0${payload.service_tier || 'auto'}` : null;
     const routingScope = this.#routingScope(account.id, payload.service_tier);
@@ -611,7 +630,7 @@ export class CodexResponsesProxy {
       let recycled = false;
       try {
         try {
-          entry.ws.send(JSON.stringify(wsCreateFrame(payload)));
+          entry.ws.send(JSON.stringify(wsCreateFrame(payload, clientHeaders, sessionTurnState)));
         } catch (sendErr) {
           throw Object.assign(new Error(`WebSocket 发送失败：${sendErr.message}`), { wsTransportError: true });
         }
@@ -623,8 +642,7 @@ export class CodexResponsesProxy {
           const eventType = wsTracker.feedMessage(rawText);
           if (wsTracker.requestId) diag.requestId = clip(wsTracker.requestId, 80);
           if (!fastCheck && wsTracker.turnState) {
-            this.#saveTurnState(account.id, threadKey, wsTracker.turnState);
-            sessionTurnState = wsTracker.turnState;
+            sessionTurnState = this.#saveTurnState(account.id, turnStateScope, wsTracker.turnState, lockTurnStateOnce);
           }
           if (!fastCheck && wsTracker.pendingRateLimits.length > 0) {
             for (const snap of wsTracker.pendingRateLimits.splice(0)) {
@@ -833,14 +851,19 @@ export class CodexResponsesProxy {
     return entry.value;
   }
 
-  #saveTurnState(accountId, threadKey, value) {
-    if (!threadKey || typeof value !== 'string' || !value) return;
-    const key = `${accountId}\0${threadKey}`;
+  #saveTurnState(accountId, scopeKey, value, lockOnce = false) {
+    if (!scopeKey || typeof value !== 'string' || !value) return value || null;
+    const key = `${accountId}\0${scopeKey}`;
+    const existing = this.turnStates.get(key);
+    if (lockOnce && existing && Date.now() - existing.at <= TURN_STATE_TTL_MS) {
+      return existing.value;
+    }
     this.turnStates.delete(key);
     this.turnStates.set(key, { value, at: Date.now() });
     while (this.turnStates.size > TURN_STATE_MAX) {
       this.turnStates.delete(this.turnStates.keys().next().value);
     }
+    return value;
   }
 }
 
@@ -852,11 +875,50 @@ function routingFieldsFirst(payload) {
   return { model, stream, ...(serviceTier === undefined ? {} : { service_tier: serviceTier }), ...rest };
 }
 
-// 官方 WebSocket v2 帧格式（codex-rs/codex-api/src/common.rs ResponseCreateWsRequest）：
-// type 置顶，紧跟 model、stream、service_tier。
-function wsCreateFrame(payload) {
-  const { model, stream, service_tier: serviceTier, ...rest } = payload;
-  return { type: 'response.create', model, stream, ...(serviceTier === undefined ? {} : { service_tier: serviceTier }), ...rest };
+// 官方 WebSocket v2 帧格式（codex-rs/codex-api/src/common.rs ResponseCreateWsRequest + core/src/client.rs）：
+// 1. type 置顶，紧跟 model、stream、service_tier；
+// 2. 复用连接时不再重发每回合 HTTP 头，官方客户端把 Responses Lite、x-codex-turn-state、W3C Trace、
+//    请求起始时间戳以及会话标识一并投影到 client_metadata。
+function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null) {
+  const { model, stream, service_tier: serviceTier, client_metadata: rawMeta, ...rest } = payload;
+  const meta = {};
+  if (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+    for (const [k, v] of Object.entries(rawMeta)) {
+      if (typeof v === 'string') meta[k] = v;
+      else if (typeof v === 'number' || typeof v === 'boolean') meta[k] = String(v);
+    }
+  }
+  const fill = (key, value) => {
+    if (meta[key] == null && typeof value === 'string' && value) meta[key] = value;
+  };
+  fill('x-codex-installation-id', clientHeaders['x-codex-installation-id']);
+  fill('session_id', clientHeaders['session-id'] || clientHeaders.session_id);
+  fill('thread_id', clientHeaders['thread-id']);
+  fill('x-codex-window-id', clientHeaders['x-codex-window-id']);
+  fill('x-openai-subagent', clientHeaders['x-openai-subagent']);
+  fill('x-codex-parent-thread-id', clientHeaders['x-codex-parent-thread-id']);
+  fill('x-codex-turn-metadata', clientHeaders['x-codex-turn-metadata']);
+  if (String(clientHeaders['x-openai-internal-codex-responses-lite'] || '').trim().toLowerCase() === 'true') {
+    meta.ws_request_header_x_openai_internal_codex_responses_lite = 'true';
+  }
+  const turnState = (typeof clientHeaders['x-codex-turn-state'] === 'string' && clientHeaders['x-codex-turn-state'])
+    || activeTurnState;
+  if (turnState) meta['x-codex-turn-state'] = turnState;
+  if (typeof clientHeaders.traceparent === 'string' && clientHeaders.traceparent) {
+    meta.ws_request_header_traceparent = clientHeaders.traceparent;
+  }
+  if (typeof clientHeaders.tracestate === 'string' && clientHeaders.tracestate) {
+    meta.ws_request_header_tracestate = clientHeaders.tracestate;
+  }
+  meta['x-codex-ws-stream-request-start-ms'] ??= String(Date.now());
+  return {
+    type: 'response.create',
+    model,
+    stream,
+    ...(serviceTier === undefined ? {} : { service_tier: serviceTier }),
+    ...rest,
+    client_metadata: meta,
+  };
 }
 
 function formatSseFrame(eventType, rawJson) {

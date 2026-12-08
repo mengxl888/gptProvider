@@ -250,7 +250,7 @@ test('stale pooled WebSocket retries on a fresh WebSocket without falling back t
   h.proxy.closeSessions();
 });
 
-test('WebSocket handshake failure and websocket_connection_limit_reached automatically fall back to HTTP SSE and cache turn-state', async () => {
+test('responsesTransport=auto falls back from WebSocket handshake or limit errors to HTTP SSE and caches turn-state', async () => {
   const { FakeWebSocket } = createMockWebSocketClass({
     onConnect(ws) {
       ws.dispatchEvent(Object.assign(new Event('error'), { message: '426 Upgrade Required' }));
@@ -259,6 +259,7 @@ test('WebSocket handshake failure and websocket_connection_limit_reached automat
   });
   const h = wsHarness({
     WebSocketImpl: FakeWebSocket,
+    settings: { responsesTransport: 'auto' },
     fetchImpl: async () => sseResponse(completedEvents('resp_http_fb', 'default', 'via-http'), { 'x-codex-turn-state': 'turn-state-xyz' }),
   });
 
@@ -269,24 +270,48 @@ test('WebSocket handshake failure and websocket_connection_limit_reached automat
   assert.equal(res1.json.id, 'resp_http_fb');
   const diag1 = req1.events.find((e) => e.name === 'diag' && e.value.upstream)?.value.upstream;
   assert.equal(diag1.transport, 'http');
+  assert.equal(diag1.transportMode, 'auto');
   assert.match(diag1.wsFallback, /426 Upgrade Required/);
 
-  // 下一次同线程请求自动带上缓存的 x-codex-turn-state
+  // 下一次同线程（无 turn_id）请求自动带上缓存的 x-codex-turn-state
   const req2 = request({ 'thread-id': 'thread-fb' });
   await h.proxy.handle(req2, new ResponseSink(), toolBody({ stream: false }));
   assert.equal(h.fetchCalls[1][1].headers['x-codex-turn-state'], 'turn-state-xyz');
 
-  // websocket_connection_limit_reached 也自动回退到 HTTP SSE
+  // websocket_connection_limit_reached 在 auto 模式下也自动回退到 HTTP SSE
   const limitWs = createMockWebSocketClass({
     onSend(ws) {
       queueMicrotask(() => ws.emitJson({ type: 'error', error: { code: 'websocket_connection_limit_reached', message: 'too many ws connections' } }));
     },
   });
-  const h2 = wsHarness({ WebSocketImpl: limitWs.FakeWebSocket });
+  const h2 = wsHarness({ WebSocketImpl: limitWs.FakeWebSocket, settings: { responsesTransport: 'auto' } });
   const resLimit = new ResponseSink();
   await h2.proxy.handle(request({ 'thread-id': 'thread-limit' }), resLimit, toolBody({ stream: false }));
   assert.equal(h2.fetchCalls.length, 1);
   assert.equal(resLimit.json.id, 'resp_http_1');
+});
+
+test('default responsesTransport=websocket strictly never falls back to HTTP SSE', async () => {
+  const { FakeWebSocket } = createMockWebSocketClass({
+    onConnect(ws) {
+      ws.dispatchEvent(Object.assign(new Event('error'), { message: '426 Upgrade Required' }));
+      return false;
+    },
+  });
+  const h = wsHarness({ WebSocketImpl: FakeWebSocket });
+
+  await assert.rejects(
+    h.proxy.handle(request({ 'thread-id': 'thread-ws-only' }), new ResponseSink(), toolBody({ stream: false })),
+    (err) => err.status === 502 && err.code === 'websocket_upstream_error' && /426 Upgrade Required/.test(err.message),
+  );
+  assert.equal(h.fetchCalls.length, 0, 'websocket-only default must never call HTTP fetch');
+
+  const hNoWs = wsHarness({ WebSocketImpl: null, settings: { responsesTransport: 'websocket' } });
+  await assert.rejects(
+    hNoWs.proxy.handle(request({ 'thread-id': 'thread-no-ws' }), new ResponseSink(), toolBody({ stream: false })),
+    { status: 502, code: 'websocket_unavailable' },
+  );
+  assert.equal(hNoWs.fetchCalls.length, 0);
 });
 
 test('responsesTransport=http bypasses WebSocket and admin settings endpoint validates and closes WS sessions', async () => {
@@ -659,4 +684,84 @@ test('app-server multi-part reasoning summaries and raw reasoning text work in b
   await handleChatCompletions(request(), chatRes, { model: 'gpt-6.1-sol', messages: [{ role: 'user', content: '请思考' }], stream: false }, ctx);
   assert.equal(chatRes.json.choices[0].message.content, '最终回答');
   assert.equal(chatRes.json.choices[0].message.reasoning_content, '思考第一段\n\n思考第二段');
+});
+
+test('WebSocket response.create projects Responses Lite, trace, timestamp, and turn-scoped x-codex-turn-state into client_metadata', async () => {
+  let sendCount = 0;
+  const { FakeWebSocket, sockets } = createMockWebSocketClass({
+    onSend(ws) {
+      sendCount++;
+      queueMicrotask(() => {
+        ws.emitJson({
+          type: 'response.metadata',
+          headers: { 'x-codex-turn-state': `ts-step-${sendCount}` },
+        });
+        for (const ev of completedEvents(`resp_meta_${sendCount}`, 'default', `step-${sendCount}`)) {
+          ws.emitJson(ev);
+        }
+      });
+    },
+  });
+  const h = wsHarness({ WebSocketImpl: FakeWebSocket });
+
+  // Turn A 第 1 步：尚未有 turn-state，但带 Responses Lite、traceparent、turn_id
+  const reqA1 = request({
+    'thread-id': 'thread-meta-1',
+    'session-id': 'sess-meta-1',
+    'x-codex-installation-id': 'inst-meta-1',
+    'x-codex-window-id': 'thread-meta-1:0',
+    'x-codex-turn-metadata': JSON.stringify({ thread_id: 'thread-meta-1', turn_id: 'turn-A', request_kind: 'turn' }),
+    'x-openai-internal-codex-responses-lite': 'true',
+    traceparent: '00-11111111111111111111111111111111-2222222222222222-01',
+    tracestate: 'congo=t61rcWkgMzE',
+  });
+  await h.proxy.handle(reqA1, new ResponseSink(), toolBody({ stream: false }));
+
+  // Turn A 第 2 步（同一 turn_id，假设客户端未手动带 x-codex-turn-state 头）：网关锁定并自动注入首次收到的 ts-step-1，而不是被后续覆盖
+  const reqA2 = request({
+    'thread-id': 'thread-meta-1',
+    'session-id': 'sess-meta-1',
+    'x-codex-turn-metadata': JSON.stringify({ thread_id: 'thread-meta-1', turn_id: 'turn-A', request_kind: 'turn' }),
+    'x-openai-internal-codex-responses-lite': 'true',
+  });
+  await h.proxy.handle(reqA2, new ResponseSink(), toolBody({ stream: false }));
+
+  // Turn B 第 1 步（同一 thread-id，但开启了新回合 turn_id=turn-B）：连接仍复用，但绝不能把 Turn A 的 x-codex-turn-state 串到新回合
+  const reqB1 = request({
+    'thread-id': 'thread-meta-1',
+    'session-id': 'sess-meta-1',
+    'x-codex-turn-metadata': JSON.stringify({ thread_id: 'thread-meta-1', turn_id: 'turn-B', request_kind: 'turn' }),
+    'x-openai-internal-codex-responses-lite': 'true',
+  });
+  await h.proxy.handle(reqB1, new ResponseSink(), toolBody({ stream: false }));
+
+  assert.equal(sockets.length, 1, 'all 3 requests on same thread reuse one WebSocket');
+  const [frameA1, frameA2, frameB1] = sockets[0].sent;
+
+  assert.equal(frameA1.client_metadata.ws_request_header_x_openai_internal_codex_responses_lite, 'true');
+  assert.equal(frameA1.client_metadata.ws_request_header_traceparent, '00-11111111111111111111111111111111-2222222222222222-01');
+  assert.equal(frameA1.client_metadata.ws_request_header_tracestate, 'congo=t61rcWkgMzE');
+  assert.equal(frameA1.client_metadata['x-codex-installation-id'], 'inst-meta-1');
+  assert.equal(frameA1.client_metadata.session_id, 'sess-meta-1');
+  assert.equal(frameA1.client_metadata.thread_id, 'thread-meta-1');
+  assert.match(frameA1.client_metadata['x-codex-ws-stream-request-start-ms'], /^\d{13,}$/);
+  assert.equal(frameA1.client_metadata['x-codex-turn-state'], undefined);
+
+  assert.equal(frameA2.client_metadata['x-codex-turn-state'], 'ts-step-1');
+  assert.equal(frameA2.client_metadata.ws_request_header_x_openai_internal_codex_responses_lite, 'true');
+
+  assert.equal(frameB1.client_metadata['x-codex-turn-state'], undefined, 'new turn_id must not replay previous turn sticky token');
+
+  // 后台设置接口支持切回 websocket 默认档
+  const store = { data: { settings: { responsesTransport: 'auto', webSearch: 'disabled', serviceTierMode: 'client' } }, save() {} };
+  let out;
+  await handleAdmin(
+    { method: 'PUT' },
+    { writeHead() {}, end(t) { out = JSON.parse(t); } },
+    new URL('http://localhost/admin/api/settings'),
+    { responsesTransport: 'websocket' },
+    { store, accounts: { restartAll() {} }, accountResponses: h.proxy },
+  );
+  assert.equal(out.settings.responsesTransport, 'websocket');
+  h.proxy.closeSessions();
 });

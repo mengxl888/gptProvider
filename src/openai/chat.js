@@ -57,6 +57,7 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
   const serviceTier = turnServiceTier(body, settings.serviceTierMode);
   if (serviceTier) turnOptions.serviceTierForTurn = serviceTier;
   req.log?.request({ model: body.model || settings.defaultModel, stream: body.stream, serviceTier: serviceTier ?? 'default' });
+  req.log?.diag?.({ channel: { mode: 'app-server' } });
 
   const id = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
   const created = Math.floor(Date.now() / 1000);

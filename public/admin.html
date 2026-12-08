@@ -911,9 +911,9 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
               <button data-v="always">统一改写</button><button data-v="non_codex">只改写异常 UA</button></div></div>
           </div>
           <div class="setting">
-            <div class="desc"><b>Codex 原生转发传输</b><span>带工具调用的 Responses 请求连接上游的方式。WebSocket v2 优先（推荐，与官方 Codex CLI 一致）：优先使用持久 WebSocket v2 并复用同会话连接，握手失败或网络不支持时自动回退到 HTTP SSE；仅 HTTP SSE：始终使用 HTTP POST 事件流。</span></div>
+            <div class="desc"><b>Codex 原生转发传输</b><span>带工具调用的 Responses 请求连接上游的方式。仅 WebSocket v2（默认，完全对齐官方客户端直连）：严格只走官方持久 WebSocket v2 并复用同会话连接，不回退 HTTP；WebSocket v2 优先：优先使用持久 WebSocket v2，握手失败或连接受限时在首包前自动回退到 HTTP SSE；仅 HTTP SSE：始终使用 HTTP POST 事件流。</span></div>
             <div class="control"><div class="segmented" id="set-responses-transport">
-              <button data-v="auto">WebSocket v2 优先</button><button data-v="http">仅 HTTP SSE</button></div></div>
+              <button data-v="websocket">仅 WebSocket v2</button><button data-v="auto">WebSocket v2 优先</button><button data-v="http">仅 HTTP SSE</button></div></div>
           </div>
           <div class="setting">
             <div class="desc"><b>对话中允许生图</b><span>开启后，普通对话里用户要求画图时 Codex 会调用生图工具，图片以 Markdown 链接返回</span></div>
@@ -2924,8 +2924,30 @@ function renderLogSummary() {
   if (!s) return;
   const item = (label, value, level, title) => `<div class="item" title="${esc(title)}"><span class="label">${label}</span>
     <span class="value${level ? ` speed-${level}` : ''}">${esc(value)}</span></div>`;
+  const counts = { ws: 0, wsReused: 0, http: 0, httpFallback: 0, appServer: 0, apiUpstream: 0 };
+  for (const r of S.logs.data || []) {
+    const t = logTransportInfo(r);
+    if (t.kind === 'websocket') { counts.ws++; if (t.reused) counts.wsReused++; }
+    else if (t.kind === 'http') { counts.http++; if (t.fallback) counts.httpFallback++; }
+    else if (t.kind === 'app-server') counts.appServer++;
+    else if (t.kind === 'api-upstream') counts.apiUpstream++;
+  }
+  const transportParts = [
+    counts.ws && `WS v2 ${fmtNum(counts.ws)}`,
+    counts.http && `HTTP ${fmtNum(counts.http)}`,
+    counts.appServer && `app-server ${fmtNum(counts.appServer)}`,
+    counts.apiUpstream && `API ${fmtNum(counts.apiUpstream)}`,
+  ].filter(Boolean);
+  const transportTip = [
+    `统计当前页已加载的 ${(S.logs.data || []).length} 条记录：`,
+    counts.ws && `原生 WebSocket v2：${counts.ws} 条（其中复用持久连接 ${counts.wsReused} 条）`,
+    counts.http && `原生 HTTP SSE：${counts.http} 条${counts.httpFallback ? `（其中由 WS 回退 ${counts.httpFallback} 条）` : ''}`,
+    counts.appServer && `官方 codex app-server 回合：${counts.appServer} 条`,
+    counts.apiUpstream && `OpenAI API 上游转发：${counts.apiUpstream} 条`,
+  ].filter(Boolean).join('\n');
   el.innerHTML = [
     item('当前筛选', `${fmtNum(S.logs.total)} 条`, null, '当前时间范围和筛选条件下的全部请求，不只是这一页'),
+    ...(transportParts.length ? [item('本页传输', transportParts.join(' · '), null, transportTip)] : []),
     item('平均首字', fmtLatency(s.avgFirstTokenMs), speedLevel(s.avgFirstTokenMs, FIRST_TOKEN_FAST_MS),
       `从收到请求到模型开始输出的平均时间，统计记到首字的 ${fmtNum(s.firstTokenCount)} 条（升级前的旧日志、API 上游的非流式请求没有首字）`),
     item('平均总耗时', fmtLatency(s.avgDurationMs), speedLevel(s.avgDurationMs, DURATION_FAST_MS),
@@ -3035,16 +3057,66 @@ function logStatus(row) {
   return `<span class="badge danger"><span class="dot"></span>失败 ${row.http_status ?? ''}</span>`;
 }
 
+const TRANSPORT_MODE_LABEL = { websocket: '仅 WebSocket v2', auto: 'WebSocket v2 优先', http: '仅 HTTP SSE' };
+function logTransportInfo(r) {
+  const d = parseDetail(r), u = d?.upstream, ch = d?.channel, fb = d?.fastBenchmark;
+  if (fb) {
+    return {
+      kind: 'benchmark',
+      chip: ` <span class="chip" title="${esc(`Fast 对照测速 · ${fb.label || fb.transport}`)}">测速·${esc(fb.transport)}</span>`,
+      detail: `Fast 对照测速 · <span class="mono">${esc(fb.label || fb.transport)}</span>`,
+    };
+  }
+  if (String(r.account_id || '').startsWith('oa-') || ch?.mode === 'api-upstream') {
+    return {
+      kind: 'api-upstream',
+      chip: ' <span class="chip" title="OpenAI API 上游直连转发">API 上游</span>',
+      detail: 'OpenAI API 上游直连转发（HTTP）',
+    };
+  }
+  if (u?.transport === 'websocket') {
+    const reused = Boolean(u.wsReused);
+    const modeNote = u.transportMode ? ` · 策略：${TRANSPORT_MODE_LABEL[u.transportMode] || u.transportMode}` : '';
+    return {
+      kind: 'websocket',
+      reused,
+      chip: ` <span class="chip on" title="${esc(`Codex 原生转发 · WebSocket v2（wss://chatgpt.com/backend-api/codex/responses）· ${reused ? '复用同会话持久连接' : '新建 WebSocket 连接'}${modeNote}`)}">${reused ? 'WS v2·复用' : 'WS v2'}</span>`,
+      detail: `Codex 原生转发 · <span class="chip on mono">WebSocket v2</span> · ${reused ? '复用同会话持久连接' : '新建 WebSocket 连接'}${u.status ? `（HTTP ${esc(u.status)}）` : ''}${modeNote ? `<span class="small muted">${esc(modeNote)}</span>` : ''}`,
+    };
+  }
+  if (u?.transport === 'http' || u) {
+    const fallback = u?.wsFallback || null;
+    const modeNote = u?.transportMode ? ` · 策略：${TRANSPORT_MODE_LABEL[u.transportMode] || u.transportMode}` : '';
+    return {
+      kind: 'http',
+      fallback,
+      chip: ` <span class="chip${fallback ? ' warn' : ''}" title="${esc(`Codex 原生转发 · HTTP SSE${fallback ? `（由 WebSocket v2 回退：${fallback}）` : ''}${modeNote}`)}">${fallback ? 'HTTP SSE·回退' : 'HTTP SSE'}</span>`,
+      detail: `Codex 原生转发 · <span class="chip${fallback ? ' warn' : ''} mono">HTTP SSE</span>${fallback ? ` <span class="small" style="color:var(--warn)">（WS 回退：${esc(fallback)}）</span>` : ''}${modeNote ? `<span class="small muted">${esc(modeNote)}</span>` : ''}`,
+    };
+  }
+  if (ch?.mode === 'app-server' || r.account_id) {
+    const reused = Boolean(ch?.reusedThread);
+    return {
+      kind: 'app-server',
+      reused,
+      chip: ` <span class="chip" title="${esc(`官方 codex app-server 子进程回合${reused ? ' · 复用同会话线程' : ''}`)}">${reused ? 'app-server·续聊' : 'app-server'}</span>`,
+      detail: `官方 <span class="chip mono">codex app-server</span> 子进程回合${reused ? '（复用同会话线程）' : ''}`,
+    };
+  }
+  return { kind: 'unknown', chip: '', detail: '未记录（请求未进入上游发送阶段）' };
+}
+
 function renderLogRows() {
   const rows = S.logs.data;
   renderLogSummary();
   $('logs-updated').textContent = S.logs.loadedAt ? `更新于 ${new Date(S.logs.loadedAt).toLocaleTimeString('zh-CN', { hour12: false })} · 每 20 秒自动刷新` : '';
   $('log-rows').innerHTML = rows.length ? rows.map((r) => {
     const open = S.logs.open === r.id;
+    const transport = logTransportInfo(r);
     const row = `<tr class="log-row ${open ? 'open' : ''}" data-log="${esc(r.id)}">
       <td class="mono small" title="${esc(fmtTime(r.ts))}">${esc(fmtShortTime(r.ts))}</td>
       <td>${logStatus(r)}</td>
-      <td>${esc(ENDPOINT_NAME[r.endpoint] || r.endpoint)}${r.stream ? ' <span class="chip">流式</span>' : ''}${r.images ? ` <span class="chip">${r.images} 张图</span>` : ''}</td>
+      <td>${esc(ENDPOINT_NAME[r.endpoint] || r.endpoint)}${transport.chip}${r.stream ? ' <span class="chip">流式</span>' : ''}${r.images ? ` <span class="chip">${r.images} 张图</span>` : ''}</td>
       <td class="mono small clip" title="${esc(modelSwitched(r) ? `请求 ${requestedModel(r)}，过载后改用备用模型 ${r.model}` : r.model || r.resolved_model || '')}">${modelSwitched(r) ? '<span class="chip warn">备用</span> ' : ''}${esc(r.model || r.resolved_model || '默认')}</td>
       <td class="clip" title="${esc(r.account_email || '')}">${esc(r.account_email || '—')}${failoverChip(r)}</td>
       <td>${esc(r.source === 'playground' ? '调试台' : r.api_key_name || 'API')}${r.user_agent_rewritten === 1 ? ' <span class="chip">UA已改写</span>' : ''}</td>
@@ -3065,10 +3137,12 @@ function renderLogRows() {
 
 function logDetail(r) {
   const ms = String(r.ts % 1000).padStart(3, '0');
+  const transport = logTransportInfo(r);
   const kv = [
     ['请求 ID', `<span class="mono">${esc(r.id)}</span>`],
     ['时间', `${esc(fmtTime(r.ts))}.${ms}`],
     ['接口', `${esc(ENDPOINT_NAME[r.endpoint] || r.endpoint)}（${esc(r.endpoint)}）${r.stream ? ' · 流式' : ''}`],
+    ['转发方式', transport.detail],
     ['模型', `${modelSwitched(r) ? `请求 ${esc(requestedModel(r))}，过载后改用备用模型 ` : ''}${esc(r.model || '未指定（用默认模型）')}${r.resolved_model && r.resolved_model !== r.model ? ` → 实际 ${esc(r.resolved_model)}` : ''}`],
     ['账号 / 上游', esc(r.account_email || '未分配（请求在到达账号或上游前就结束了）')],
     ...attemptChain(r),
@@ -3635,7 +3709,7 @@ function renderSettings() {
   $('set-chat-image').disabled = activeAccount()?.planType === 'free';
   document.querySelectorAll('#set-service-tier button').forEach((b) => b.classList.toggle('on', b.dataset.v === (s.serviceTierMode || 'client')));
   document.querySelectorAll('#set-ua-mode button').forEach((b) => b.classList.toggle('on', b.dataset.v === (s.userAgentMode || 'always')));
-  document.querySelectorAll('#set-responses-transport button').forEach((b) => b.classList.toggle('on', b.dataset.v === (s.responsesTransport || 'auto')));
+  document.querySelectorAll('#set-responses-transport button').forEach((b) => b.classList.toggle('on', b.dataset.v === (s.responsesTransport || 'websocket')));
   $('set-ua-value').textContent = S.state.codexUserAgent || '';
   document.querySelectorAll('#set-web button').forEach((b) => b.classList.toggle('on', b.dataset.v === s.webSearch));
   $('set-account-retry').checked = s.accountRetry;

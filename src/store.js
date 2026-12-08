@@ -34,7 +34,7 @@ const DEFAULT_SETTINGS = {
   serviceTierMode: DEFAULT_SERVICE_TIER_MODE,
   // 原生 Responses 转发的 User-Agent：always 统一改成官方桌面版 UA，non_codex 只改写非 Codex 客户端（见 codex/clientCompatibility.js）
   userAgentMode: DEFAULT_USER_AGENT_MODE,
-  // 原生 Responses 转发传输协议：auto 走官方 WebSocket v2 优先并自动回退 HTTP SSE，http 仅用 HTTP SSE
+  // 原生 Responses 转发传输协议：websocket 仅用官方 WebSocket v2（默认），auto 优先 WebSocket v2 并自动回退 HTTP SSE，http 仅用 HTTP SSE
   responsesTransport: DEFAULT_RESPONSES_TRANSPORT,
   // Exact model ids; USD per 1M tokens, optional USD per generated image.
   modelPrices: {},

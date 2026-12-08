@@ -99,7 +99,9 @@ export function codexFeatureNames(cmd) {
     return new Set(
       out
         .split(/\r?\n/)
-        .map((line) => line.trim().split(/\s+/)[0])
+        .map((line) => line.trim())
+        .filter((line) => line && !/\s+(?:removed|deprecated)\s+(?:true|false)$/i.test(line))
+        .map((line) => line.split(/\s+/)[0])
         .filter(Boolean),
     );
   } catch {
