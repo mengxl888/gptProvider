@@ -93,6 +93,7 @@ async function generateImages(req, res, ctx, { prompt, n = 1, size, background, 
     input,
     turn: {},
     signal: abort.signal,
+    firstOutputTimeoutMs: 120_000,
   };
   // n 张图就并行跑 n 个回合，每个回合生成一张。
   // Keep successful images and observed usage even if another parallel turn fails.

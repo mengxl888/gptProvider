@@ -11,7 +11,7 @@ import { finalText, runTurn } from '../codex/turn.js';
 import { DeferredStream, sendJson } from '../http.js';
 import { IMAGE_CHAT_INSTRUCTIONS, NO_IMAGE_INSTRUCTIONS, buildPrompt } from './chat.js';
 import { IMAGE_MODEL_ID, isImageModel } from './images.js';
-import { PREAMBLE_EVENTS, codexClientMeta, needsNativeResponses, subagentLimitExempt } from '../codex/responsesProxy.js';
+import { PREAMBLE_EVENTS, canUseNativeResponses, codexClientMeta, needsNativeResponses, subagentLimitExempt } from '../codex/responsesProxy.js';
 import { turnServiceTier } from '../codex/serviceTier.js';
 
 const HOSTED_TOOLS = new Set(['image_generation', 'web_search', 'web_search_preview']);
@@ -31,6 +31,14 @@ export async function handleResponses(req, res, body, ctx) {
   // 客户端标记是自报的，只给管理员明确授权的 Key 使用。
   const limitExempt = subagentLimitExempt(req, body);
   if (needsNativeResponses(body, req.headers)) return ctx.accountResponses.handle(req, res, body, { limitExempt, clientMeta: meta });
+  if (ctx.accountResponses && canUseNativeResponses(body)) {
+    return ctx.accountResponses.handle(req, res, body, {
+      limitExempt,
+      clientMeta: meta,
+      plainCompat: true,
+      onCompleted: body.store === false ? undefined : (response) => rememberNativeResponse(body, response),
+    });
+  }
   const { accounts, store, images } = ctx;
   req.log?.request({ model: body.model, stream: body.stream });
   if (body.background) throw httpError(400, '不支持 background 模式', 'unsupported_parameter');
@@ -41,6 +49,17 @@ export async function handleResponses(req, res, body, ctx) {
 
   const imageMode = isImageModel(body.model);
   const imageGeneration = imageMode || tools.imageGeneration;
+  // 若上一轮走的是原生 WS v2（没有 app-server 线程），且本轮也不需要生图/联网工具，继续通过原生 WS v2 转发完整历史。
+  if (ctx.accountResponses && previousEntry && !previousEntry.thread && !imageGeneration && !tools.webSearch
+    && body.conversation == null && body.prompt == null) {
+    const expandedBody = { ...body, previous_response_id: undefined, input: messagesToNativeInput(messages) };
+    return ctx.accountResponses.handle(req, res, expandedBody, {
+      limitExempt,
+      clientMeta: meta,
+      plainCompat: true,
+      onCompleted: body.store === false ? undefined : (response) => rememberNativeMessages(messages, response),
+    });
+  }
   const requestAffinity = affinityKey(body, req.headers) || previousEntry?.thread?.affinityKey || null;
   const { account, client } = await accounts.pickClient({
     needsImage: imageGeneration,
@@ -112,7 +131,8 @@ export async function handleResponses(req, res, body, ctx) {
   }
 
   const keepThreadOpen = body.store !== false;
-  req.log?.diag?.({ channel: { mode: 'app-server', reusedThread: Boolean(reusedThread) } });
+  const channelDiag = { mode: 'app-server', reusedThread: Boolean(reusedThread) };
+  req.log?.diag?.({ channel: channelDiag });
   const turnArgs = {
     thread: {
       model,
@@ -129,6 +149,7 @@ export async function handleResponses(req, res, body, ctx) {
     input: turnInput,
     turn: turnOptions,
     signal: abort.signal,
+    ...(imageGeneration ? { firstOutputTimeoutMs: 120_000 } : {}),
   };
 
   // 事件处理里有异步的图片保存，排进同一个队列保证输出顺序
@@ -139,6 +160,10 @@ export async function handleResponses(req, res, body, ctx) {
     if (event.type === 'started') req.log?.resolvedModel(event.model);
     if (event.type === 'output_started') req.log?.firstToken?.();
     if (event.type === 'usage') req.log?.usage(event.usage);
+    if (event.type === 'retry_error') {
+      channelDiag.retries = [...(channelDiag.retries || []), { attempt: event.attempt, code: event.code, status: event.status, message: event.message }].slice(-5);
+      req.log?.diag?.({ channel: { ...channelDiag } });
+    }
     queue = queue.then(() => builder.handle(event)).catch(() => {});
   };
   const releaseReusedOnFailure = () => {
@@ -651,6 +676,50 @@ function saveHistory(id, messages, thread = null) {
 function closeStoredThread(thread) {
   if (!thread || thread.busy || !thread.client || thread.client.exited) return;
   thread.client.request('thread/unsubscribe', { threadId: thread.threadId }).catch(() => {});
+}
+
+function rememberNativeResponse(body, response) {
+  if (!response?.id) return;
+  let turns = [];
+  try {
+    turns = inputToMessages(body.input).filter((m) => m.role !== 'system' && m.role !== 'developer');
+  } catch {
+    return;
+  }
+  rememberNativeMessages(turns, response);
+}
+
+function rememberNativeMessages(messages, response) {
+  if (!response?.id) return;
+  const turns = messages.filter((m) => m.role !== 'system' && m.role !== 'developer');
+  saveHistory(response.id, [...turns, { role: 'assistant', content: extractNativeAssistantText(response) }], null);
+}
+
+function extractNativeAssistantText(response) {
+  const parts = [];
+  for (const item of response?.output || []) {
+    if (item?.type !== 'message' || item.role !== 'assistant') continue;
+    for (const part of item.content || []) {
+      if ((part?.type === 'output_text' || part?.type === 'text') && part.text) parts.push(part.text);
+    }
+  }
+  return parts.join('\n\n');
+}
+
+function messagesToNativeInput(messages) {
+  return messages.map((msg) => {
+    const role = msg.role === 'system' ? 'developer' : msg.role;
+    const textType = role === 'assistant' ? 'output_text' : 'input_text';
+    const content = typeof msg.content === 'string'
+      ? [{ type: textType, text: msg.content }]
+      : (Array.isArray(msg.content) ? msg.content.map((part) => {
+        if (part?.type === 'image_url' && part.image_url?.url) {
+          return { type: 'input_image', image_url: part.image_url.url };
+        }
+        return { type: textType, text: part?.text ?? '' };
+      }) : []);
+    return { type: 'message', role, content };
+  });
 }
 
 function lastUserText(messages) {

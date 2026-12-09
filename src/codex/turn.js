@@ -3,6 +3,12 @@
 
 // 模型产出的条目；其中第一条开始（对应上游 response.output_item.added）就是首字时间
 const OUTPUT_ITEM_TYPES = new Set(['agentMessage', 'reasoning', 'webSearch', 'imageGeneration']);
+// 首字前最长等待时间：避免 app-server 遇到上游过载静默重试 3-8 分钟占死并发槽位。
+export const DEFAULT_FIRST_OUTPUT_TIMEOUT_MS = 90_000;
+export const DEFAULT_MAX_PRE_OUTPUT_RETRIES = 2;
+const IMMEDIATE_RETRY_FAIL_CODES = new Set([
+  'usageLimitExceeded', 'sessionBudgetExceeded', 'rateLimitExceeded', 'unauthorized',
+]);
 
 export async function runTurn(client, {
   thread,
@@ -14,6 +20,8 @@ export async function runTurn(client, {
   turn,
   onEvent = () => {},
   signal,
+  firstOutputTimeoutMs = DEFAULT_FIRST_OUTPUT_TIMEOUT_MS,
+  maxPreOutputRetries = DEFAULT_MAX_PRE_OUTPUT_RETRIES,
 }) {
   let threadId = existingThreadId;
   let resolvedModel = existingModel || thread?.model || null;
@@ -37,19 +45,34 @@ export async function runTurn(client, {
     images: [],
     status: null,
     error: null,
+    retryErrors: [],
   };
   const phases = new Map();
   const streamedReasonings = new Map();
   let outputStarted = false;
+  let lastRetryError = null;
   onEvent({ type: 'started', model: resolvedModel });
 
   return new Promise((resolve, reject) => {
     let turnId = null;
     let settled = false;
+    let firstOutputTimer = null;
+
+    const clearFirstOutputTimer = () => {
+      if (firstOutputTimer) {
+        clearTimeout(firstOutputTimer);
+        firstOutputTimer = null;
+      }
+    };
+
+    const interruptTurn = () => {
+      if (turnId) client.request('turn/interrupt', { threadId, turnId }).catch(() => {});
+    };
 
     const finish = (err) => {
       if (settled) return;
       settled = true;
+      clearFirstOutputTimer();
       unsubscribe();
       signal?.removeEventListener('abort', onAbort);
       // 仅在调用方明确要求复用且本回合正常完成时保留线程，其余情况立刻取消订阅释放资源。
@@ -61,9 +84,26 @@ export async function runTurn(client, {
     };
 
     const onAbort = () => {
-      if (turnId) client.request('turn/interrupt', { threadId, turnId }).catch(() => {});
+      interruptTurn();
       finish(Object.assign(new Error('客户端已断开'), { aborted: true, status: 499 }));
     };
+
+    if (Number.isFinite(firstOutputTimeoutMs) && firstOutputTimeoutMs > 0) {
+      firstOutputTimer = setTimeout(() => {
+        if (settled || outputStarted) return;
+        interruptTurn();
+        if (lastRetryError) {
+          finish(turnError(lastRetryError, 'failed'));
+          return;
+        }
+        const secs = Math.max(1, Math.round(firstOutputTimeoutMs / 1000));
+        finish(Object.assign(
+          new Error(`Codex 回合等待首字超时（${secs}s）`),
+          { status: 504, code: 'turn_first_output_timeout' },
+        ));
+      }, firstOutputTimeoutMs);
+      firstOutputTimer.unref?.();
+    }
 
     const unsubscribe = client.subscribeThread(threadId, (method, params) => {
       switch (method) {
@@ -73,6 +113,7 @@ export async function runTurn(client, {
         case 'item/started':
           if (!outputStarted && OUTPUT_ITEM_TYPES.has(params.item?.type)) {
             outputStarted = true;
+            clearFirstOutputTimer();
             onEvent({ type: 'output_started' });
           }
           if (params.item?.type === 'agentMessage') phases.set(params.item.id, params.item.phase);
@@ -151,7 +192,29 @@ export async function runTurn(client, {
           break;
         }
         case 'error':
-          if (!params.willRetry) result.error = params.error;
+          if (params.willRetry) {
+            lastRetryError = params.error || { message: 'Codex 上游正在重试' };
+            const retryErr = turnError(lastRetryError, 'failed');
+            const summary = {
+              attempt: result.retryErrors.length + 1,
+              code: retryErr.code,
+              status: retryErr.status,
+              message: String(retryErr.message || '').slice(0, 200),
+            };
+            result.retryErrors.push(summary);
+            onEvent({ type: 'retry_error', ...summary, error: lastRetryError });
+            // 首字之前如果已经触发明确限额/认证错误，或连续重试达到上限（常见于 503 serverOverloaded 循环），
+            // 立即中断本回合把错误交回 failover.js 换空闲健康账号并触发冷却，避免占死并发槽位。
+            if (!outputStarted && (
+              IMMEDIATE_RETRY_FAIL_CODES.has(retryErr.code)
+              || (Number.isFinite(maxPreOutputRetries) && maxPreOutputRetries > 0 && result.retryErrors.length >= maxPreOutputRetries)
+            )) {
+              interruptTurn();
+              finish(retryErr);
+            }
+          } else {
+            result.error = params.error;
+          }
           break;
         case 'turn/completed':
           result.status = params.turn.status;

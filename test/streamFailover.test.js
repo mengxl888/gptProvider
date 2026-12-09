@@ -118,7 +118,8 @@ function setup(t, outcomes, { settings = {}, upstreams = [{ enabled: true }] } =
 }
 
 const chat = (req, res, ctx) => handleChatCompletions(req, res, { model: 'gpt-6.1-sol', stream: true, messages: [{ role: 'user', content: 'hi' }] }, ctx);
-const responses = (req, res, ctx) => handleResponses(req, res, { model: 'gpt-6.1-sol', stream: true, input: 'hi', store: false }, ctx);
+const hostedResponses = (req, res, ctx) => handleResponses(req, res, { model: 'gpt-6.1-sol', stream: true, input: 'hi', store: false, tools: [{ type: 'web_search' }] }, ctx);
+const plainResponses = (req, res, ctx) => handleResponses(req, res, { model: 'gpt-6.1-sol', stream: true, input: 'hi', store: false }, ctx);
 const native = (req, res, ctx) => ctx.accountResponses.handle(req, res, {
   model: 'gpt-6.1-sol', stream: true, input: 'hi', tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
 });
@@ -162,14 +163,25 @@ test('chat stream: a failure after output has started is not retried and ends th
   assert.equal(s.upstreamCalls.length, 0);
 });
 
-test('responses stream: a failed attempt is retried and the client sees one clean event sequence', async (t) => {
+test('hosted responses stream: a failed attempt is retried and the client sees one clean event sequence', async (t) => {
   const s = setup(t, { a: { fail: usageLimit }, b: { text: '来自 b' } });
-  await s.run(responses);
+  await s.run(hostedResponses);
   assert.deepEqual(s.used, ['a', 'b']);
   assert.equal(s.res.text.match(/event: response\.created/g).length, 1);
   assert.match(s.res.text, /"type":"response.created","sequence_number":0/);
   assert.match(s.res.text, /event: response\.completed/);
   assert.doesNotMatch(s.res.text, /response\.failed/);
+});
+
+test('plain responses stream: routes through native proxy and retries on another account before output', async (t) => {
+  const s = setup(t, {
+    a: { sse: created + failed },
+    b: { sse: created + sse('response.output_text.delta', { delta: '原生来自 b' }) + completed },
+  });
+  await s.run(plainResponses);
+  assert.deepEqual(s.used, ['a', 'b']);
+  assert.equal(s.res.text, created + sse('response.output_text.delta', { delta: '原生来自 b' }) + completed);
+  assert.equal(s.fallbacks[0].code, 'rate_limit_exceeded');
 });
 
 test('native responses stream: response.failed before output is retried, then falls back to the API upstream', async (t) => {

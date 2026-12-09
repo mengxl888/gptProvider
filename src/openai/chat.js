@@ -57,7 +57,12 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
   const serviceTier = turnServiceTier(body, settings.serviceTierMode);
   if (serviceTier) turnOptions.serviceTierForTurn = serviceTier;
   req.log?.request({ model: body.model || settings.defaultModel, stream: body.stream, serviceTier: serviceTier ?? 'default' });
-  req.log?.diag?.({ channel: { mode: 'app-server' } });
+  const channelDiag = { mode: 'app-server' };
+  req.log?.diag?.({ channel: channelDiag });
+  const recordRetryError = (event) => {
+    channelDiag.retries = [...(channelDiag.retries || []), { attempt: event.attempt, code: event.code, status: event.status, message: event.message }].slice(-5);
+    req.log?.diag?.({ channel: { ...channelDiag } });
+  };
 
   const id = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
   const created = Math.floor(Date.now() / 1000);
@@ -80,6 +85,7 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
     input,
     turn: turnOptions,
     signal: abort.signal,
+    ...(imageGeneration ? { firstOutputTimeoutMs: 120_000 } : {}),
   };
   const prompt = lastUserText(body.messages);
   // 生成的图片存进图库，回复里以 Markdown 图片链接返回（Codex 自己的回复不会再贴图）。
@@ -89,7 +95,7 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
     const saved = await images.save(image, { prompt, source, accountId: account.id, codexImagesDir });
     return saved ? `![image](${publicImageUrl(req, saved.record)})` : null;
   };
-  const meta = { id, created, model: imageMode ? IMAGE_MODEL_ID : model, body, onTurnError, saveImage, log: req.log };
+  const meta = { id, created, model: imageMode ? IMAGE_MODEL_ID : model, body, onTurnError, saveImage, log: req.log, recordRetryError };
 
   if (body.stream) {
     await streamCompletion(res, client, turnArgs, meta);
@@ -102,6 +108,7 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
       if (event.type === 'started') req.log?.resolvedModel(event.model);
       if (event.type === 'output_started') req.log?.firstToken?.();
       if (event.type === 'usage') req.log?.usage(event.usage);
+      if (event.type === 'retry_error') recordRetryError(event);
     },
   }).catch((err) => {
     onTurnError(err);
@@ -125,7 +132,7 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
   });
 }
 
-async function streamCompletion(res, client, turnArgs, { id, created, model, body, onTurnError, saveImage, log }) {
+async function streamCompletion(res, client, turnArgs, { id, created, model, body, onTurnError, saveImage, log, recordRetryError }) {
   // 响应头等到第一段输出再发：在这之前失败，还能换账号或改用 API 上游重试。
   const stream = new DeferredStream(res, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -171,6 +178,8 @@ async function streamCompletion(res, client, turnArgs, { id, created, model, bod
           log?.firstToken?.();
         } else if (event.type === 'usage') {
           log?.usage(event.usage);
+        } else if (event.type === 'retry_error') {
+          recordRetryError?.(event);
         } else if (event.type === 'text') {
           // 多条助手消息之间补一个空行，和非流式拼接结果保持一致。
           const prefix = lastTextItem && lastTextItem !== event.itemId ? '\n\n' : '';

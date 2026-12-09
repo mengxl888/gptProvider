@@ -60,10 +60,12 @@ export const ACCOUNT_EXPORT_VERSION = 1;
 const MAX_ACCOUNT_EXPORT_BYTES = 2 * 1024 * 1024;
 export const SESSION_OWNER_TTL_MS = 30 * 60_000;
 const MAX_SESSION_OWNERS = 2000;
+const COOLDOWN_MEMORY_MS = 5 * 60_000;
 const CLIENT_ERROR_CODES = new Set([
   'invalid_json', 'request_body_too_large', 'request_aborted', 'insufficient_quota',
   'content_policy_violation', 'image_generation_rejected', 'invalid_parameter',
   'unsupported_parameter', 'invalid_request', 'invalid_model', 'account_busy',
+  'account_disabled', 'account_quota_exhausted', 'account_not_ready', 'no_retry_account',
 ]);
 
 export class AccountManager {
@@ -875,7 +877,9 @@ export class AccountManager {
     const entry = this.cooldowns.get(id);
     if (!entry) return null;
     if (entry.until <= now) {
-      this.cooldowns.delete(id);
+      // 保留最近 5 分钟的连续失败计数用于指数退避（否则冷却一结束就被删掉，下次失败永远从 failures=1 重新开始）；
+      // 超过记忆窗口或单次请求成功后立即清空。
+      if (entry.until <= now - COOLDOWN_MEMORY_MS) this.cooldowns.delete(id);
       return null;
     }
     return entry;
@@ -904,7 +908,7 @@ export class AccountManager {
       return;
     }
     const prev = this.cooldowns.get(id);
-    const failures = (prev && prev.until > now - 5 * 60_000 ? prev.failures : 0) + 1;
+    const failures = (prev && prev.until > now - COOLDOWN_MEMORY_MS ? prev.failures : 0) + 1;
     let durationMs = 0;
     let reason = null;
     if (status === 429) {
@@ -919,9 +923,14 @@ export class AccountManager {
       durationMs = Math.min(120_000, 30_000 * (2 ** Math.min(failures - 1, 2)));
       reason = 'auth_error';
     } else if (status === 503 || code === 'server_is_overloaded' || code === 'server_overloaded' || code === 'serverOverloaded' || code === 'policy_capacity_unavailable') {
-      durationMs = 10_000;
+      // 过载按连续失败次数指数退避：15s -> 30s -> 60s -> 120s，单次成功立即清零。
+      const retrySec = Number(event.retryAfter);
+      const backoffMs = Math.min(120_000, 15_000 * (2 ** Math.min(failures - 1, 3)));
+      durationMs = Number.isFinite(retrySec) && retrySec > 0
+        ? Math.min(120_000, Math.max(backoffMs, retrySec * 1000))
+        : backoffMs;
       reason = 'overloaded';
-    } else if (status === 502 || status === 504 || code === 'upstream_unreachable' || code === 'websocket_upstream_error' || code === 'upstream_disconnected') {
+    } else if (status === 502 || status === 504 || code === 'upstream_unreachable' || code === 'websocket_upstream_error' || code === 'upstream_disconnected' || code === 'turn_first_output_timeout') {
       durationMs = Math.min(60_000, 15_000 * (2 ** Math.min(failures - 1, 2)));
       reason = 'transport_error';
     }

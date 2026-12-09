@@ -27,6 +27,7 @@ const TURN_STATE_MAX = 500;
 export const RESPONSES_TRANSPORTS = ['websocket', 'auto', 'http'];
 export const DEFAULT_RESPONSES_TRANSPORT = 'websocket';
 const LOCAL_TOOLS = new Set(['image_generation', 'web_search', 'web_search_preview']);
+const HOSTED_HISTORY_ITEMS = new Set(['image_generation_call', 'web_search_call']);
 const NATIVE_ITEMS = new Set([
   'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output',
   'tool_search_call', 'tool_search_output', 'compaction', 'additional_tools',
@@ -36,6 +37,12 @@ const UNSUPPORTED_PARAMS = [
   'top_logprobs', 'truncation', 'prompt', 'prompt_cache_retention', 'safety_identifier',
   'moderation', 'multi_agent', 'user',
 ];
+// 普通 /v1/responses 走原生 WS v2 兼容转发时可安全剥离的可选采样/追踪参数（与旧 app-server 路径一致，不报 400）。
+const PLAIN_COMPAT_STRIP_PARAMS = [
+  'max_tool_calls', 'temperature', 'top_p', 'top_logprobs', 'truncation',
+  'prompt_cache_retention', 'safety_identifier', 'moderation', 'multi_agent', 'user',
+];
+const DEFAULT_PLAIN_INSTRUCTIONS = 'You are a helpful assistant.';
 const REQUEST_HEADERS = [
   'openai-beta', 'idempotency-key', 'session_id', 'conversation_id', 'x-client-request-id',
   'session-id', 'thread-id', 'x-codex-turn-state', 'x-codex-beta-features',
@@ -104,6 +111,17 @@ export function needsNativeResponses(body, headers = {}) {
     || (Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content'));
 }
 
+// 普通 /v1/responses 请求只要不依赖服务端托管工具（生图/联网）、非生图模型、且不带 stateful 参数，
+// 一律直走原生 WS v2（统一使用官方 codex_cli_rs 身份，避免落入 app-server 暴露 codex_local_gateway 或触发数分钟静默重试）。
+export function canUseNativeResponses(body) {
+  if (!body || typeof body !== 'object') return false;
+  if (typeof body.model === 'string' && /^gpt-image/i.test(body.model)) return false;
+  if (body.previous_response_id || body.background || body.conversation != null || body.prompt != null) return false;
+  if (Array.isArray(body.tools) && body.tools.some((t) => LOCAL_TOOLS.has(t?.type))) return false;
+  if (Array.isArray(body.input) && body.input.some((item) => HOSTED_HISTORY_ITEMS.has(item?.type))) return false;
+  return true;
+}
+
 export class CodexResponsesProxy {
   constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl, httpUrl = RESPONSES_URL, wsUrl }) {
     this.accounts = accounts;
@@ -166,7 +184,7 @@ export class CodexResponsesProxy {
     }, { fastCheckAccount: accountId });
   }
 
-  async handle(req, res, body, { fastCheckAccount, limitExempt, clientMeta } = {}) {
+  async handle(req, res, body, { fastCheckAccount, limitExempt, clientMeta, plainCompat = false, onCompleted = null } = {}) {
     const fastCheck = fastCheckAccount != null;
     const checkSession = fastCheck ? randomUUID() : null;
     const clientHeaders = checkSession
@@ -175,15 +193,19 @@ export class CodexResponsesProxy {
     // 参数校验失败也要记录请求模型，避免日志一律显示“默认”。
     req.log?.request({ model: body.model || this.store.data.settings.defaultModel || 'gpt-6.1-sol', stream: body.stream });
     const { input, systemMessagesConverted } = normalizeSystemMessages(body.input);
+    const { payload: rawPayload, ignoredParams } = this.#payload(
+      systemMessagesConverted ? { ...body, input } : body,
+      { plainCompat },
+    );
     const payload = routingFieldsFirst(applyServiceTierPolicy(
-      this.#payload(systemMessagesConverted ? { ...body, input } : body),
+      rawPayload,
       fastCheck ? 'fast' : this.store.data.settings.serviceTierMode,
     ));
     req.log?.request({ model: payload.model, stream: body.stream });
     const { userAgent, userAgentRewritten } = responsesUserAgent(req.headers['user-agent'], this.store.data.settings.userAgentMode, codexCliUserAgent(this.codex.version));
-    if (body.max_output_tokens != null) {
-      // 账号后端不接受这个字段。兼容客户端默认值，但不伪装成已经实施硬性 token 上限。
-      res.setHeader('x-gptprovider-ignored-parameters', 'max_output_tokens');
+    if (ignoredParams.length > 0) {
+      // 账号后端不接受这些字段。兼容客户端默认值，但不伪装成已经实施硬性限制。
+      res.setHeader('x-gptprovider-ignored-parameters', ignoredParams.join(', '));
       res.setHeader('access-control-expose-headers', 'x-gptprovider-ignored-parameters');
     }
     const account = await this.accounts.reserveAccount({ accountId: fastCheckAccount, limitExempt: !fastCheck && limitExempt, affinityKey: affinityKey(body, clientHeaders), retry: req.accountRetry, req, res });
@@ -474,6 +496,8 @@ export class CodexResponsesProxy {
           throw failure;
         }
         req.log?.fail(failure);
+      } else if (response.status === 'completed' && typeof onCompleted === 'function') {
+        try { onCompleted(response); } catch {}
       }
       if (fastCheck) {
         sendJson(res, 200, {
@@ -557,22 +581,37 @@ export class CodexResponsesProxy {
     }
   }
 
-  #payload(body) {
-    if (body.max_output_tokens != null
-      && (!Number.isSafeInteger(body.max_output_tokens) || body.max_output_tokens <= 0)) {
-      throw httpError(400, 'max_output_tokens 必须是正整数', 'invalid_parameter');
+  #payload(body, { plainCompat = false } = {}) {
+    const ignoredParams = [];
+    if (body.max_output_tokens != null) {
+      if (!Number.isSafeInteger(body.max_output_tokens) || body.max_output_tokens <= 0) {
+        throw httpError(400, 'max_output_tokens 必须是正整数', 'invalid_parameter');
+      }
+      ignoredParams.push('max_output_tokens');
     }
     if (body.background) throw httpError(400, '不支持 background 模式', 'unsupported_parameter');
     if (body.previous_response_id) {
       throw httpError(400, 'Codex 账号原生工具请求不支持 previous_response_id，请在 input 中回传完整历史、推理项和工具结果', 'unsupported_parameter');
     }
-    for (const name of UNSUPPORTED_PARAMS) {
-      if (body[name] != null) throw httpError(400, `Codex 账号原生工具请求不支持 ${name}`, 'unsupported_parameter');
+    if (plainCompat) {
+      for (const name of ['conversation', 'prompt']) {
+        if (body[name] != null) throw httpError(400, `Codex 账号原生工具请求不支持 ${name}`, 'unsupported_parameter');
+      }
+      for (const name of PLAIN_COMPAT_STRIP_PARAMS) {
+        if (body[name] != null) ignoredParams.push(name);
+      }
+      if (body.metadata && Object.keys(body.metadata).length) ignoredParams.push('metadata');
+    } else {
+      for (const name of UNSUPPORTED_PARAMS) {
+        if (body[name] != null) throw httpError(400, `Codex 账号原生工具请求不支持 ${name}`, 'unsupported_parameter');
+      }
+      if (body.metadata && Object.keys(body.metadata).length) {
+        throw httpError(400, 'Codex 账号原生工具请求不支持 metadata', 'unsupported_parameter');
+      }
     }
-    if (body.metadata && Object.keys(body.metadata).length) {
-      throw httpError(400, 'Codex 账号原生工具请求不支持 metadata', 'unsupported_parameter');
-    }
-    const input = typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : body.input;
+    const input = plainCompat
+      ? normalizePlainResponsesInput(body.input)
+      : (typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : body.input);
     if (!Array.isArray(input) || input.length === 0) throw httpError(400, 'input 不能为空', 'invalid_request');
     const payload = {
       ...body,
@@ -584,11 +623,18 @@ export class CodexResponsesProxy {
       stream: true,
       store: false,
     };
+    if (plainCompat) {
+      if (typeof payload.instructions !== 'string' || !payload.instructions.trim()) {
+        payload.instructions = DEFAULT_PLAIN_INSTRUCTIONS;
+      }
+      if (!Array.isArray(payload.tools)) payload.tools = [];
+      for (const name of PLAIN_COMPAT_STRIP_PARAMS) delete payload[name];
+    }
     delete payload.previous_response_id;
     delete payload.background;
     delete payload.metadata;
     delete payload.max_output_tokens;
-    return payload;
+    return { payload, ignoredParams };
   }
 
   async #runWebSocket({
@@ -901,6 +947,47 @@ export class CodexResponsesProxy {
     }
     return value;
   }
+}
+
+// 把普通 /v1/responses 的宽松输入整理成 ChatGPT Codex 后端严格要求的 message/content 结构：
+// - 字符串 input 或简写 message 转为标准 { type: 'message', role, content: [{ type: 'input_text'|'output_text', text }] }；
+// - 丢弃不含 encrypted_content 的 reasoning 历史项，避免 store=false 时上游报 404 Item not found。
+function normalizePlainResponsesInput(rawInput) {
+  if (typeof rawInput === 'string') {
+    if (!rawInput.length) return [];
+    return [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: rawInput }] }];
+  }
+  if (!Array.isArray(rawInput)) return rawInput;
+  const out = [];
+  for (const item of rawInput) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.type === 'reasoning' && !item.encrypted_content) continue;
+    if (HOSTED_HISTORY_ITEMS.has(item.type)) continue;
+    if (item.type === 'input_text' || item.type === 'input_image') {
+      out.push({ type: 'message', role: 'user', content: [item] });
+      continue;
+    }
+    if (item.type === 'message' || (item.type == null && typeof item.role === 'string')) {
+      const role = item.role === 'system' ? 'developer' : item.role;
+      const textType = role === 'assistant' ? 'output_text' : 'input_text';
+      let content = item.content;
+      if (typeof content === 'string') {
+        content = [{ type: textType, text: content }];
+      } else if (Array.isArray(content)) {
+        content = content.map((part) => {
+          if (part?.type === 'text') return { type: textType, text: part.text ?? '' };
+          if (part?.type === 'image_url' && part.image_url?.url) {
+            return { type: 'input_image', image_url: part.image_url.url };
+          }
+          return part;
+        });
+      }
+      out.push({ ...item, type: 'message', role, content });
+      continue;
+    }
+    out.push(item);
+  }
+  return out;
 }
 
 // 官方客户端把 model、stream、service_tier 放在请求体最前面（codex-rs/codex-api/src/common.rs ResponsesApiRequest）：
