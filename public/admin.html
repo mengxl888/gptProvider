@@ -306,6 +306,25 @@ details.notes-box summary { cursor: pointer; color: var(--accent); }
 .account-card.clickable:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); }
 .account-card.active { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); box-shadow: 0 0 0 3px var(--accent-soft); }
 .acc-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 14px; }
+.acc-policy-card { margin-bottom: 12px; overflow: hidden; }
+.acc-policy-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 16px; cursor: pointer; user-select: none; transition: background .12s; }
+.acc-policy-bar:hover { background: var(--surface-2); }
+.acc-policy-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.acc-policy-title { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; }
+.acc-policy-title svg.i { width: 14px; height: 14px; color: var(--muted); }
+.acc-policy-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.acc-policy-tag { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 12px; white-space: nowrap; }
+.acc-policy-tag b { color: var(--text); font-weight: 600; }
+.acc-policy-tag.accent { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: var(--accent-soft); color: var(--accent); }
+.acc-policy-tag.accent b { color: var(--accent); }
+.acc-policy-tag.ok { border-color: color-mix(in srgb, var(--success) 40%, var(--border)); background: var(--success-soft); color: var(--success); }
+.acc-policy-tag.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); background: var(--warn-soft); color: var(--warn); font-weight: 550; }
+.acc-policy-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0; }
+.acc-policy-chev { width: 14px; height: 14px; transition: transform .16s ease; }
+.acc-policy-card.open .acc-policy-chev { transform: rotate(180deg); }
+.acc-policy-body { border-top: 1px solid var(--border); }
+@keyframes focusFlash { 0% { box-shadow: 0 0 0 0 var(--accent-soft); border-color: var(--accent); } 35% { box-shadow: 0 0 0 4px var(--accent-soft); border-color: var(--accent); } 100% { box-shadow: 0 0 0 0 transparent; } }
+.card-focus-flash { animation: focusFlash 1.5s ease-out; }
 .acc-pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .acc-pill { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 12.5px; font-weight: 550; cursor: pointer; transition: all .12s; }
 .acc-pill:hover { border-color: var(--border-strong); color: var(--text); }
@@ -631,22 +650,34 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
         </div>
       </div>
       <input id="account-import-file" type="file" accept=".json,application/json" hidden>
-      <div class="card" style="margin-bottom:14px">
-        <div class="setting">
-          <div class="desc"><b>调用策略</b><span id="strategy-desc"></span></div>
-          <div class="control"><div class="segmented" id="set-strategy">
-            <button data-v="active">当前账号</button><button data-v="even">平均轮询</button><button data-v="weighted">按权重</button><button data-v="api_key">按 Key 分配</button></div></div>
+      <div class="card acc-policy-card" id="acc-policy-card">
+        <div class="acc-policy-bar" id="acc-policy-bar" role="button" tabindex="0" aria-expanded="false" aria-controls="acc-policy-body">
+          <div class="acc-policy-left">
+            <span class="acc-policy-title"><svg class="i" data-icon="sliders"></svg>调度策略</span>
+            <div class="acc-policy-tags" id="acc-policy-summary"></div>
+          </div>
+          <div class="acc-policy-actions">
+            <button type="button" class="btn sm ghost" id="acc-policy-toggle"><span id="acc-policy-toggle-text">展开设置</span><svg class="i acc-policy-chev" data-icon="chevronDown"></svg></button>
+            <button type="button" class="btn sm" id="acc-goto-settings" title="前往「设置」页管理账号池调度与全部网关设置"><svg class="i" data-icon="external"></svg>设置页</button>
+          </div>
         </div>
-        <div class="setting">
-          <div class="desc"><b>异常时自动切换其他空闲账号</b><span>当请求在首包输出前遇到代理异常、上游 429 限流、503 过载或鉴权波动时，自动将该账号短时冷却避让，并优先匹配其他完全空闲且健康的账号重试（与「设置 → 失败时换账号重试」同步）。</span></div>
-          <div class="control"><label class="switch"><input type="checkbox" id="set-acc-page-retry"><span></span></label></div>
-        </div>
-        <div class="setting">
-          <div class="desc"><b>额度用完自动停用</b><span>账号的 Codex 额度用满时自动停用、不再分配请求（「当前账号」策略下改用其他可用账号），额度重置后自动恢复。关闭时额度用满的账号只在轮询中暂时跳过，没有别的账号时仍会用它。</span></div>
-          <div class="control"><label class="switch"><input type="checkbox" id="set-auto-disable"><span></span></label></div>
-        </div>
-        <div class="setting">
-          <div class="desc"><b>账号限额</b><span>每个账号最多同时处理<input class="input inline-num" type="number" min="0" max="100" step="1" id="set-max-concurrent" aria-label="并发上限">路（默认 2），任意 1 分钟内最多开始<input class="input inline-num" type="number" min="0" max="1000" step="1" id="set-max-per-minute" aria-label="每分钟请求上限">次请求（默认 30），填 0 表示不限。选账号时优先匹配空闲账号，已满或冷却中的账号自动避让，活跃多轮长会话保持粘性以保住提示词缓存。</span></div>
+        <div class="acc-policy-body" id="acc-policy-body" hidden>
+          <div class="setting">
+            <div class="desc"><b>调用策略</b><span id="strategy-desc"></span></div>
+            <div class="control"><div class="segmented" id="set-strategy">
+              <button data-v="active">当前账号</button><button data-v="even">平均轮询</button><button data-v="weighted">按权重</button><button data-v="api_key">按 Key 分配</button></div></div>
+          </div>
+          <div class="setting">
+            <div class="desc"><b>异常时自动切换其他空闲账号</b><span>当请求在首包输出前遇到代理异常、上游 429 限流、503 过载或鉴权波动时，自动将该账号短时冷却避让，并优先匹配其他完全空闲且健康的账号重试（与「设置 → 账号池调度与限额」同步）。</span></div>
+            <div class="control"><label class="switch"><input type="checkbox" id="set-acc-page-retry"><span></span></label></div>
+          </div>
+          <div class="setting">
+            <div class="desc"><b>额度用完自动停用</b><span>账号的 Codex 额度用满时自动停用、不再分配请求（「当前账号」策略下改用其他可用账号），额度重置后自动恢复。关闭时额度用满的账号只在轮询中暂时跳过，没有别的账号时仍会用它。</span></div>
+            <div class="control"><label class="switch"><input type="checkbox" id="set-auto-disable"><span></span></label></div>
+          </div>
+          <div class="setting">
+            <div class="desc"><b>账号限额</b><span>每个账号最多同时处理<input class="input inline-num" type="number" min="0" max="100" step="1" id="set-max-concurrent" aria-label="并发上限">路（默认 2），任意 1 分钟内最多开始<input class="input inline-num" type="number" min="0" max="1000" step="1" id="set-max-per-minute" aria-label="每分钟请求上限">次请求（默认 30），填 0 表示不限。选账号时优先匹配空闲账号，已满或冷却中的账号自动避让，活跃多轮长会话保持粘性以保住提示词缓存。</span></div>
+          </div>
         </div>
       </div>
       <div class="card acc-toolbar" id="acc-toolbar">
@@ -976,17 +1007,13 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
               <button data-v="always">统一改写</button><button data-v="non_codex">只改写异常 UA</button></div></div>
           </div>
           <div class="setting">
-            <div class="desc"><b>Codex 原生转发传输</b><span>带工具调用的 Responses 请求连接上游的方式。仅 WebSocket v2（默认，完全对齐官方客户端直连）：严格只走官方持久 WebSocket v2 并复用同会话连接，不回退 HTTP；WebSocket v2 优先：优先使用持久 WebSocket v2，握手失败或连接受限时在首包前自动回退到 HTTP SSE；仅 HTTP SSE：始终使用 HTTP POST 事件流。</span></div>
+            <div class="desc"><b>Codex 原生转发传输</b><span>Responses 请求（普通对话与带工具调用统一生效）连接上游的方式。仅 WebSocket v2（默认，完全对齐官方客户端直连）：严格只走官方持久 WebSocket v2 并复用同会话连接，不回退 HTTP；WebSocket v2 优先：优先使用持久 WebSocket v2，握手失败或连接受限时在首包前自动回退到 HTTP SSE；仅 HTTP SSE：始终使用 HTTP POST 事件流。</span></div>
             <div class="control"><div class="segmented" id="set-responses-transport">
               <button data-v="websocket">仅 WebSocket v2</button><button data-v="auto">WebSocket v2 优先</button><button data-v="http">仅 HTTP SSE</button></div></div>
           </div>
           <div class="setting">
             <div class="desc"><b>对话中允许生图</b><span>开启后，普通对话里用户要求画图时 Codex 会调用生图工具，图片以 Markdown 链接返回</span></div>
             <div class="control"><label class="switch"><input type="checkbox" id="set-chat-image"><span></span></label></div>
-          </div>
-          <div class="setting">
-            <div class="desc"><b>失败时换账号重试</b><span>对话和 Responses 请求遇到上游过载且尚未输出时，先在原账号用原模型重试最多两次，再换未尝试的账号（最多 3 个账号）。并发满等其他可重试错误直接走换账号，不等待原账号。</span></div>
-            <div class="control"><label class="switch"><input type="checkbox" id="set-account-retry"><span></span></label></div>
           </div>
           <div class="setting">
             <div class="desc"><b>过载时切换备用模型</b><span>对话和 Responses 请求遇到过载时，如果没有可换账号或未开启换账号重试，才按下面的顺序尝试备用模型。请求的模型在列表里时会跳过。<span id="set-model-fallback-hint"></span></span></div>
@@ -1004,6 +1031,29 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
             <div class="desc"><b>联网搜索</b><span>Codex 的 web_search 工具。修改后会重启各账号的 codex app-server</span></div>
             <div class="control"><div class="segmented" id="set-web">
               <button data-v="disabled">关闭</button><button data-v="cached">缓存</button><button data-v="live">实时</button></div></div>
+          </div>
+        </div>
+        <div class="card" id="settings-account-pool">
+          <div class="card-head">
+            <h2>账号池调度与限额</h2>
+            <span class="sub">多账号分配、故障切号与并发限流保护（与「账号」页折叠区实时同步）</span>
+            <div class="right"><a class="btn sm" href="#accounts"><svg class="i" data-icon="users"></svg>返回账号列表</a></div>
+          </div>
+          <div class="setting">
+            <div class="desc"><b>调用策略</b><span id="settings-strategy-desc"></span></div>
+            <div class="control"><div class="segmented" id="set-settings-strategy">
+              <button data-v="active">当前账号</button><button data-v="even">平均轮询</button><button data-v="weighted">按权重</button><button data-v="api_key">按 Key 分配</button></div></div>
+          </div>
+          <div class="setting">
+            <div class="desc"><b>失败时换账号重试（异常自动切换其他空闲账号）</b><span>对话和 Responses 请求在首包输出前遇到上游过载、429 限流、代理异常或鉴权波动时，自动冷却避让原账号，并优先切换至其他空闲健康的账号重试（最多 3 个账号）；并发满等可重试错误直接切号不等待。</span></div>
+            <div class="control"><label class="switch"><input type="checkbox" id="set-account-retry"><span></span></label></div>
+          </div>
+          <div class="setting">
+            <div class="desc"><b>额度用完自动停用</b><span>账号的 Codex 额度用满时自动停用、不再分配请求（「当前账号」策略下改用其他可用账号），额度重置后自动恢复。关闭时额度用满的账号只在轮询中暂时跳过，没有别的账号时仍会用它。</span></div>
+            <div class="control"><label class="switch"><input type="checkbox" id="set-settings-auto-disable"><span></span></label></div>
+          </div>
+          <div class="setting">
+            <div class="desc"><b>账号限额</b><span>每个账号最多同时处理<input class="input inline-num" type="number" min="0" max="100" step="1" id="set-settings-max-concurrent" aria-label="并发上限">路（默认 2），任意 1 分钟内最多开始<input class="input inline-num" type="number" min="0" max="1000" step="1" id="set-settings-max-per-minute" aria-label="每分钟请求上限">次请求（默认 30），填 0 表示不限。</span></div>
           </div>
         </div>
         <div class="card">
@@ -1276,6 +1326,7 @@ const ICONS = {
   list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
   search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  chevronDown: '<path d="m6 9 6 6 6-6"/>',
 };
 const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICONS[name] || ''}</svg>`;
 function hydrateIcons(root = document) {
@@ -1312,10 +1363,12 @@ const S = { token: readToken(), state: null, page: 'overview', models: null, ima
   customRange: savedCustomRange, stats: null,
   accUi: {
     view: ['compact', 'cards'].includes(readPref('acc-view')) ? readPref('acc-view') : 'auto',
+    policyOpen: readPref('acc-policy-open') === '1',
     filter: 'all',
     search: '',
     sort: 'default',
   },
+  settingsFocus: null,
   logs: { total: 0, data: [], offset: 0, filters: {}, open: null, loadedAt: 0 } };
 const pricingEditor = { rows: null, overrides: {}, removed: new Set(), dirty: false, loading: false, saving: false, syncing: false, autoSaving: false, syncMessage: '', syncFailed: false, failedSyncedAt: null };
 
@@ -2072,12 +2125,25 @@ function limitBuckets(a) {
   return rows;
 }
 
+const STRATEGY_LABEL = {
+  active: '当前账号',
+  even: '平均轮询',
+  weighted: '按权重',
+  api_key: '按 Key 分配',
+};
 const STRATEGY_DESC = {
   active: '所有请求都走「当前使用」的账号；当前账号繁忙、冷却或不可用时自动临时借用其他空闲账号。',
   even: '可用的账号轮流分摊请求（优先匹配当前空闲账号）；权重为 0 的账号不参与。同一个活跃会话固定在同一账号以保住提示词缓存。',
   weighted: '按权重比例分配（优先匹配当前空闲账号）：权重越高分到的请求越多，点击账号可修改权重；权重为 0 不参与。同一个活跃会话固定在同一账号。',
   api_key: '一 Key 绑定一号（推荐）：每个 API Key 固定绑定一个主账号（也支持手动指定），最大化提示词缓存命中并复用持久 WebSocket 连接。当绑定账号并发已满、触发 429/代理冷却或临时不可用时，优先匹配其他完全空闲且健康的账号；进行中的多轮长会话保持粘性不中途跳号，新会话在主账号恢复后自动回到主账号。',
 };
+function strategyDescText(st) {
+  const strategy = st.settings.accountStrategy || 'active';
+  const rotating = strategy !== 'active';
+  return `${STRATEGY_DESC[strategy]}${rotating
+    ? `停用的账号不参与；${st.settings.autoDisableOnQuota ? '' : '额度用满的账号在还有其他账号可用时暂时跳过；'}没有可轮询的账号时用「默认」账号。`
+    : '当前账号停用、冷却、额度用完自动停用或登录失效时，请求自动借用其他空闲可用账号。'}`;
+}
 // 与服务端 accountPicker.js 一致：没写权重按 1；轮询只在能接请求（已登录、没停用）、权重大于 0 的账号之间分配
 const accountWeight = (a) => (Number.isInteger(a.weight) ? a.weight : 1);
 const COOLDOWN_REASON = { rate_limit: '429 限流避让', proxy_error: '代理异常冷却', auth_error: '鉴权波动冷却', overloaded: '上游过载避让', transport_error: '连接异常冷却' };
@@ -2330,15 +2396,33 @@ function renderAccounts() {
   syncMainWidth();
 
   document.querySelectorAll('#set-strategy button').forEach((b) => b.classList.toggle('on', b.dataset.v === strategy));
-  $('strategy-desc').textContent = `${STRATEGY_DESC[strategy]}${rotating
-    ? `停用的账号不参与；${st.settings.autoDisableOnQuota ? '' : '额度用满的账号在还有其他账号可用时暂时跳过；'}没有可轮询的账号时用「默认」账号。`
-    : '当前账号停用、冷却、额度用完自动停用或登录失效时，请求自动借用其他空闲可用账号。'}`;
+  $('strategy-desc').textContent = strategyDescText(st);
   $('set-acc-page-retry').checked = Boolean(st.settings.accountRetry);
   $('set-auto-disable').checked = Boolean(st.settings.autoDisableOnQuota);
   const concurrentInput = $('set-max-concurrent');
   if (document.activeElement !== concurrentInput) concurrentInput.value = st.settings.accountMaxConcurrent ?? 0;
   const perMinuteInput = $('set-max-per-minute');
   if (document.activeElement !== perMinuteInput) perMinuteInput.value = st.settings.accountMaxRequestsPerMinute ?? 0;
+
+  // 顶部折叠条摘要（默认收起，把首屏留给高频查看的账号列表）
+  const retryOn = Boolean(st.settings.accountRetry);
+  const autoDisableOn = Boolean(st.settings.autoDisableOnQuota);
+  const maxConc = st.settings.accountMaxConcurrent ?? 0;
+  const maxRpm = st.settings.accountMaxRequestsPerMinute ?? 0;
+  const concText = maxConc > 0 ? `${maxConc} 并发` : '并发不限';
+  const rpmText = maxRpm > 0 ? `${maxRpm} 次/分` : '频次不限';
+  const retryWarn = !retryOn && st.accounts.length > 1;
+  $('acc-policy-summary').innerHTML = [
+    `<span class="acc-policy-tag accent"><b>${esc(STRATEGY_LABEL[strategy] || strategy)}</b></span>`,
+    `<span class="acc-policy-tag ${retryOn ? 'ok' : retryWarn ? 'warn' : ''}">异常切号：${retryOn ? '已开启' : '未开启'}</span>`,
+    `<span class="acc-policy-tag">用满停用：${autoDisableOn ? '开' : '关'}</span>`,
+    `<span class="acc-policy-tag">限额：${esc(concText)} · ${esc(rpmText)}</span>`,
+  ].join('');
+  const policyOpen = Boolean(S.accUi.policyOpen);
+  $('acc-policy-card').classList.toggle('open', policyOpen);
+  $('acc-policy-body').hidden = !policyOpen;
+  $('acc-policy-bar').setAttribute('aria-expanded', policyOpen ? 'true' : 'false');
+  $('acc-policy-toggle-text').textContent = policyOpen ? '收起设置' : '展开设置';
 
   // 状态统计胶囊 + 搜索 + 排序 + 视图切换
   const filterDefs = [
@@ -2591,6 +2675,25 @@ $('acc-view-mode').addEventListener('click', (e) => {
   writePref('acc-view', S.accUi.view);
   renderAccounts();
 });
+function toggleAccountPolicy(force) {
+  S.accUi.policyOpen = typeof force === 'boolean' ? force : !S.accUi.policyOpen;
+  writePref('acc-policy-open', S.accUi.policyOpen ? '1' : '0');
+  renderAccounts();
+}
+$('acc-policy-bar').addEventListener('click', (e) => {
+  if (e.target.closest('#acc-goto-settings')) return;
+  toggleAccountPolicy();
+});
+$('acc-policy-bar').addEventListener('keydown', (e) => {
+  if (e.target !== $('acc-policy-bar')) return;
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleAccountPolicy(); }
+});
+$('acc-goto-settings').addEventListener('click', (e) => {
+  e.stopPropagation();
+  S.settingsFocus = 'settings-account-pool';
+  if (location.hash === '#settings') route();
+  else location.hash = '#settings';
+});
 $('set-acc-page-retry').addEventListener('change', run(async (e) => {
   await api('PUT', '/settings', { accountRetry: e.target.checked });
   toast(e.target.checked ? '已开启：异常时自动切换其他空闲账号' : '已关闭：异常时换账号重试');
@@ -2787,8 +2890,7 @@ $('set-auto-disable').addEventListener('change', run(async (e) => {
   toast(e.target.checked ? '已开启：额度用完自动停用' : '已关闭：额度用完自动停用');
   await refreshState();
 }));
-$('set-max-concurrent').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
-$('set-max-concurrent').addEventListener('change', run(async (e) => {
+const onMaxConcurrentChange = run(async (e) => {
   const value = Number(e.target.value);
   if (e.target.value.trim() === '' || !Number.isInteger(value) || value < 0 || value > 100) {
     e.target.value = S.state.settings.accountMaxConcurrent ?? 0;
@@ -2797,9 +2899,8 @@ $('set-max-concurrent').addEventListener('change', run(async (e) => {
   await api('PUT', '/settings', { accountMaxConcurrent: value });
   toast('账号限额已保存');
   await refreshState();
-}));
-$('set-max-per-minute').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
-$('set-max-per-minute').addEventListener('change', run(async (e) => {
+});
+const onMaxPerMinuteChange = run(async (e) => {
   const value = Number(e.target.value);
   if (e.target.value.trim() === '' || !Number.isInteger(value) || value < 0 || value > 1000) {
     e.target.value = S.state.settings.accountMaxRequestsPerMinute ?? 0;
@@ -2808,7 +2909,11 @@ $('set-max-per-minute').addEventListener('change', run(async (e) => {
   await api('PUT', '/settings', { accountMaxRequestsPerMinute: value });
   toast('账号限额已保存');
   await refreshState();
-}));
+});
+$('set-max-concurrent').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+$('set-max-concurrent').addEventListener('change', onMaxConcurrentChange);
+$('set-max-per-minute').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+$('set-max-per-minute').addEventListener('change', onMaxPerMinuteChange);
 
 // ============ API 上游 ============
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
@@ -4353,7 +4458,15 @@ function renderSettings() {
   document.querySelectorAll('#set-responses-transport button').forEach((b) => b.classList.toggle('on', b.dataset.v === (s.responsesTransport || 'websocket')));
   $('set-ua-value').textContent = S.state.codexUserAgent || '';
   document.querySelectorAll('#set-web button').forEach((b) => b.classList.toggle('on', b.dataset.v === s.webSearch));
-  $('set-account-retry').checked = s.accountRetry;
+  const accStrategy = s.accountStrategy || 'active';
+  document.querySelectorAll('#set-settings-strategy button').forEach((b) => b.classList.toggle('on', b.dataset.v === accStrategy));
+  $('settings-strategy-desc').textContent = strategyDescText(S.state);
+  $('set-account-retry').checked = Boolean(s.accountRetry);
+  $('set-settings-auto-disable').checked = Boolean(s.autoDisableOnQuota);
+  const setConc = $('set-settings-max-concurrent');
+  if (document.activeElement !== setConc) setConc.value = s.accountMaxConcurrent ?? 0;
+  const setRpm = $('set-settings-max-per-minute');
+  if (document.activeElement !== setRpm) setRpm.value = s.accountMaxRequestsPerMinute ?? 0;
   $('set-fallback').checked = s.upstreamFallback;
   $('set-fallback-hint').innerHTML = s.upstreamFallback && !S.state.upstreams.some((u) => u.enabled)
     ? ' <b style="color:var(--danger)">还没有启用的 API 上游，暂不生效，请先去 <a href="#upstreams">API 上游</a> 添加。</b>' : '';
@@ -4392,13 +4505,31 @@ function renderSettings() {
     ['模型刷新', `每 ${Math.round(S.state.refreshIntervalMs / 60000)} 分钟（app-server 自身每 4.5 分钟在线同步一次）`],
     ['数据目录', '<span class="mono">data/</span>（Docker 部署时是数据卷 /app/data），内含各账号登录凭据和上游 API Key，不要分享'],
   ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+  if (S.settingsFocus) {
+    const focusId = S.settingsFocus;
+    S.settingsFocus = null;
+    requestAnimationFrame(() => {
+      const target = $(focusId);
+      if (!target) return;
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      target.classList.remove('card-focus-flash');
+      void target.offsetWidth;
+      target.classList.add('card-focus-flash');
+    });
+  }
 }
 const saveSettings = run(async (patch) => { await api('PUT', '/settings', patch); toast('设置已保存'); await refreshState(); });
 $('set-instance').addEventListener('change', (e) => saveAlerts({ instanceName: e.target.value.trim() || null }, '服务标识已保存'));
 $('set-instance').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
 $('set-model').addEventListener('change', (e) => saveSettings({ defaultModel: e.target.value }));
 $('set-chat-image').addEventListener('change', (e) => saveSettings({ chatImageGeneration: e.target.checked }));
+$('set-settings-strategy').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && !b.classList.contains('on')) saveSettings({ accountStrategy: b.dataset.v }); });
 $('set-account-retry').addEventListener('change', (e) => saveSettings({ accountRetry: e.target.checked }));
+$('set-settings-auto-disable').addEventListener('change', (e) => saveSettings({ autoDisableOnQuota: e.target.checked }));
+$('set-settings-max-concurrent').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+$('set-settings-max-concurrent').addEventListener('change', onMaxConcurrentChange);
+$('set-settings-max-per-minute').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+$('set-settings-max-per-minute').addEventListener('change', onMaxPerMinuteChange);
 $('set-fallback').addEventListener('change', (e) => saveSettings({ upstreamFallback: e.target.checked }));
 $('set-model-fallback').addEventListener('change', (e) => saveSettings({ modelFallback: e.target.checked }));
 $('set-backup-input').addEventListener('input', (e) => { $('set-backup-add').disabled = !e.target.value.trim(); });
