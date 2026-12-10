@@ -527,15 +527,23 @@ export async function proxiedFetch(input, options = {}, proxyUrl) {
         if (v !== undefined && v !== null) reqHeaders[k] = String(v);
       }
     }
-    const req = mod.request({
-      protocol: url.protocol,
-      hostname: url.hostname.startsWith('[') && url.hostname.endsWith(']') ? url.hostname.slice(1, -1) : url.hostname,
-      port: targetPort,
-      path: `${url.pathname}${url.search}`,
-      method: options.method || 'GET',
-      headers: reqHeaders,
-      agent: makeTunnelAgent(tunnel, isHttps, url.hostname),
-    });
+    let req;
+    try {
+      req = mod.request({
+        protocol: url.protocol,
+        hostname: url.hostname.startsWith('[') && url.hostname.endsWith(']') ? url.hostname.slice(1, -1) : url.hostname,
+        port: targetPort,
+        path: `${url.pathname}${url.search}`,
+        method: options.method || 'GET',
+        headers: reqHeaders,
+        agent: makeTunnelAgent(tunnel, isHttps, url.hostname),
+      });
+    } catch (err) {
+      try { tunnel.destroy(); } catch {}
+      settled = true;
+      reject(err);
+      return;
+    }
 
     const onAbort = () => {
       const reason = signal?.reason || Object.assign(new Error('已取消'), { name: 'AbortError' });
@@ -617,7 +625,8 @@ export class ProxiedWebSocket extends EventTarget {
     this.readyState = ProxiedWebSocket.CONNECTING;
     this.handshakeStatus = null;
     this.handshakeHeaders = null;
-    this.#connect(new URL(this.url), { headers, proxyUrl, connectTimeoutMs, signal });
+    this.#connect(new URL(this.url), { headers, proxyUrl, connectTimeoutMs, signal })
+      .catch((err) => this.#fail(err));
   }
 
   async #connect(url, { headers, proxyUrl, connectTimeoutMs, signal }) {
@@ -656,15 +665,22 @@ export class ProxiedWebSocket extends EventTarget {
     });
 
     const mod = isSecure ? https : http;
-    const req = mod.request({
-      protocol: isSecure ? 'https:' : 'http:',
-      hostname: url.hostname.startsWith('[') && url.hostname.endsWith(']') ? url.hostname.slice(1, -1) : url.hostname,
-      port: targetPort,
-      path: `${url.pathname}${url.search}`,
-      method: 'GET',
-      headers: reqHeaders,
-      agent: makeTunnelAgent(tunnel, isSecure, url.hostname),
-    });
+    let req;
+    try {
+      req = mod.request({
+        protocol: isSecure ? 'https:' : 'http:',
+        hostname: url.hostname.startsWith('[') && url.hostname.endsWith(']') ? url.hostname.slice(1, -1) : url.hostname,
+        port: targetPort,
+        path: `${url.pathname}${url.search}`,
+        method: 'GET',
+        headers: reqHeaders,
+        agent: makeTunnelAgent(tunnel, isSecure, url.hostname),
+      });
+    } catch (err) {
+      try { tunnel.destroy(); } catch {}
+      this.#fail(err);
+      return;
+    }
     this.#req = req;
 
     req.once('upgrade', (res, sock, head) => {

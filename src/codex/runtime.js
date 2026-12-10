@@ -87,7 +87,7 @@ export class CodexRuntime {
       throw err;
     } finally {
       this.upgrading = false;
-      accounts.resume(this.cmd, this.featureNames);
+      accounts.resume(this.cmd, this.featureNames, this.version);
     }
   }
 }

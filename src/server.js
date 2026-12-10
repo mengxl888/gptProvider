@@ -36,6 +36,7 @@ const accounts = new AccountManager({
   dataDir: config.dataDir,
   cmd: codex.cmd,
   featureNames: codex.featureNames,
+  codexVersion: codex.version,
 });
 const upstreams = new UpstreamManager({ store, codex });
 const images = new ImageLibrary({ store, dataDir: config.dataDir });

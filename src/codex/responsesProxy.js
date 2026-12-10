@@ -45,6 +45,16 @@ const PLAIN_COMPAT_STRIP_PARAMS = [
 const DEFAULT_PLAIN_INSTRUCTIONS = 'You are a helpful assistant.';
 // 对齐 codex-rs/core/src/client.rs build_responses_headers：默认裁剪工具回显与逐项归因，不改动消息或增量结构。
 const DEFAULT_CODEX_EXCLUDE = 'tools,usage.attribution';
+// 统一伪装为 codex_cli_rs 时剥离的桌面端 / exec 专属 turn_trigger，避免与 originator=codex_cli_rs 冲突
+const NON_CLI_TURN_TRIGGERS = new Set([
+  'composer',
+  'ambient_suggestions',
+  'automation_heartbeat_scheduled',
+  'edit_user_message',
+  'thread_title',
+  'thread_description',
+  'exec',
+]);
 const REQUEST_HEADERS = [
   'openai-beta', 'idempotency-key', 'session_id', 'conversation_id', 'x-client-request-id',
   'session-id', 'thread-id', 'x-codex-turn-state', 'x-codex-beta-features',
@@ -280,7 +290,8 @@ export class CodexResponsesProxy {
       const authState = { auth };
       const accountInstallationId = this.accounts.installationId?.(account.id) || null;
       const uaMode = this.store?.data?.settings?.userAgentMode || 'always';
-      const pinInstallationId = Boolean(accountInstallationId) && (uaMode === 'always' || userAgentRewritten);
+      const sanitizeDeviceMetadata = uaMode === 'always' || userAgentRewritten;
+      const pinInstallationId = Boolean(accountInstallationId) && sanitizeDeviceMetadata;
       const rawTransport = this.store?.data?.settings?.responsesTransport;
       const transport = RESPONSES_TRANSPORTS.includes(rawTransport) ? rawTransport : DEFAULT_RESPONSES_TRANSPORT;
       const wsImpl = this.#wsImplFor(account);
@@ -298,7 +309,7 @@ export class CodexResponsesProxy {
             req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
             systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce: hasTurnId,
             sessionTurnState, diag, ms, abort, resetIdle, wsState, wsImpl,
-            installationId: accountInstallationId, pinInstallationId,
+            installationId: accountInstallationId, pinInstallationId, sanitizeDeviceMetadata,
           });
           auth = authState.auth;
           tracker = wsState.tracker;
@@ -343,6 +354,7 @@ export class CodexResponsesProxy {
           const headers = this.#headers(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState, {
             installationId: accountInstallationId,
             pinInstallationId,
+            sanitizeDeviceMetadata,
           });
           diag.wire = {
             originator: headers.originator,
@@ -661,7 +673,7 @@ export class CodexResponsesProxy {
     req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
     systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce,
     sessionTurnState, diag, ms, abort, resetIdle, wsState, wsImpl,
-    installationId = null, pinInstallationId = false,
+    installationId = null, pinInstallationId = false, sanitizeDeviceMetadata = false,
   }) {
     const wsKey = !fastCheck && threadKey ? `${account.id}\0${account.proxy || 'direct'}\0${threadKey}\0${payload.service_tier || 'auto'}` : null;
     const routingScope = this.#routingScope(account, payload.service_tier);
@@ -680,6 +692,7 @@ export class CodexResponsesProxy {
       const headers = this.#wsHeaders(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState, {
         installationId,
         pinInstallationId,
+        sanitizeDeviceMetadata,
       });
       diag.wire = {
         originator: headers.originator,
@@ -759,6 +772,8 @@ export class CodexResponsesProxy {
           entry.ws.send(JSON.stringify(wsCreateFrame(payload, clientHeaders, sessionTurnState, {
             installationId,
             pinInstallationId,
+            sanitizeDeviceMetadata,
+            originator: headers.originator,
           })));
         } catch (sendErr) {
           throw Object.assign(new Error(`WebSocket 发送失败：${sendErr.message}`), { wsTransportError: true });
@@ -932,7 +947,9 @@ export class CodexResponsesProxy {
     return failure;
   }
 
-  #headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null, { installationId = null, pinInstallationId = false } = {}) {
+  #headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null, {
+    installationId = null, pinInstallationId = false, sanitizeDeviceMetadata = false,
+  } = {}) {
     const { originator, version } = codexIdentityForUserAgent(userAgent);
     const headers = {
       'content-type': 'application/json',
@@ -958,14 +975,17 @@ export class CodexResponsesProxy {
     }
     // 对齐 codex-rs/core/src/client.rs add_responses_installation_id（#65183）：
     // 统一伪装或非 Codex 客户端请求时，一律绑定到该账号自己的持久化 installation_id，
-    // 并覆写透传的 x-codex-turn-metadata.installation_id，避免多台下游设备 ID 在同一账号下泄漏。
-    if (installationId) {
-      if (pinInstallationId || !headers['x-codex-installation-id']) {
-        headers['x-codex-installation-id'] = installationId;
-      }
-      if (pinInstallationId && headers['x-codex-turn-metadata']) {
-        headers['x-codex-turn-metadata'] = rewriteTurnMetadataInstallationId(headers['x-codex-turn-metadata'], installationId);
-      }
+    // 并清洗透传的 x-codex-turn-metadata（锁定 installation_id、剥离本机路径/跨系统沙箱/桌面端专属 trigger、ASCII 安全转义）。
+    if (installationId && (pinInstallationId || !headers['x-codex-installation-id'])) {
+      headers['x-codex-installation-id'] = installationId;
+    }
+    if (headers['x-codex-turn-metadata']) {
+      headers['x-codex-turn-metadata'] = sanitizeTurnMetadata(headers['x-codex-turn-metadata'], {
+        installationId,
+        pinInstallationId,
+        sanitizeDeviceMetadata,
+        originator,
+      });
     }
     // 对齐 codex-rs/codex-api/src/endpoint/responses.rs：有 thread-id 但未显式带 x-client-request-id 时默认复用 thread-id
     if (headers['thread-id'] && !headers['x-client-request-id']) {
@@ -990,6 +1010,7 @@ export class CodexResponsesProxy {
     return this.#headers(clientHeaders, auth, codexCliUserAgent(this.codex.version), payload, null, null, {
       installationId: resolvedInstallId,
       pinInstallationId: Boolean(resolvedInstallId),
+      sanitizeDeviceMetadata: true,
     });
   }
 
@@ -1076,21 +1097,65 @@ function routingFieldsFirst(payload) {
   return { model, stream, ...(serviceTier === undefined ? {} : { service_tier: serviceTier }), ...rest };
 }
 
-// 重写 x-codex-turn-metadata JSON 中的 installation_id，保持与当前账号一致；非 JSON 或无该字段时原样保留。
-function rewriteTurnMetadataInstallationId(raw, installationId) {
-  if (typeof raw !== 'string' || !installationId) return raw;
+// 对齐官方 codex-rs/utils/string/src/lib.rs to_ascii_json_string：
+// 将 JSON 中所有非可打印 ASCII 字符（含中文路径、Emoji 等）转义为 \uXXXX，避免 HTTP 请求头触发 ERR_INVALID_CHAR。
+export function toAsciiJsonString(value) {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (ch) => (
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  ));
+}
+
+function toAsciiHeaderValue(value) {
+  if (typeof value !== 'string' || /^[\x20-\x7e]*$/.test(value)) return value;
+  return value.replace(/[^\x20-\x7e]/g, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code >= 0x80 ? `\\u${code.toString(16).padStart(4, '0')}` : ' ';
+  });
+}
+
+// 清洗并重序列化 x-codex-turn-metadata：
+// 1. pinInstallationId 时将 installation_id 锁定为当前账号持久化 UUID；
+// 2. sanitizeDeviceMetadata（统一伪装或非 Codex 客户端）时剥离会暴露下游多设备/跨平台指纹的字段：
+//    - workspaces（下游电脑绝对路径如 C:\Users\...、Git 仓库 URL、commit hash）
+//    - sandbox（windows_restricted_token / macos_seatbelt 等跨系统沙箱标签）
+//    - 与 codex_cli_rs 冲突的桌面端 / exec 专属 turn_trigger
+// 3. 输出始终采用 ASCII 安全 JSON，防止非 ASCII 字符导致 Node HTTP 请求头异常。
+export function sanitizeTurnMetadata(raw, {
+  installationId = null,
+  pinInstallationId = false,
+  sanitizeDeviceMetadata = false,
+  originator = 'codex_cli_rs',
+} = {}) {
+  if (typeof raw !== 'string') return raw;
   const trimmed = raw.trim();
-  if (!trimmed.startsWith('{')) return raw;
+  if (!trimmed.startsWith('{')) return toAsciiHeaderValue(raw);
   try {
     const parsed = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return raw;
-    if (parsed.installation_id === installationId) return raw;
-    if ('installation_id' in parsed) {
-      return JSON.stringify({ ...parsed, installation_id: installationId });
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return toAsciiHeaderValue(raw);
+    let changed = false;
+    const next = { ...parsed };
+    if (installationId && pinInstallationId && 'installation_id' in next && next.installation_id !== installationId) {
+      next.installation_id = installationId;
+      changed = true;
     }
-    return raw;
+    if (sanitizeDeviceMetadata) {
+      if ('workspaces' in next) {
+        delete next.workspaces;
+        changed = true;
+      }
+      if ('sandbox' in next) {
+        delete next.sandbox;
+        changed = true;
+      }
+      if (originator === 'codex_cli_rs' && typeof next.turn_trigger === 'string' && NON_CLI_TURN_TRIGGERS.has(next.turn_trigger)) {
+        delete next.turn_trigger;
+        changed = true;
+      }
+    }
+    if (!changed && /^[\x20-\x7e]*$/.test(raw)) return raw;
+    return toAsciiJsonString(next);
   } catch {
-    return raw;
+    return toAsciiHeaderValue(raw);
   }
 }
 
@@ -1098,7 +1163,9 @@ function rewriteTurnMetadataInstallationId(raw, installationId) {
 // 1. type 置顶，紧跟 model、stream、service_tier；
 // 2. 复用连接时不再重发每回合 HTTP 头，官方客户端把 Responses Lite、x-codex-turn-state、W3C Trace、
 //    请求起始时间戳以及会话标识一并投影到 client_metadata。
-function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null, { installationId = null, pinInstallationId = false } = {}) {
+function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null, {
+  installationId = null, pinInstallationId = false, sanitizeDeviceMetadata = false, originator = 'codex_cli_rs',
+} = {}) {
   const { model, stream, service_tier: serviceTier, client_metadata: rawMeta, ...rest } = payload;
   const meta = {};
   if (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
@@ -1122,8 +1189,13 @@ function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null, { in
   fill('x-openai-subagent', clientHeaders['x-openai-subagent']);
   fill('x-codex-parent-thread-id', clientHeaders['x-codex-parent-thread-id']);
   fill('x-codex-turn-metadata', clientHeaders['x-codex-turn-metadata']);
-  if (installationId && pinInstallationId && typeof meta['x-codex-turn-metadata'] === 'string') {
-    meta['x-codex-turn-metadata'] = rewriteTurnMetadataInstallationId(meta['x-codex-turn-metadata'], installationId);
+  if (typeof meta['x-codex-turn-metadata'] === 'string') {
+    meta['x-codex-turn-metadata'] = sanitizeTurnMetadata(meta['x-codex-turn-metadata'], {
+      installationId,
+      pinInstallationId,
+      sanitizeDeviceMetadata,
+      originator,
+    });
   }
   if (String(clientHeaders['x-openai-internal-codex-responses-lite'] || '').trim().toLowerCase() === 'true') {
     meta.ws_request_header_x_openai_internal_codex_responses_lite = 'true';

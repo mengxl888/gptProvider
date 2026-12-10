@@ -69,11 +69,12 @@ const CLIENT_ERROR_CODES = new Set([
 ]);
 
 export class AccountManager {
-  constructor({ store, dataDir, cmd, featureNames, fetchImpl = fetch }) {
+  constructor({ store, dataDir, cmd, featureNames, codexVersion = null, fetchImpl = fetch }) {
     this.store = store;
     this.accountsDir = path.join(dataDir, 'accounts');
     this.cmd = cmd;
     this.featureNames = featureNames;
+    this.codexVersion = codexVersion;
     this.fetch = fetchImpl;
     this.clients = new Map();
     this.clientStarts = new Map();
@@ -111,9 +112,10 @@ export class AccountManager {
     await Promise.all(clients.map((c) => c.closeAndWait()));
   }
 
-  resume(cmd, featureNames) {
+  resume(cmd, featureNames, codexVersion = this.codexVersion) {
     this.cmd = cmd;
     this.featureNames = featureNames;
+    this.codexVersion = codexVersion;
     this.suspended = false;
     const id = this.store.data.activeAccountId;
     if (id && this.store.getAccount(id)?.status === 'ready') {
@@ -308,7 +310,14 @@ export class AccountManager {
       fs.mkdirSync(workspace, { recursive: true });
       this.#writeCodexConfig(home, account);
 
-      const client = new AppServerClient({ cmd: this.cmd, codexHome: home, cwd: workspace, label: id, env: proxyEnv });
+      const client = new AppServerClient({
+        cmd: this.cmd,
+        codexHome: home,
+        cwd: workspace,
+        label: id,
+        env: proxyEnv,
+        clientInfo: { name: 'codex_cli_rs', title: 'Codex CLI', version: this.codexVersion || '0.175.0' },
+      });
       this.clients.set(id, client);
       client.on('exit', () => {
         if (this.clients.get(id) === client) this.clients.delete(id);

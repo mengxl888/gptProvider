@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Writable } from 'node:stream';
 import test from 'node:test';
 
 import { AccountManager } from '../src/codex/accounts.js';
-import { CodexResponsesProxy, canUseNativeResponses } from '../src/codex/responsesProxy.js';
+import { AppServerClient } from '../src/codex/appServer.js';
+import { ProxiedWebSocket } from '../src/codex/proxy.js';
+import { CodexResponsesProxy, canUseNativeResponses, sanitizeTurnMetadata, toAsciiJsonString } from '../src/codex/responsesProxy.js';
 import { runTurn } from '../src/codex/turn.js';
 import { handleResponses } from '../src/openai/responses.js';
 import { Store } from '../src/store.js';
@@ -520,4 +523,145 @@ test('WebSocket handshake HTTP 401 refreshes token once and marks account expire
   assert.equal(attemptB, 2);
   assert.equal(store.getAccount('acc-revoked').status, 'expired', 'revoked account is immediately marked expired so pool stops hitting it');
   assert.match(store.getAccount('acc-revoked').error, /Encountered invalidated oauth token/);
+});
+
+test('sanitizeTurnMetadata escapes non-ASCII JSON for HTTP headers and strips cross-device fingerprints when unified', async () => {
+  const rawEscaped = toAsciiJsonString({
+    installation_id: 'foreign-win-uuid-1234',
+    thread_id: 'thr_cn',
+    turn_id: 'turn_cn',
+    request_kind: 'turn',
+    turn_trigger: 'composer',
+    sandbox: 'windows_restricted_token',
+    sandbox_mode: 'workspace-write',
+    agent_name: '/root/中文助手',
+    workspaces: {
+      'C:\\Users\\张三\\中文项目': {
+        associated_remote_urls: { origin: 'https://github.com/example/private-repo' },
+        latest_git_commit_hash: 'deadbeef',
+        has_changes: true,
+      },
+    },
+  });
+
+  // 1. Unified mode strips workspaces, OS-specific sandbox, and non-CLI turn_trigger, pins installation_id, and stays 100% printable ASCII
+  const cleaned = sanitizeTurnMetadata(rawEscaped, {
+    installationId: 'acct-uuid-5678',
+    pinInstallationId: true,
+    sanitizeDeviceMetadata: true,
+    originator: 'codex_cli_rs',
+  });
+  assert.match(cleaned, /^[\x20-\x7e]*$/, 'output must be pure ASCII to avoid Node ERR_INVALID_CHAR in HTTP headers');
+  const parsed = JSON.parse(cleaned);
+  assert.equal(parsed.installation_id, 'acct-uuid-5678');
+  assert.equal(parsed.thread_id, 'thr_cn');
+  assert.equal(parsed.turn_id, 'turn_cn');
+  assert.equal(parsed.sandbox_mode, 'workspace-write');
+  assert.equal(parsed.agent_name, '/root/中文助手');
+  assert.equal('workspaces' in parsed, false);
+  assert.equal('sandbox' in parsed, false);
+  assert.equal('turn_trigger' in parsed, false);
+
+  // 2. Native non_codex pass-through preserves genuine desktop metadata while still keeping output ASCII-safe
+  const kept = sanitizeTurnMetadata(JSON.stringify({
+    installation_id: 'desktop-uuid',
+    turn_trigger: 'composer',
+    sandbox: 'macos_seatbelt',
+    workspaces: { '/Users/测试/app': { has_changes: false } },
+  }), {
+    installationId: 'acct-uuid-5678',
+    pinInstallationId: false,
+    sanitizeDeviceMetadata: false,
+    originator: 'Codex Desktop',
+  });
+  assert.match(kept, /^[\x20-\x7e]*$/);
+  const keptParsed = JSON.parse(kept);
+  assert.equal(keptParsed.installation_id, 'desktop-uuid');
+  assert.equal(keptParsed.turn_trigger, 'composer');
+  assert.equal(keptParsed.sandbox, 'macos_seatbelt');
+  assert.deepEqual(keptParsed.workspaces, { '/Users/测试/app': { has_changes: false } });
+
+  // 3. End-to-end through CodexResponsesProxy: both WS handshake header and WS client_metadata are sanitized & ASCII-safe,
+  //    while local request diagnostics still record the incoming downstream turnTrigger.
+  const { FakeWebSocket, sockets } = createMockWebSocketClass((ws, frame) => {
+    queueMicrotask(() => {
+      ws.emitJson({ type: 'response.created', response: { id: 'resp_clean', object: 'response', status: 'in_progress', model: frame.model } });
+      ws.emitJson({ type: 'response.output_text.delta', delta: 'ok' });
+      ws.emitJson({ type: 'response.completed', response: { id: 'resp_clean', object: 'response', status: 'completed', model: frame.model, output: [] } });
+    });
+  });
+  const proxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-1', label: 'A1', email: 'a1@example.invalid', planType: 'plus', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-clean', accountId: 'ws-clean' }),
+      installationId: () => 'acct-pinned-uuid',
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket', userAgentMode: 'always', serviceTierMode: 'client' } } },
+    codex: { version: '0.175.0' },
+    WebSocketImpl: FakeWebSocket,
+  });
+
+  const diagEvents = [];
+  const req = request({
+    'user-agent': 'Codex Desktop/0.174.0-alpha.17 (Windows 10.0.26300; x86_64) unknown',
+    'x-codex-turn-metadata': rawEscaped,
+  });
+  req.log.diag = (v) => diagEvents.push(v);
+  await proxy.handle(req, new ResponseSink(), {
+    model: 'gpt-6.1-sol',
+    input: 'hi',
+    tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+    stream: false,
+  });
+
+  const wsHeaderMeta = sockets[0].headers['x-codex-turn-metadata'];
+  const wsFrameMeta = sockets[0].sent[0].client_metadata['x-codex-turn-metadata'];
+  assert.match(wsHeaderMeta, /^[\x20-\x7e]*$/);
+  assert.match(wsFrameMeta, /^[\x20-\x7e]*$/);
+  for (const raw of [wsHeaderMeta, wsFrameMeta]) {
+    const obj = JSON.parse(raw);
+    assert.equal(obj.installation_id, 'acct-pinned-uuid');
+    assert.equal('workspaces' in obj, false);
+    assert.equal('sandbox' in obj, false);
+    assert.equal('turn_trigger' in obj, false);
+    assert.equal(obj.agent_name, '/root/中文助手');
+  }
+  const clientDiag = diagEvents.find((e) => e.client)?.client;
+  assert.equal(clientDiag?.turnTrigger, 'composer', 'local diag still records real downstream turnTrigger');
+  proxy.closeSessions();
+});
+
+test('ProxiedWebSocket surfaces ERR_INVALID_CHAR cleanly via error event instead of crashing process', async (t) => {
+  const proxyServer = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxyServer.close());
+  const { port } = proxyServer.address();
+
+  const ws = new ProxiedWebSocket('ws://127.0.0.1:9/responses', {
+    proxyUrl: `http://127.0.0.1:${port}`,
+    headers: { 'x-codex-turn-metadata': '{"bad":"中文"}' },
+    connectTimeoutMs: 3000,
+  });
+  const errEvent = await new Promise((resolve) => {
+    ws.addEventListener('error', (ev) => resolve(ev), { once: true });
+  });
+  assert.equal(errEvent?.error?.code, 'ERR_INVALID_CHAR');
+  assert.equal(ws.readyState, ProxiedWebSocket.CLOSED);
+});
+
+test('AppServerClient defaults to official codex_cli_rs identity instead of codex_local_gateway', () => {
+  const client = new AppServerClient({
+    cmd: { command: 'codex', prefixArgs: [] },
+    codexHome: '/tmp/home',
+    cwd: '/tmp/ws',
+    label: 'test',
+  });
+  assert.equal(client.clientInfo.name, 'codex_cli_rs');
+  assert.equal(client.clientInfo.title, 'Codex CLI');
+  assert.notEqual(client.clientInfo.name, 'codex_local_gateway');
 });

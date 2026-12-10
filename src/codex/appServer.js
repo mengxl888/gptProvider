@@ -5,16 +5,18 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 
-const CLIENT_NAME = 'codex_local_gateway';
-const CLIENT_VERSION = '0.1.0';
+// 默认对齐官方 Codex CLI 身份，避免后台查询额度/刷新模型目录/刷新令牌时向上游暴露自定义网关名。
+const CLIENT_NAME = 'codex_cli_rs';
+const CLIENT_TITLE = 'Codex CLI';
+const CLIENT_VERSION = '0.175.0';
 const DEFAULT_TIMEOUT_MS = 60_000;
 const STDERR_TAIL_LINES = 40;
 
 export class AppServerClient extends EventEmitter {
-  // clientInfo 决定这个 app-server 对上游的身份（originator 和 User-Agent 都由它的 name、version 生成），默认是网关自己的名字。
+  // clientInfo 决定这个 app-server 对上游的身份（originator 和 User-Agent 都由它的 name、version 生成）。
   constructor({ cmd, codexHome, cwd, label, clientInfo = null, configOverrides = [], env = null }) {
     super();
-    this.clientInfo = clientInfo || { name: CLIENT_NAME, title: 'Codex Local Gateway', version: CLIENT_VERSION };
+    this.clientInfo = clientInfo || { name: CLIENT_NAME, title: CLIENT_TITLE, version: CLIENT_VERSION };
     this.configOverrides = [...configOverrides];
     this.env = env;
     this.cmd = cmd;
@@ -40,7 +42,12 @@ export class AppServerClient extends EventEmitter {
     const configArgs = this.configOverrides.flatMap((value) => ['-c', value]);
     const child = spawn(this.cmd.command, [...this.cmd.prefixArgs, ...configArgs, 'app-server'], {
       cwd: this.cwd,
-      env: { ...process.env, ...(this.env || {}), CODEX_HOME: this.codexHome },
+      env: {
+        ...process.env,
+        ...(this.clientInfo?.name ? { CODEX_INTERNAL_ORIGINATOR_OVERRIDE: this.clientInfo.name } : {}),
+        ...(this.env || {}),
+        CODEX_HOME: this.codexHome,
+      },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -167,13 +174,13 @@ export class AppServerClient extends EventEmitter {
       case 'applyPatchApproval':
         this.#write({
           id: msg.id,
-          result: { decision: { denied: { rejection: 'codex_local_gateway 不允许执行命令或修改文件' } } },
+          result: { decision: { denied: { rejection: '当前客户端不允许执行命令或修改文件' } } },
         });
         return;
       default:
         this.#write({
           id: msg.id,
-          error: { code: -32601, message: `codex_local_gateway 不支持 ${msg.method}` },
+          error: { code: -32601, message: `当前客户端不支持 ${msg.method}` },
         });
     }
   }
