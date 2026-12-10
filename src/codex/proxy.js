@@ -706,9 +706,24 @@ export class ProxiedWebSocket extends EventTarget {
       });
       res.on('end', () => {
         const bodyText = Buffer.concat(chunks).toString('utf8').trim();
+        let upstreamCode = null;
+        let upstreamMessage = null;
+        if (bodyText.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(bodyText);
+            const inner = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+            if (typeof inner?.code === 'string' && inner.code) upstreamCode = inner.code;
+            if (typeof inner?.message === 'string' && inner.message) upstreamMessage = inner.message;
+          } catch {}
+        }
         const err = Object.assign(
           new Error(`上游拒绝 WebSocket 握手（HTTP ${res.statusCode}${bodyText ? `：${bodyText.slice(0, 200)}` : ''}）`),
-          { upstreamStatus: res.statusCode, handshakeHeaders: res.headers },
+          {
+            upstreamStatus: res.statusCode,
+            upstreamCode,
+            upstreamMessage,
+            handshakeHeaders: res.headers,
+          },
         );
         try { res.socket?.destroy(); } catch {}
         this.#fail(err);

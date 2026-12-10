@@ -43,6 +43,8 @@ const PLAIN_COMPAT_STRIP_PARAMS = [
   'prompt_cache_retention', 'safety_identifier', 'moderation', 'multi_agent', 'user',
 ];
 const DEFAULT_PLAIN_INSTRUCTIONS = 'You are a helpful assistant.';
+// 对齐 codex-rs/core/src/client.rs build_responses_headers：默认裁剪工具回显与逐项归因，不改动消息或增量结构。
+const DEFAULT_CODEX_EXCLUDE = 'tools,usage.attribution';
 const REQUEST_HEADERS = [
   'openai-beta', 'idempotency-key', 'session_id', 'conversation_id', 'x-client-request-id',
   'session-id', 'thread-id', 'x-codex-turn-state', 'x-codex-beta-features',
@@ -276,6 +278,9 @@ export class CodexResponsesProxy {
       // 传输策略：websocket（默认，仅走官方持久 WebSocket v2，不回退 HTTP）、
       // auto（优先 WebSocket v2，首包前异常自动回退 HTTP SSE）、http（仅走 HTTP SSE）。
       const authState = { auth };
+      const accountInstallationId = this.accounts.installationId?.(account.id) || null;
+      const uaMode = this.store?.data?.settings?.userAgentMode || 'always';
+      const pinInstallationId = Boolean(accountInstallationId) && (uaMode === 'always' || userAgentRewritten);
       const rawTransport = this.store?.data?.settings?.responsesTransport;
       const transport = RESPONSES_TRANSPORTS.includes(rawTransport) ? rawTransport : DEFAULT_RESPONSES_TRANSPORT;
       const wsImpl = this.#wsImplFor(account);
@@ -293,6 +298,7 @@ export class CodexResponsesProxy {
             req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
             systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce: hasTurnId,
             sessionTurnState, diag, ms, abort, resetIdle, wsState, wsImpl,
+            installationId: accountInstallationId, pinInstallationId,
           });
           auth = authState.auth;
           tracker = wsState.tracker;
@@ -334,11 +340,15 @@ export class CodexResponsesProxy {
           // Cookie；否则从 default 切到 priority 后，旧的标准档粘性路由可能覆盖 Fast。
           const routingScope = this.#routingScope(account, payload.service_tier);
           const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, this.httpUrl);
-          const headers = this.#headers(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState);
+          const headers = this.#headers(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState, {
+            installationId: accountInstallationId,
+            pinInstallationId,
+          });
           diag.wire = {
             originator: headers.originator,
             version: clip(headers.version, 40),
             routingHint: clip(headers['x-codex-routing-hint'], 120),
+            ...(headers['x-codex-installation-id'] ? { installationId: true } : {}),
           };
           upstream = await this.#fetchFor(account, this.httpUrl, {
             method: 'POST',
@@ -365,7 +375,14 @@ export class CodexResponsesProxy {
           if (!fastCheck && upstream.status === 401 && !refreshedAuth) {
             refreshedAuth = true;
             await upstream.body?.cancel();
-            auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+            try {
+              auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+            } catch (refreshErr) {
+              if (refreshErr?.code === 'responses_auth_unavailable') {
+                this.accounts.markAuthInvalidated?.(account.id, refreshErr.message);
+              }
+              throw refreshErr;
+            }
             secrets.push(auth.accessToken);
             continue;
           }
@@ -380,6 +397,9 @@ export class CodexResponsesProxy {
         }
         if (!upstream.ok) {
           const error = upstreamError;
+          if (upstream.status === 401 && (refreshedAuth || error?.code === 'token_revoked')) {
+            this.accounts.markAuthInvalidated?.(account.id, error.message);
+          }
           const err = httpError(responseErrorStatus(error, upstream.status === 401 ? 503 : upstream.status),
             error.message,
             error.code || (upstream.status === 401 ? 'account_auth_failed' : 'upstream_error'));
@@ -641,6 +661,7 @@ export class CodexResponsesProxy {
     req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
     systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce,
     sessionTurnState, diag, ms, abort, resetIdle, wsState, wsImpl,
+    installationId = null, pinInstallationId = false,
   }) {
     const wsKey = !fastCheck && threadKey ? `${account.id}\0${account.proxy || 'direct'}\0${threadKey}\0${payload.service_tier || 'auto'}` : null;
     const routingScope = this.#routingScope(account, payload.service_tier);
@@ -656,11 +677,15 @@ export class CodexResponsesProxy {
       diag.attempts++;
       diag.requestMs ??= ms();
       const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, this.httpUrl);
-      const headers = this.#wsHeaders(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState);
+      const headers = this.#wsHeaders(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState, {
+        installationId,
+        pinInstallationId,
+      });
       diag.wire = {
         originator: headers.originator,
         version: clip(headers.version, 40),
         routingHint: clip(headers['x-codex-routing-hint'], 120),
+        installationId: Boolean(headers['x-codex-installation-id']),
       };
       diag.routing = { sent: routing.names, received: [], cfRay: null };
 
@@ -678,6 +703,27 @@ export class CodexResponsesProxy {
             account.proxy || null,
           );
         } catch (err) {
+          if (!abort.signal.aborted && !res.destroyed && err?.upstreamStatus === 401) {
+            if (!fastCheck && !refreshedAuth) {
+              refreshedAuth = true;
+              try {
+                authState.auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+              } catch (refreshErr) {
+                if (refreshErr?.code === 'responses_auth_unavailable') {
+                  this.accounts.markAuthInvalidated?.(account.id, refreshErr.message);
+                }
+                throw refreshErr;
+              }
+              secrets.push(authState.auth.accessToken);
+              continue;
+            }
+            const reason = err.upstreamMessage || err.message || '账号登录凭据已失效，请重新登录';
+            this.accounts.markAuthInvalidated?.(account.id, reason);
+            const authErr = httpError(503, reason, 'account_auth_failed');
+            authErr.upstreamStatus = 401;
+            if (err.upstreamCode) authErr.upstreamCode = err.upstreamCode;
+            throw authErr;
+          }
           if (!abort.signal.aborted && !res.destroyed) err.wsFallbackable = true;
           throw err;
         }
@@ -710,7 +756,10 @@ export class CodexResponsesProxy {
       let recycled = false;
       try {
         try {
-          entry.ws.send(JSON.stringify(wsCreateFrame(payload, clientHeaders, sessionTurnState)));
+          entry.ws.send(JSON.stringify(wsCreateFrame(payload, clientHeaders, sessionTurnState, {
+            installationId,
+            pinInstallationId,
+          })));
         } catch (sendErr) {
           throw Object.assign(new Error(`WebSocket 发送失败：${sendErr.message}`), { wsTransportError: true });
         }
@@ -821,9 +870,19 @@ export class CodexResponsesProxy {
           wsStream?.close();
           wsState.stream = null;
           wsState.tracker = null;
-          authState.auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+          try {
+            authState.auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+          } catch (refreshErr) {
+            if (refreshErr?.code === 'responses_auth_unavailable') {
+              this.accounts.markAuthInvalidated?.(account.id, refreshErr.message);
+            }
+            throw refreshErr;
+          }
           secrets.push(authState.auth.accessToken);
           continue;
+        }
+        if (err?.upstreamStatus === 401 && (refreshedAuth || err?.code === 'token_revoked')) {
+          this.accounts.markAuthInvalidated?.(account.id, err.message);
         }
         if (beforeOutput && !fastCheck && !req.accountRetry?.overloadInPlace && isOverloaded(err, err.status) && !retriedOverload) {
           retriedOverload = true;
@@ -873,7 +932,7 @@ export class CodexResponsesProxy {
     return failure;
   }
 
-  #headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null) {
+  #headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null, { installationId = null, pinInstallationId = false } = {}) {
     const { originator, version } = codexIdentityForUserAgent(userAgent);
     const headers = {
       'content-type': 'application/json',
@@ -893,6 +952,21 @@ export class CodexResponsesProxy {
     for (const name of REQUEST_HEADERS) {
       if (typeof clientHeaders[name] === 'string') headers[name] = clientHeaders[name];
     }
+    // 对齐 codex-rs/core/src/client.rs build_responses_headers（#62863 / #63219）：补齐官方默认裁剪头
+    if (!headers['x-codex-exclude']) {
+      headers['x-codex-exclude'] = DEFAULT_CODEX_EXCLUDE;
+    }
+    // 对齐 codex-rs/core/src/client.rs add_responses_installation_id（#65183）：
+    // 统一伪装或非 Codex 客户端请求时，一律绑定到该账号自己的持久化 installation_id，
+    // 并覆写透传的 x-codex-turn-metadata.installation_id，避免多台下游设备 ID 在同一账号下泄漏。
+    if (installationId) {
+      if (pinInstallationId || !headers['x-codex-installation-id']) {
+        headers['x-codex-installation-id'] = installationId;
+      }
+      if (pinInstallationId && headers['x-codex-turn-metadata']) {
+        headers['x-codex-turn-metadata'] = rewriteTurnMetadataInstallationId(headers['x-codex-turn-metadata'], installationId);
+      }
+    }
     // 对齐 codex-rs/codex-api/src/endpoint/responses.rs：有 thread-id 但未显式带 x-client-request-id 时默认复用 thread-id
     if (headers['thread-id'] && !headers['x-client-request-id']) {
       headers['x-client-request-id'] = headers['thread-id'];
@@ -900,8 +974,8 @@ export class CodexResponsesProxy {
     return headers;
   }
 
-  #wsHeaders(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null) {
-    const headers = this.#headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState);
+  #wsHeaders(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null, opts = {}) {
+    const headers = this.#headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState, opts);
     delete headers['content-type'];
     delete headers.accept;
     const beta = typeof headers['openai-beta'] === 'string' ? headers['openai-beta'].trim() : '';
@@ -911,8 +985,12 @@ export class CodexResponsesProxy {
   }
 
   // 给 Fast 对照测速用：和平时转发完全一样的请求头，不带路由 Cookie（测速用的是全新会话）。
-  upstreamHeaders(clientHeaders, auth, payload) {
-    return this.#headers(clientHeaders, auth, codexCliUserAgent(this.codex.version), payload, null);
+  upstreamHeaders(clientHeaders, auth, payload, { accountId = null, installationId = null } = {}) {
+    const resolvedInstallId = installationId || (accountId ? this.accounts.installationId?.(accountId) : null) || null;
+    return this.#headers(clientHeaders, auth, codexCliUserAgent(this.codex.version), payload, null, null, {
+      installationId: resolvedInstallId,
+      pinInstallationId: Boolean(resolvedInstallId),
+    });
   }
 
   #routingScope(account, serviceTier) {
@@ -998,11 +1076,29 @@ function routingFieldsFirst(payload) {
   return { model, stream, ...(serviceTier === undefined ? {} : { service_tier: serviceTier }), ...rest };
 }
 
+// 重写 x-codex-turn-metadata JSON 中的 installation_id，保持与当前账号一致；非 JSON 或无该字段时原样保留。
+function rewriteTurnMetadataInstallationId(raw, installationId) {
+  if (typeof raw !== 'string' || !installationId) return raw;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return raw;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return raw;
+    if (parsed.installation_id === installationId) return raw;
+    if ('installation_id' in parsed) {
+      return JSON.stringify({ ...parsed, installation_id: installationId });
+    }
+    return raw;
+  } catch {
+    return raw;
+  }
+}
+
 // 官方 WebSocket v2 帧格式（codex-rs/codex-api/src/common.rs ResponseCreateWsRequest + core/src/client.rs）：
 // 1. type 置顶，紧跟 model、stream、service_tier；
 // 2. 复用连接时不再重发每回合 HTTP 头，官方客户端把 Responses Lite、x-codex-turn-state、W3C Trace、
 //    请求起始时间戳以及会话标识一并投影到 client_metadata。
-function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null) {
+function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null, { installationId = null, pinInstallationId = false } = {}) {
   const { model, stream, service_tier: serviceTier, client_metadata: rawMeta, ...rest } = payload;
   const meta = {};
   if (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
@@ -1014,13 +1110,21 @@ function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null) {
   const fill = (key, value) => {
     if (meta[key] == null && typeof value === 'string' && value) meta[key] = value;
   };
-  fill('x-codex-installation-id', clientHeaders['x-codex-installation-id']);
+  if (installationId && pinInstallationId) {
+    meta['x-codex-installation-id'] = installationId;
+    if (meta.installation_id != null) meta.installation_id = installationId;
+  } else {
+    fill('x-codex-installation-id', clientHeaders['x-codex-installation-id'] || installationId);
+  }
   fill('session_id', clientHeaders['session-id'] || clientHeaders.session_id);
   fill('thread_id', clientHeaders['thread-id']);
   fill('x-codex-window-id', clientHeaders['x-codex-window-id']);
   fill('x-openai-subagent', clientHeaders['x-openai-subagent']);
   fill('x-codex-parent-thread-id', clientHeaders['x-codex-parent-thread-id']);
   fill('x-codex-turn-metadata', clientHeaders['x-codex-turn-metadata']);
+  if (installationId && pinInstallationId && typeof meta['x-codex-turn-metadata'] === 'string') {
+    meta['x-codex-turn-metadata'] = rewriteTurnMetadataInstallationId(meta['x-codex-turn-metadata'], installationId);
+  }
   if (String(clientHeaders['x-openai-internal-codex-responses-lite'] || '').trim().toLowerCase() === 'true') {
     meta.ws_request_header_x_openai_internal_codex_responses_lite = 'true';
   }
@@ -1179,6 +1283,9 @@ function openWebSocket(WebSocketImpl, url, headers, signal, timeoutMs, accessTok
       if (rawErr?.code) wrapped.code = rawErr.code;
       if (rawErr?.status) wrapped.status = rawErr.status;
       if (rawErr?.upstreamStatus) wrapped.upstreamStatus = rawErr.upstreamStatus;
+      if (rawErr?.upstreamCode) wrapped.upstreamCode = rawErr.upstreamCode;
+      if (rawErr?.upstreamMessage) wrapped.upstreamMessage = rawErr.upstreamMessage;
+      if (rawErr?.handshakeHeaders) wrapped.handshakeHeaders = rawErr.handshakeHeaders;
       fail(wrapped);
     };
     const onClose = (event) => {

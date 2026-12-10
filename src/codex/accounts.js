@@ -85,6 +85,7 @@ export class AccountManager {
     this.modelRefreshes = new Map();
     this.loggedWarnings = new Set();
     this.responsesAuthRefreshes = new Map();
+    this.installationIds = new Map();
     this.limitRefreshedAt = new Map();
     this.rateLimitResetRequests = new Map();
     this.rateLimitResetVersions = new Map();
@@ -832,6 +833,7 @@ export class AccountManager {
         client.close();
       }
       this.clients.delete(id);
+      this.installationIds.delete(id);
       this.clearCooldown(id);
       this.#clearSessionOwnerForAccount(id);
       this.keyBindings.clearAccount(id);
@@ -1153,6 +1155,61 @@ export class AccountManager {
     // app-server 自己发上游请求，UA 由它的 initialize 响应给出；网关不改写这条路径的 UA。
     options.req?.log?.upstreamRequest?.({ userAgent: client.initializeResult?.userAgent ?? null, userAgentRewritten: false });
     return { account, client };
+  }
+
+  // 读取或持久化该账号专属的 Codex installation_id（与官方 CODEX_HOME/installation_id 一致），
+  // 避免代理非 Codex 客户端时缺失该头，或透传多台下游机器的 installation_id 触发共享账号风控。
+  installationId(id) {
+    if (!id || !this.accountsDir) return null;
+    const cached = this.installationIds?.get(id);
+    if (cached) return cached;
+    try {
+      const { home } = this.paths(id);
+      const file = path.join(home, 'installation_id');
+      if (fs.existsSync(file)) {
+        const existing = fs.readFileSync(file, 'utf8').trim();
+        if (existing && existing.length <= 128) {
+          this.installationIds?.set(id, existing);
+          return existing;
+        }
+      }
+      fs.mkdirSync(home, { recursive: true });
+      const created = crypto.randomUUID();
+      try {
+        fs.writeFileSync(file, `${created}\n`, { flag: 'wx', mode: 0o600 });
+        this.installationIds?.set(id, created);
+        return created;
+      } catch (writeErr) {
+        if (writeErr?.code === 'EEXIST') {
+          const existing = fs.readFileSync(file, 'utf8').trim();
+          if (existing && existing.length <= 128) {
+            this.installationIds?.set(id, existing);
+            return existing;
+          }
+        }
+        return created;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  // 上游明确返回 401（例如 token_revoked）且令牌刷新后仍失效时，立即将账号标为已失效，
+  // 防止坏号继续留在可用池中反复被选中并连续报错。
+  markAuthInvalidated(id, message = null) {
+    if (!id || !this.store?.getAccount?.(id)) return null;
+    if (this.logins?.has(id)) return null;
+    this.clearCooldown?.(id);
+    this.#clearSessionOwnerForAccount?.(id);
+    const reason = message
+      ? `账号登录凭据已失效，请重新登录（${String(message).slice(0, 300)}）`
+      : '账号登录凭据已失效（401），请重新登录';
+    return this.store.upsertAccount({
+      id,
+      status: 'expired',
+      error: reason,
+      lastCheckedAt: new Date().toISOString(),
+    });
   }
 
   // 只向调用方返回本次请求需要的短期令牌；刷新仍由 Codex 的 AuthManager 处理。

@@ -336,3 +336,188 @@ test('AccountManager applies exponential backoff cooldown on consecutive 503 ove
   assert.equal(timeoutInfo.reason, 'transport_error');
   assert.equal(timeoutInfo.until - now, 15_000);
 });
+
+test('AccountManager.installationId reads existing CODEX_HOME/installation_id or creates a persistent UUID, and responsesProxy pins it + default x-codex-exclude', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'install-id-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  store.data.accounts = [
+    { id: 'acc-existing', label: 'Existing', email: 'a@example.invalid', planType: 'pro', status: 'ready', enabled: true, weight: 1 },
+    { id: 'acc-new', label: 'New', email: 'b@example.invalid', planType: 'pro', status: 'ready', enabled: true, weight: 1 },
+  ];
+  const m = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: new Set() });
+  t.after(() => m.shutdown());
+
+  // 1. Existing installation_id written by official codex is preserved verbatim
+  const existingHome = m.paths('acc-existing').home;
+  fs.mkdirSync(existingHome, { recursive: true });
+  fs.writeFileSync(path.join(existingHome, 'installation_id'), '11111111-2222-4333-8444-555555555555\n');
+  assert.equal(m.installationId('acc-existing'), '11111111-2222-4333-8444-555555555555');
+
+  // 2. Missing installation_id is generated once and persisted across calls
+  const generated = m.installationId('acc-new');
+  assert.match(generated, /^[0-9a-f-]{36}$/i);
+  assert.equal(fs.readFileSync(path.join(m.paths('acc-new').home, 'installation_id'), 'utf8').trim(), generated);
+  assert.equal(m.installationId('acc-new'), generated);
+
+  // 3. Always-rewrite mode overrides foreign downstream installation_id in headers, WS client_metadata, and x-codex-turn-metadata, and fills default x-codex-exclude
+  const { FakeWebSocket, sockets } = createMockWebSocketClass((ws, frame) => {
+    queueMicrotask(() => {
+      ws.emitJson({ type: 'response.created', response: { id: 'resp_inst', object: 'response', status: 'in_progress', model: frame.model } });
+      ws.emitJson({ type: 'response.output_text.delta', delta: 'ok' });
+      ws.emitJson({
+        type: 'response.completed',
+        response: { id: 'resp_inst', object: 'response', status: 'completed', model: frame.model, output: [] },
+      });
+    });
+  });
+  const account = store.getAccount('acc-existing');
+  const proxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => account,
+      responsesAuth: async () => ({ accessToken: 'tok-inst', accountId: 'ws-inst' }),
+      installationId: (id) => m.installationId(id),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket', userAgentMode: 'always', serviceTierMode: 'client' } } },
+    codex: { version: '0.175.0' },
+    WebSocketImpl: FakeWebSocket,
+  });
+
+  const req = request({
+    'user-agent': 'Codex Desktop/0.174.0-alpha.17 (Windows 10.0.26300; x86_64) unknown',
+    'x-codex-installation-id': 'foreign-client-uuid-9999',
+    'x-codex-turn-metadata': JSON.stringify({ installation_id: 'foreign-client-uuid-9999', thread_id: 'thr_1' }),
+  });
+  const res = new ResponseSink();
+  await proxy.handle(req, res, {
+    model: 'gpt-6.1-sol',
+    input: 'hi',
+    tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+    client_metadata: { 'x-codex-installation-id': 'foreign-body-uuid-8888' },
+    stream: false,
+  });
+
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].headers['x-codex-installation-id'], '11111111-2222-4333-8444-555555555555');
+  assert.equal(sockets[0].headers['x-codex-exclude'], 'tools,usage.attribution');
+  assert.equal(JSON.parse(sockets[0].headers['x-codex-turn-metadata']).installation_id, '11111111-2222-4333-8444-555555555555');
+  assert.equal(JSON.parse(sockets[0].headers['x-codex-turn-metadata']).thread_id, 'thr_1');
+  assert.equal(sockets[0].sent[0].client_metadata['x-codex-installation-id'], '11111111-2222-4333-8444-555555555555');
+  assert.equal(JSON.parse(sockets[0].sent[0].client_metadata['x-codex-turn-metadata']).installation_id, '11111111-2222-4333-8444-555555555555');
+  proxy.closeSessions();
+});
+
+test('WebSocket handshake HTTP 401 refreshes token once and marks account expired if still revoked (token_revoked)', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-401-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  store.data.accounts = [
+    { id: 'acc-revoked', label: 'Revoked', email: 'revoked@example.invalid', planType: 'plus', status: 'ready', enabled: true, weight: 1 },
+    { id: 'acc-refresh', label: 'Refresh', email: 'refresh@example.invalid', planType: 'plus', status: 'ready', enabled: true, weight: 1 },
+  ];
+  const m = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: new Set() });
+  t.after(() => m.shutdown());
+
+  // Case A: First handshake gets 401 -> refreshes token -> second handshake succeeds
+  let attemptA = 0;
+  class RefreshableWs extends EventTarget {
+    static OPEN = 1;
+    constructor(url, options = {}) {
+      super();
+      this.headers = options.headers || {};
+      this.readyState = 0;
+      const cur = ++attemptA;
+      queueMicrotask(() => {
+        if (cur === 1) {
+          this.readyState = 3;
+          const err = Object.assign(new Error('上游拒绝 WebSocket 握手（HTTP 401）'), { upstreamStatus: 401, upstreamCode: 'token_expired', upstreamMessage: 'expired' });
+          this.dispatchEvent(Object.assign(new Event('error'), { error: err, message: err.message }));
+        } else {
+          this.readyState = 1;
+          this.dispatchEvent(new Event('open'));
+        }
+      });
+    }
+    send(data) {
+      const frame = JSON.parse(String(data));
+      queueMicrotask(() => {
+        this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'response.created', response: { id: 'resp_refreshed', object: 'response', status: 'in_progress', model: frame.model } }) }));
+        this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'response.output_text.delta', delta: 'recovered' }) }));
+        this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'response.completed', response: { id: 'resp_refreshed', object: 'response', status: 'completed', model: frame.model, output: [] } }) }));
+      });
+    }
+    close() { this.readyState = 3; }
+  }
+
+  const refreshCalls = [];
+  const proxyA = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => store.getAccount('acc-refresh'),
+      responsesAuth: async (id, opts) => {
+        refreshCalls.push({ id, rejected: opts?.rejectedToken || null });
+        return { accessToken: opts?.rejectedToken ? 'fresh-tok' : 'stale-tok', accountId: 'ws-1' };
+      },
+      markAuthInvalidated: (id, msg) => m.markAuthInvalidated(id, msg),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket', serviceTierMode: 'client' } } },
+    codex: { version: '0.175.0' },
+    WebSocketImpl: RefreshableWs,
+  });
+
+  const resA = new ResponseSink();
+  await proxyA.handle(request(), resA, {
+    model: 'gpt-6.1-sol',
+    input: 'hi',
+    tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+    stream: false,
+  });
+  assert.equal(resA.statusCode, 200);
+  assert.equal(attemptA, 2);
+  assert.equal(refreshCalls.length, 2);
+  assert.equal(refreshCalls[1].rejected, 'stale-tok');
+  assert.equal(store.getAccount('acc-refresh').status, 'ready', 'successful refresh keeps account ready');
+
+  // Case B: Persistent 401 token_revoked even after refresh -> fails with 503 account_auth_failed AND marks account expired
+  let attemptB = 0;
+  class RevokedWs extends EventTarget {
+    static OPEN = 1;
+    constructor() {
+      super();
+      this.readyState = 0;
+      attemptB++;
+      queueMicrotask(() => {
+        this.readyState = 3;
+        const err = Object.assign(
+          new Error('上游拒绝 WebSocket 握手（HTTP 401）'),
+          { upstreamStatus: 401, upstreamCode: 'token_revoked', upstreamMessage: 'Encountered invalidated oauth token for user, failing request' },
+        );
+        this.dispatchEvent(Object.assign(new Event('error'), { error: err, message: err.message }));
+      });
+    }
+    close() { this.readyState = 3; }
+  }
+
+  const proxyB = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => store.getAccount('acc-revoked'),
+      responsesAuth: async (id, opts) => ({ accessToken: opts?.rejectedToken ? 'still-revoked' : 'revoked-1', accountId: 'ws-2' }),
+      markAuthInvalidated: (id, msg) => m.markAuthInvalidated(id, msg),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket', serviceTierMode: 'client' } } },
+    codex: { version: '0.175.0' },
+    WebSocketImpl: RevokedWs,
+  });
+
+  await assert.rejects(
+    proxyB.handle(request(), new ResponseSink(), {
+      model: 'gpt-6.1-sol',
+      input: 'hi',
+      tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+      stream: false,
+    }),
+    (err) => err.status === 503 && err.code === 'account_auth_failed' && err.upstreamCode === 'token_revoked' && !err.wsFallbackable,
+  );
+  assert.equal(attemptB, 2);
+  assert.equal(store.getAccount('acc-revoked').status, 'expired', 'revoked account is immediately marked expired so pool stops hitting it');
+  assert.match(store.getAccount('acc-revoked').error, /Encountered invalidated oauth token/);
+});

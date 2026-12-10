@@ -224,7 +224,12 @@ export class FastBenchmark {
       include: [],
       prompt_cache_key: session,
     };
-    const headers = this.proxy.upstreamHeaders({ 'session-id': session, 'thread-id': session, 'x-client-request-id': session }, auth, payload);
+    const headers = this.proxy.upstreamHeaders(
+      { 'session-id': session, 'thread-id': session, 'x-client-request-id': session },
+      auth,
+      payload,
+      { accountId: account.id },
+    );
     return { payload, headers };
   }
 }
