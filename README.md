@@ -290,7 +290,7 @@ Docker 部署时，`ALLOWED_HOSTS`、`MAX_REQUEST_BODY_MB`、`GITHUB_PROXY`、`N
 - **剩余次数与有效期**：以官方 `availableCount` 为准，明细可能只返回一部分。只返回次数时显示「暂未提供到期明细」；没有返回次数时显示未知，不当作零。未设置到期时间的明细会单独标明。
 - **结果**：成功或已兑换时重新读取额度；没有符合条件的额度窗口、没有可用次数时显示官方返回的结果。兑换结果已确认但查询失败时会提示继续查询，避免误当成兑换失败。
 - **网络中断**：同一次兑换会保存并复用幂等标识，按钮变为「重试确认上次重置」。刷新页面或重启网关后仍可继续确认该次操作，结果未明时不能换一个标识重复兑换。
-- **兼容性**：项目使用的 Codex 0.165.0 已支持，无需开启实验功能；更旧版本未返回信息或不支持兑换时，页面会提示先升级 Codex。账号是否拥有重置次数取决于官方权益。
+- **兼容性**：从 Codex 0.165.0 起已确认支持，无需开启实验功能；更旧版本未返回信息或不支持兑换时，页面会提示先升级 Codex。账号是否拥有重置次数取决于官方权益。
 
 ### 多账号调用策略
 
@@ -397,7 +397,7 @@ Chat Completions 不支持 `tools` / function calling（会返回 400，需要�
 **客户端工具调用**：请求带有 `function`、`custom`、`namespace` 等客户端工具，或 `function_call` / `function_call_output`、`custom_tool_call` / `custom_tool_call_output` 等历史项时，自动改用原生 Responses 转发（账号按[调用策略](#多账号调用策略)选择）。工具定义、调用 ID、工具结果和加密推理项保留原始结构，工具在客户端执行；Codex CLI 可直接使用「Codex 账号」渠道的 Key。
 
 - `input` 含 `additional_tools` 项，或客户端明确发送 `x-openai-internal-codex-responses-lite: true` 时，也走原生转发。客户端提供的 Lite 头会原样透传，缺失时不会自动添加。
-- 原生转发的 User-Agent 按设置页「User-Agent 改写」处理，改写后的值是网关里安装的 Codex 自己会发的 UA，形如 `codex_cli_rs/0.170.0 (Debian 12.0.0; x86_64) unknown`：版本号取「运行信息」里的 Codex 版本，在后台升级 Codex 后自动跟着变；系统部分取 codex app-server 报告的真实值（还没启动过 app-server 时按本机信息推算）。设置页会显示当前实际的值。
+- 原生转发的 User-Agent 按设置页「User-Agent 改写」处理，改写后的值是网关里安装的 Codex 自己会发的 UA，形如 `codex_cli_rs/0.177.3 (Debian 12.0.0; x86_64) unknown`：版本号取「运行信息」里的 Codex 版本，在后台升级 Codex 后自动跟着变；系统部分取 codex app-server 报告的真实值（还没启动过 app-server 时按本机信息推算）。设置页会显示当前实际的值。
   - **统一改写**（默认）：不管客户端发来什么 UA，都改成上面的值。
   - **只改写异常 UA**：只有官方 Codex 客户端的 UA 原样保留，其余一律改写。官方 UA 必须以 `codex_cli_rs`、`codex_exec`、`codex-tui`、`codex_vscode`、`codex_atlas`、`codex_chatgpt_desktop` 或 `Codex Desktop` 开头并紧跟 `/版本号`，区分大小写；只是包含 codex 字样或自称 codex 的第三方客户端不算。
   - 管理接口：`PUT /admin/api/settings {"userAgentMode": "always" | "non_codex"}`，改了立即生效。
