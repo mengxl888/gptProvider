@@ -18,6 +18,6 @@
     "release:tag": "node scripts/tag-release.js"
   },
   "dependencies": {
-    "@openai/codex": "^0.165.0"
+    "@openai/codex": "^0.177.3"
   }
 }

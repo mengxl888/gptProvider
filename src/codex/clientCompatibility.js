@@ -4,10 +4,10 @@ import os from 'node:os';
 // 改写后的 UA 就是网关里安装的这个 Codex 自己会发的 UA：codex_cli_rs/<安装的版本> (<系统> <系统版本>; <架构>) <终端>，
 // 格式同 codex-rs/login/src/auth/default_client.rs get_codex_user_agent。版本取自 CodexRuntime（后台升级 Codex 后跟着变）；
 // 系统部分优先用 app-server 在 initialize 响应里报告的真实值，还没启动过 app-server 时按本机信息推算。
-const FALLBACK_CODEX_VERSION = '0.170.0';
+const FALLBACK_CODEX_VERSION = '0.177.3';
 let observedPlatform = null;
 
-// app-server 的 UA 形如 codex_local_gateway/0.170.0 (Debian 12.0.0; x86_64) unknown (codex_local_gateway; 0.1.0)，取中间的系统和终端部分。
+// app-server 的 UA 形如 codex_local_gateway/0.177.3 (Debian 12.0.0; x86_64) unknown (codex_local_gateway; 0.1.0)，取中间的系统和终端部分。
 export function observeAppServerUserAgent(userAgent) {
   const match = /^[^/]+\/\S+ \(([^()]+)\) (\S+)/.exec(String(userAgent || ''));
   if (match) observedPlatform = `(${match[1]}) ${match[2]}`;
