@@ -2162,7 +2162,14 @@ function cooldownChip(a, now = Date.now()) {
   if (!isAccountCooling(a, now)) return '';
   const leftSec = Math.max(1, Math.ceil((a.coolingUntil - now) / 1000));
   const reason = COOLDOWN_REASON[a.cooldownReason] || '异常冷却';
-  return `<span class="chip warn" style="flex:none" title="${esc(`${reason}，约 ${leftSec} 秒后自动恢复（请求成功或修改代理后立即解除）`)}">${esc(reason)} · ${leftSec}s</span>`;
+  const modelTag = a.cooldownModel ? `(${a.cooldownModel})` : '';
+  const detail = [
+    `${reason}${modelTag}${a.cooldownShield ? ' · 保护中' : ''}`,
+    `约 ${leftSec} 秒后自动恢复`,
+    a.cooldownShield ? '冷却保护期间不再重复撞击上游' : '',
+    a.cooldownModel ? '仅影响该模型，其他模型可正常使用' : '',
+  ].filter(Boolean).join('；');
+  return `<span class="chip warn" style="flex:none" title="${esc(detail)}">${esc(`${reason}${modelTag}`)} · ${leftSec}s</span>`;
 }
 
 function proxyCheckNote(check) {
@@ -3987,6 +3994,7 @@ function logDiagnostics(r) {
       `结果 <span class="mono">${esc(u.end || '—')}</span>`, `尝试 ${esc(u.attempts)} 次`, `事件 ${fmtNum(u.events)} 个`,
       `${esc(fmtBytes(u.bytes || 0))}`, u.drainWaits && `等客户端读取 ${esc(u.drainWaits)} 次 / ${esc(fmtMs(u.drainMs))}`,
       u.requestId && `x-request-id <span class="mono">${esc(u.requestId)}</span>`,
+      u.retryAfter && `retry-after <span class="mono">${esc(u.retryAfter)}</span>`,
     ])}</div>${u.wire ? `<div class="small">${joinDot([
       u.wire.originator && `originator <span class="mono">${esc(u.wire.originator)}</span>`,
       u.wire.version && `version <span class="mono">${esc(u.wire.version)}</span>`,
@@ -4016,6 +4024,9 @@ function logDiagnostics(r) {
         : '已向上游请求 Fast，但终态回报其他档位。上游未提供原因。'}</div>`
       : fastSent && (!hasTierStages || !tier.actual) ? ' <span class="chip warn">Fast 未确认</span><div class="small muted">已向上游请求 Fast，但日志没有可确认的终态档位。</div>'
       : stripped ? ' <span class="chip warn">Fast 被网关关闭</span><div class="small muted">客户端要了 Fast，但设置里「Codex 速度档位」是「关闭 Fast」，网关没有请求 Fast。</div>' : ''}`]);
+  }
+  if (d.coolingShield) {
+    rows.push(['冷却保护', `<span class="chip warn">已拦截</span> <span class="small">所有可用账号均处于上游冷却保护${d.coolingShield.model ? `（模型 <span class="mono">${esc(d.coolingShield.model)}</span>）` : ''}，避免重复撞击上游；约 ${esc(d.coolingShield.retryAfter)} 秒后恢复</span>`]);
   }
   if (d.failedAttempts?.length) rows.push(['失败尝试的时间线', `<pre>${esc(JSON.stringify(d.failedAttempts, null, 2))}</pre>`]);
   if (d.connection) {

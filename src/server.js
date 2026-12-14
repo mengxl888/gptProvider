@@ -344,8 +344,11 @@ function sendError(res, err) {
     res.shouldKeepAlive = false;
     res.setHeader('connection', 'close');
   }
-  // 账号都到了每分钟上限：告诉客户端多久后窗口腾出位置
-  if (err.code === 'account_busy' && Number.isInteger(err.retryAfter)) res.setHeader('retry-after', String(err.retryAfter));
+  // 账号每分钟限额、冷却保护或上游返回 Retry-After 时透传给客户端，避免下游无脑高频重试
+  if (err.retryAfter != null && !res.getHeader('retry-after')) {
+    const retryText = String(err.retryAfter).trim();
+    if (retryText && /^[\x20-\x7e]+$/.test(retryText)) res.setHeader('retry-after', retryText);
+  }
   sendJson(res, status, {
     error: {
       message: err.message,

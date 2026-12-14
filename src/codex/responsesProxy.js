@@ -20,7 +20,10 @@ const RESPONSES_WS_URL = RESPONSES_URL.replace(/^http/, 'ws');
 // 官方客户端 WebSocket 握手带的协议版本（codex-rs/core/src/client.rs RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE）
 const WEBSOCKET_BETA = 'responses_websockets=2026-02-06';
 const WS_CONNECT_TIMEOUT_MS = 15_000;
-const WS_IDLE_TTL_MS = 5 * 60_000;
+// 空闲 WS v2 连接保留 15 分钟（覆盖人工阅读/编辑代码造成的 5–15 分钟对话间隔，避免第二轮被迫冷握手撞上过载限流），
+// 并在空闲期间每 45 秒发送一次 RFC 6455 Ping 保活，防止代理/NAT/Cloudflare 提前断开半开 TCP 隧道。
+export const WS_IDLE_TTL_MS = 15 * 60_000;
+export const WS_IDLE_PING_MS = 45_000;
 const WS_POOL_MAX = 64;
 const TURN_STATE_TTL_MS = 6 * 3600_000;
 const TURN_STATE_MAX = 500;
@@ -230,7 +233,7 @@ export class CodexResponsesProxy {
       res.setHeader('x-gptprovider-ignored-parameters', ignoredParams.join(', '));
       res.setHeader('access-control-expose-headers', 'x-gptprovider-ignored-parameters');
     }
-    const account = await this.accounts.reserveAccount({ accountId: fastCheckAccount, limitExempt: !fastCheck && limitExempt, affinityKey: affinityKey(body, clientHeaders), retry: req.accountRetry, req, res });
+    const account = await this.accounts.reserveAccount({ accountId: fastCheckAccount, limitExempt: !fastCheck && limitExempt, affinityKey: affinityKey(body, clientHeaders), model: payload.model, retry: req.accountRetry, req, res });
     req.log?.account(account);
 
     // 时间都从收到请求头算起（没有日志条目时从这里算起）
@@ -418,6 +421,9 @@ export class CodexResponsesProxy {
           }
           if (!upstream.ok) {
             upstreamError = await readResponseError(upstream, { secrets });
+            if (upstreamError.headers['retry-after']) {
+              diag.retryAfter = clip(String(upstreamError.headers['retry-after']).trim(), 40);
+            }
             if (allowPriorityAutoStandard && payload.service_tier === 'priority' && isOverloaded(upstreamError, upstream.status)) {
               this.#markPriorityDowngraded(account.id, payload.model, 'overloaded');
             }
@@ -445,9 +451,12 @@ export class CodexResponsesProxy {
           if (error.type) err.type = error.type;
           if (error.param !== undefined) err.param = error.param;
           err.details = error.details;
+          if (error.headers['retry-after']) {
+            err.retryAfter = error.headers['retry-after'];
+            diag.retryAfter = clip(String(error.headers['retry-after']).trim(), 40);
+          }
           if (req.accountRetry?.overloadInPlace && isOverloaded(error, upstream.status)) {
             err.upstreamOverloaded = true;
-            err.retryAfter = error.headers['retry-after'];
           }
           for (const [name, value] of Object.entries(error.headers)) res.setHeader(name, value);
           throw err;
@@ -484,7 +493,7 @@ export class CodexResponsesProxy {
           const observedResponseId = tracker.response?.id || tracker.initial?.id;
           if (observedResponseId) req.log?.responseId?.(observedResponseId);
           const failure = tracker.failure;
-          if (failure && !tracker.failureAfterOutput) failure.retryAfter = upstream.headers.get('retry-after');
+          if (failure && !tracker.failureAfterOutput) failure.retryAfter ||= upstream.headers.get('retry-after');
           if (tracker.output && diag.firstOutputMs == null) {
             diag.firstOutputMs = ms();
             req.log?.firstToken?.();
@@ -554,7 +563,7 @@ export class CodexResponsesProxy {
         const failure = failedError(response.error, tracker.failedRetryAfter);
         // 非流式还没写出任何内容，按普通错误抛出，交给 failover.js 换账号或改用 API 上游
         if (!body.stream) {
-          failure.retryAfter ??= upstream?.headers?.get('retry-after') ?? null;
+          failure.retryAfter ||= upstream?.headers?.get('retry-after') ?? null;
           throw failure;
         }
         req.log?.fail(failure);
@@ -590,6 +599,10 @@ export class CodexResponsesProxy {
       const observedFailure = err?.code === 'invalid_upstream_response'
         ? null
         : tracker?.failure && stream?.committed ? tracker.failure : null;
+      const retryAfterVal = err?.retryAfter ?? observedFailure?.retryAfter ?? tracker?.failure?.retryAfter ?? null;
+      if (retryAfterVal != null && String(retryAfterVal).trim()) {
+        diag.retryAfter = clip(String(retryAfterVal).trim(), 40);
+      }
       diag.end = observedFailure ? `error:${clip(observedFailure.code || observedFailure.status || observedFailure.name, 60)}`
         : res.destroyed ? 'client_closed'
         : abort.signal.aborted && !err.status ? 'idle_timeout'
@@ -638,6 +651,9 @@ export class CodexResponsesProxy {
           failureCode: tracker.failure?.code || null,
           lastEventMs: tracker.lastEventAt ? tracker.lastEventAt - startedAt : null,
         });
+        if (!diag.retryAfter && tracker.failure?.retryAfter != null && String(tracker.failure.retryAfter).trim()) {
+          diag.retryAfter = clip(String(tracker.failure.retryAfter).trim(), 40);
+        }
       }
       req.log?.diag?.({ upstream: diag });
     }
@@ -769,7 +785,23 @@ export class CodexResponsesProxy {
             if (err.upstreamCode) authErr.upstreamCode = err.upstreamCode;
             throw authErr;
           }
-          if (!abort.signal.aborted && !res.destroyed) err.wsFallbackable = true;
+          if (!abort.signal.aborted && !res.destroyed) {
+            const rawRa = err?.handshakeHeaders?.['retry-after'];
+            const ra = Array.isArray(rawRa) ? rawRa[0] : rawRa;
+            if (ra != null && String(ra).trim()) {
+              err.retryAfter = String(ra).trim();
+              diag.retryAfter = clip(err.retryAfter, 40);
+            }
+            if (err?.upstreamStatus === 503 || err?.upstreamStatus === 429) {
+              diag.status = err.upstreamStatus;
+              err.status ||= err.upstreamStatus;
+              err.code ||= err.upstreamCode || (err.upstreamStatus === 429 ? 'rate_limit_exceeded' : 'server_is_overloaded');
+              if (err.upstreamStatus === 503 && allowPriorityAutoStandard && activePayload.service_tier === 'priority') {
+                this.#markPriorityDowngraded(account.id, activePayload.model, 'overloaded');
+              }
+            }
+            err.wsFallbackable = true;
+          }
           throw err;
         }
       }
@@ -939,6 +971,9 @@ export class CodexResponsesProxy {
         }
         if (err?.upstreamStatus === 401 && (refreshedAuth || err?.code === 'token_revoked')) {
           this.accounts.markAuthInvalidated?.(account.id, err.message);
+        }
+        if (err?.retryAfter != null && String(err.retryAfter).trim()) {
+          diag.retryAfter = clip(String(err.retryAfter).trim(), 40);
         }
         if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && isOverloaded(err, err.status)) {
           this.#markPriorityDowngraded(account.id, activePayload.model, 'overloaded');
@@ -1303,12 +1338,13 @@ function formatSseFrame(eventType, rawJson) {
 
 // 按 (账号, 线程, 速度档位) 复用空闲的 WebSocket v2 连接，对应官方客户端的 ModelClientSession。
 // 同一条连接同时只服务一个回合；并发请求另开独立连接，互不串帧。
-class WsSessionEntry {
+export class WsSessionEntry {
   constructor(ws, accessToken) {
     this.ws = ws;
     this.accessToken = accessToken;
     this.open = true;
     this.idleTimer = null;
+    this.pingTimer = null;
     this.onIdleClose = null;
   }
 
@@ -1328,6 +1364,10 @@ class WsSessionEntry {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
     if (this.onIdleClose) {
       this.ws.removeEventListener('close', this.onIdleClose);
       this.ws.removeEventListener('error', this.onIdleClose);
@@ -1336,8 +1376,15 @@ class WsSessionEntry {
   }
 }
 
-class WsSessionPool {
+export class WsSessionPool {
   #idle = new Map();
+  #idleTtlMs;
+  #pingIntervalMs;
+
+  constructor({ idleTtlMs = WS_IDLE_TTL_MS, pingIntervalMs = WS_IDLE_PING_MS } = {}) {
+    this.#idleTtlMs = idleTtlMs;
+    this.#pingIntervalMs = pingIntervalMs;
+  }
 
   checkout(key, accessToken) {
     if (!key) return null;
@@ -1375,8 +1422,22 @@ class WsSessionPool {
     entry.onIdleClose = evict;
     entry.ws.addEventListener('close', evict, { once: true });
     entry.ws.addEventListener('error', evict, { once: true });
-    entry.idleTimer = setTimeout(evict, WS_IDLE_TTL_MS);
+    entry.idleTimer = setTimeout(evict, this.#idleTtlMs);
     entry.idleTimer.unref?.();
+    if (this.#pingIntervalMs > 0 && typeof entry.ws.ping === 'function') {
+      entry.pingTimer = setInterval(() => {
+        if (!entry.isOpen()) {
+          evict();
+          return;
+        }
+        try {
+          if (entry.ws.ping() === false) evict();
+        } catch {
+          evict();
+        }
+      }, this.#pingIntervalMs);
+      entry.pingTimer.unref?.();
+    }
     this.#idle.set(key, entry);
   }
 
@@ -1650,7 +1711,8 @@ class ResponsesTracker {
           err.upstreamStatus = rawStatus;
           err.details = { upstreamStatus: rawStatus, ...(reqId ? { requestId: reqId } : {}) };
         }
-        if (errHdrs['retry-after']) err.retryAfter = errHdrs['retry-after'];
+        const rawRetryAfter = errHdrs['retry-after'] ?? extractRetryAfterField(error) ?? extractRetryAfterField(event);
+        if (rawRetryAfter != null) err.retryAfter = rawRetryAfter;
         const safeErrHdrs = {};
         for (const name of RESPONSE_HEADERS) {
           if (errHdrs[name] != null) safeErrHdrs[name] = errHdrs[name];
@@ -1674,7 +1736,8 @@ class ResponsesTracker {
         if (this.output) this.failureAfterOutput = true;
         const failHdrs = { ...topHdrs, ...extractJsonHeaders(event.response?.error?.headers) };
         this.#recordEventHeaders(failHdrs);
-        if (failHdrs['retry-after']) this.failedRetryAfter = failHdrs['retry-after'];
+        const rawFailRa = failHdrs['retry-after'] ?? extractRetryAfterField(event.response?.error) ?? extractRetryAfterField(event);
+        if (rawFailRa != null) this.failedRetryAfter = rawFailRa;
       }
       if (!event.response || typeof event.response.id !== 'string'
         || (event.response.status != null && event.response.status !== status)
@@ -1735,6 +1798,17 @@ function failedError(error, retryAfter = null) {
   const err = httpError(responseErrorStatus(error), error?.message || 'Codex Responses 请求失败', error?.code || 'upstream_error');
   if (retryAfter) err.retryAfter = retryAfter;
   return err;
+}
+
+function extractRetryAfterField(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (obj.retry_after != null && String(obj.retry_after).trim()) return String(obj.retry_after).trim();
+  if (obj.retry_after_seconds != null && Number.isFinite(Number(obj.retry_after_seconds))) return String(obj.retry_after_seconds);
+  if (obj.retry_after_ms != null && Number.isFinite(Number(obj.retry_after_ms))) {
+    const sec = Number(obj.retry_after_ms) / 1000;
+    if (sec >= 0) return String(sec);
+  }
+  return null;
 }
 
 // 对齐 codex-rs/codex-api/src/responses_headers.rs json_headers_to_http_headers

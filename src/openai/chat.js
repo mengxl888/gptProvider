@@ -26,9 +26,11 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
   const { accounts, store, images } = ctx;
   req.log?.request({ model: body.model, stream: body.stream });
   validate(body);
+  const requestedModel = (isImageModel(body.model) ? null : body.model) || store?.data?.settings?.defaultModel || null;
   const { account, client } = await accounts.pickClient({
     needsImage: isImageModel(body.model),
     affinityKey: affinityKey(body, req.headers),
+    model: requestedModel,
     retry: req.accountRetry,
     req,
     res,

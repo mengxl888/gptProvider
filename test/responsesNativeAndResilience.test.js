@@ -1,18 +1,33 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Writable } from 'node:stream';
 import test from 'node:test';
 
-import { AccountManager } from '../src/codex/accounts.js';
+import { AccountManager, MAX_UPSTREAM_RETRY_AFTER_MS, parseRetryAfterMs } from '../src/codex/accounts.js';
 import { AppServerClient } from '../src/codex/appServer.js';
 import { ProxiedWebSocket } from '../src/codex/proxy.js';
-import { CodexResponsesProxy, canUseNativeResponses, sanitizeTurnMetadata, toAsciiJsonString } from '../src/codex/responsesProxy.js';
+import {
+  CodexResponsesProxy,
+  WS_IDLE_PING_MS,
+  WS_IDLE_TTL_MS,
+  WsSessionEntry,
+  WsSessionPool,
+  canUseNativeResponses,
+  sanitizeTurnMetadata,
+  toAsciiJsonString,
+} from '../src/codex/responsesProxy.js';
 import { runTurn } from '../src/codex/turn.js';
+import { runWithFailover } from '../src/failover.js';
 import { handleResponses } from '../src/openai/responses.js';
+import { PoolRouter } from '../src/poolRouter.js';
+import { RequestLog } from '../src/requestLog.js';
 import { Store } from '../src/store.js';
 
 class ResponseSink extends Writable {
@@ -826,4 +841,375 @@ test('priority 503 overload in client mode drops service_tier on retry and keeps
   assert.equal(forcedSockets.sockets[1].sent[0].service_tier, 'priority');
   proxy.closeSessions();
   forcedProxy.closeSessions();
+});
+
+test('WS v2 pool uses 15-min idle TTL, sends periodic RFC 6455 Ping keepalives, and ProxiedWebSocket.ping writes opcode 0x09', async (t) => {
+  assert.equal(WS_IDLE_TTL_MS, 15 * 60_000);
+  assert.equal(WS_IDLE_PING_MS, 45_000);
+
+  // 1. WsSessionPool sends periodic pings while idle and clears pingTimer immediately on checkout/close
+  let pingCalls = 0;
+  const fakeWs = Object.assign(new EventTarget(), {
+    readyState: 1,
+    ping() { pingCalls++; return true; },
+    close() { this.readyState = 3; },
+  });
+  const pool = new WsSessionPool({ idleTtlMs: 5000, pingIntervalMs: 15 });
+  t.after(() => pool.closeAll());
+  const entry = new WsSessionEntry(fakeWs, 'tok-1');
+  pool.checkin('k1', entry);
+  await new Promise((r) => setTimeout(r, 55));
+  assert.ok(pingCalls >= 2, `expected at least 2 idle pings, got ${pingCalls}`);
+  const checkedOut = pool.checkout('k1', 'tok-1');
+  assert.equal(checkedOut, entry);
+  assert.equal(entry.pingTimer, null);
+  assert.equal(entry.idleTimer, null);
+  const pingsAfterCheckout = pingCalls;
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(pingCalls, pingsAfterCheckout, 'ping timer stops after checkout');
+
+  // If ping() returns false, entry is evicted and closed automatically
+  const deadWs = Object.assign(new EventTarget(), {
+    readyState: 1,
+    closed: false,
+    ping() { return false; },
+    close() { this.closed = true; this.readyState = 3; },
+  });
+  pool.checkin('k-dead', new WsSessionEntry(deadWs, 'tok-1'));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(deadWs.closed, true);
+  assert.equal(pool.checkout('k-dead', 'tok-1'), null);
+
+  // 2. Real ProxiedWebSocket.ping() over an HTTP CONNECT tunnel writes masked RFC 6455 Ping (0x09) and ignores server Pong (0x0a)
+  const receivedOpcodes = [];
+  const wsServer = http.createServer();
+  const serverSockets = new Set();
+  wsServer.on('upgrade', (req, socket) => {
+    serverSockets.add(socket);
+    socket.on('close', () => serverSockets.delete(socket));
+    const accept = crypto.createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.on('data', (chunk) => {
+      if (chunk.length < 2) return;
+      const opcode = chunk[0] & 0x0f;
+      receivedOpcodes.push(opcode);
+      if (opcode === 0x09) {
+        // Reply with unmasked server Pong frame (opcode 0x0a, empty payload)
+        socket.write(Buffer.from([0x8a, 0x00]));
+      }
+    });
+  });
+  await new Promise((resolve) => wsServer.listen(0, '127.0.0.1', resolve));
+  const wsPort = wsServer.address().port;
+
+  const proxyServer = http.createServer((_req, res) => { res.writeHead(405); res.end(); });
+  proxyServer.on('connection', (s) => {
+    serverSockets.add(s);
+    s.on('close', () => serverSockets.delete(s));
+  });
+  proxyServer.on('connect', (req, clientSock, head) => {
+    serverSockets.add(clientSock);
+    clientSock.on('close', () => serverSockets.delete(clientSock));
+    clientSock.on('error', () => {});
+    const [host, portStr] = req.url.split(':');
+    const up = net.connect({ host, port: Number(portStr) }, () => {
+      serverSockets.add(up);
+      up.on('close', () => serverSockets.delete(up));
+      up.on('error', () => {});
+      clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) up.write(head);
+      up.pipe(clientSock);
+      clientSock.pipe(up);
+    });
+  });
+  await new Promise((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+  const proxyPort = proxyServer.address().port;
+  t.after(async () => {
+    for (const s of serverSockets) s.destroy();
+    await new Promise((r) => proxyServer.close(r));
+    await new Promise((r) => wsServer.close(r));
+  });
+
+  const ws = new ProxiedWebSocket(`ws://127.0.0.1:${wsPort}/backend-api/codex/responses`, {
+    proxyUrl: `http://127.0.0.1:${proxyPort}`,
+    headers: {},
+    connectTimeoutMs: 5000,
+  });
+  let unexpectedErrors = 0;
+  let unexpectedMessages = 0;
+  ws.addEventListener('error', () => { unexpectedErrors++; });
+  ws.addEventListener('message', () => { unexpectedMessages++; });
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', (e) => reject(e.error || new Error('open failed')), { once: true });
+  });
+  assert.equal(ws.ping('hb'), true);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(receivedOpcodes.includes(0x09), 'server received RFC 6455 Ping frame');
+  assert.equal(unexpectedErrors, 0);
+  assert.equal(unexpectedMessages, 0);
+  ws.close();
+  assert.equal(ws.ping('after-close'), false);
+});
+
+test('AccountManager honors retry-after up to 600s, isolates per-model overload cooldown, and activates Cooling Shield', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shield-cooldown-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  store.data.accounts = [
+    { id: 'pro1', label: 'Pro 1', email: 'pro1@example.invalid', planType: 'pro', status: 'ready', enabled: true, weight: 1 },
+    { id: 'pro2', label: 'Pro 2', email: 'pro2@example.invalid', planType: 'pro', status: 'ready', enabled: true, weight: 1 },
+  ];
+  store.data.activeAccountId = 'pro1';
+  store.data.settings.accountStrategy = 'api_key';
+  const m = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: new Set() });
+  t.after(() => m.shutdown());
+
+  let now = Math.floor(Date.now() / 1000) * 1000;
+
+  // parseRetryAfterMs supports numeric seconds, HTTP-date, and 600s cap
+  assert.equal(parseRetryAfterMs('340', now), 340_000);
+  assert.equal(parseRetryAfterMs('900', now), MAX_UPSTREAM_RETRY_AFTER_MS);
+  assert.equal(parseRetryAfterMs(new Date(now + 240_000).toUTCString(), now), 240_000);
+  assert.equal(parseRetryAfterMs('0', now), null);
+
+  // 1. pro1 hits 503 server_is_overloaded on gpt-6.3-astra with Retry-After: 340s
+  m.observeAttempt({ id: 'pro1', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '340', model: 'gpt-6.3-astra' }, now);
+  const astraInfo = m.cooldownInfo('pro1', now, 'gpt-6.3-astra');
+  assert.equal(astraInfo.reason, 'overloaded');
+  assert.equal(astraInfo.model, 'gpt-6.3-astra');
+  assert.equal(astraInfo.until - now, 340_000);
+  assert.equal(astraInfo.shield, true);
+
+  // Per-model isolation: gpt-6.2-sol on pro1 is NOT cooled or shielded!
+  assert.equal(m.isCooling('pro1', now, 'gpt-6.3-astra'), true);
+  assert.equal(m.isCooling('pro1', now, 'gpt-6.2-sol'), false);
+  assert.equal(m.isCoolingShielded('pro1', now, 'gpt-6.3-astra'), true);
+  assert.equal(m.isCoolingShielded('pro1', now, 'gpt-6.2-sol'), false);
+  // Admin list() without model surfaces cooldownModel & cooldownShield
+  const listed = m.list().find((a) => a.id === 'pro1');
+  assert.equal(listed.cooldownReason, 'overloaded');
+  assert.equal(listed.cooldownModel, 'gpt-6.3-astra');
+  assert.equal(listed.cooldownShield, true);
+
+  // With pro2 still healthy, gpt-6.3-astra routes to pro2 cleanly
+  assert.equal(m.pickAccount({ model: 'gpt-6.3-astra', now }).id, 'pro2');
+
+  // 2. pro2 hits 503 with Retry-After: 120s on gpt-6.3-astra -> ALL accounts shielded for gpt-6.3-astra!
+  m.observeAttempt({ id: 'pro2', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '120', model: 'gpt-6.3-astra' }, now);
+  assert.throws(
+    () => m.pickAccount({ model: 'gpt-6.3-astra', now }),
+    (err) => err.status === 503 && err.code === 'server_is_overloaded' && err.coolingShield === true && err.retryAfter === 120,
+  );
+
+  // Meanwhile gpt-6.2-sol STILL works on both accounts!
+  assert.ok(['pro1', 'pro2'].includes(m.pickAccount({ model: 'gpt-6.2-sol', now }).id));
+
+  // Success on gpt-6.2-sol must NOT clear gpt-6.3-astra's active shield
+  m.observeAttempt({ id: 'pro1', ok: true, status: 200, model: 'gpt-6.2-sol' }, now);
+  assert.equal(m.isCoolingShielded('pro1', now, 'gpt-6.3-astra'), true);
+
+  // 3. Advance 121s: pro2's shield expires -> gpt-6.3-astra immediately resumes on pro2
+  now += 121_000;
+  assert.equal(m.pickAccount({ model: 'gpt-6.3-astra', now }).id, 'pro2');
+  m.observeAttempt({ id: 'pro2', ok: true, status: 200, model: 'gpt-6.3-astra' }, now);
+  assert.equal(m.isCooling('pro2', now, 'gpt-6.3-astra'), false);
+
+  // 4. Two consecutive 503s WITHOUT retry-after activate Cooling Shield on hit #2 (30s)
+  store.data.accounts = [store.data.accounts[0]];
+  m.clearCooldown('pro1');
+  m.observeAttempt({ id: 'pro1', ok: false, status: 503, code: 'server_is_overloaded', model: 'gpt-6.3-astra' }, now);
+  assert.equal(m.isCoolingShielded('pro1', now, 'gpt-6.3-astra'), false, 'single 503 without retry-after allows probe');
+  assert.equal(m.pickAccount({ model: 'gpt-6.3-astra', now }).id, 'pro1');
+  m.observeAttempt({ id: 'pro1', ok: false, status: 503, code: 'server_is_overloaded', model: 'gpt-6.3-astra' }, now + 5_000);
+  assert.equal(m.isCoolingShielded('pro1', now + 5_000, 'gpt-6.3-astra'), true, '2nd consecutive 503 activates Cooling Shield');
+  assert.throws(
+    () => m.pickAccount({ model: 'gpt-6.3-astra', now: now + 10_000 }),
+    (err) => err.status === 503 && err.coolingShield === true && err.retryAfter === 25,
+  );
+  // After 30s expires, probing resumes cleanly
+  assert.equal(m.pickAccount({ model: 'gpt-6.3-astra', now: now + 36_000 }).id, 'pro1');
+});
+
+test('Cooling Shield triggers immediate backup-model / API-upstream fallback in runWithFailover and PoolRouter with zero OpenAI hits', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shield-failover-'));
+  const db = new DatabaseSync(':memory:');
+  t.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  const store = new Store(dir);
+  store.data.accounts = [
+    { id: 'pro1', label: 'Pro 1', email: 'pro1@example.invalid', planType: 'pro', status: 'ready', enabled: true, weight: 1 },
+  ];
+  store.data.activeAccountId = 'pro1';
+  store.data.settings.modelFallback = true;
+  store.data.settings.fallbackModels = ['gpt-6.2-sol'];
+  store.data.settings.upstreamFallback = true;
+  store.data.settings.accountRetry = true;
+
+  const manager = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: new Set() });
+  t.after(() => manager.shutdown());
+  const now = Date.now();
+  manager.observeAttempt({ id: 'pro1', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '300', model: 'gpt-6.3-astra' }, now);
+
+  // 1. runWithFailover: shielded gpt-6.3-astra automatically falls back to unshielded backup model gpt-6.2-sol without touching OpenAI for gpt-6.3-astra
+  const attempted = [];
+  const res1 = { headersSent: false, destroyed: false, getHeaderNames: () => [], removeHeader() {} };
+  const req1 = { log: new RequestLog(db).begin({ endpoint: 'responses', source: 'api' }) };
+  const out1 = await runWithFailover({
+    req: req1,
+    res: res1,
+    accounts: manager,
+    settings: store.data.settings,
+    upstreams: [{ id: 'u1', enabled: true }],
+    backupModels: () => ['gpt-6.2-sol'],
+    retryOverloadInPlace: true,
+    handle: async (overrideModel) => {
+      const targetModel = overrideModel || 'gpt-6.3-astra';
+      const acc = manager.pickAccount({ model: targetModel, retry: req1.accountRetry });
+      attempted.push(`${acc.id}:${targetModel}`);
+      return `ok:${targetModel}`;
+    },
+    upstream: async () => 'ok:upstream',
+  });
+  assert.equal(out1, 'ok:gpt-6.2-sol');
+  assert.deepEqual(attempted, ['pro1:gpt-6.2-sol'], 'gpt-6.3-astra never sent upstream while shielded');
+
+  // 2. When no backup model is configured, runWithFailover immediately routes to API upstream with zero OpenAI hits
+  let upstreamCalled = 0;
+  const attempted2 = [];
+  const res2 = { headersSent: false, destroyed: false, getHeaderNames: () => [], removeHeader() {} };
+  const req2 = { log: new RequestLog(db).begin({ endpoint: 'responses', source: 'api' }) };
+  const out2 = await runWithFailover({
+    req: req2,
+    res: res2,
+    accounts: manager,
+    settings: { ...store.data.settings, modelFallback: false },
+    upstreams: [{ id: 'u1', enabled: true }],
+    backupModels: () => [],
+    retryOverloadInPlace: true,
+    handle: async () => {
+      const acc = manager.pickAccount({ model: 'gpt-6.3-astra', retry: req2.accountRetry });
+      attempted2.push(acc.id);
+      return 'ok:account';
+    },
+    upstream: async (err) => {
+      upstreamCalled++;
+      assert.equal(err.coolingShield, true);
+      assert.ok(err.retryAfter >= 290);
+      return 'ok:upstream';
+    },
+  });
+  assert.equal(out2, 'ok:upstream');
+  assert.deepEqual(attempted2, []);
+  assert.equal(upstreamCalled, 1);
+
+  // 3. PoolRouter: skips shielded account when no upstream exists and throws 503 coolingShield with 0 handleAccount calls
+  store.data.settings.routingMode = 'accounts_first';
+  store.data.settings.modelFallback = false;
+  const poolRouter = new PoolRouter({
+    store,
+    accounts: manager,
+    upstreams: { routingCandidates: () => [] },
+    now: () => now,
+  });
+  let accountCalls = 0;
+  const res3 = { headersSent: false, destroyed: false, getHeaderNames: () => [], removeHeader() {} };
+  const req3 = { headers: {}, log: new RequestLog(db).begin({ endpoint: 'responses', source: 'api' }) };
+  await assert.rejects(
+    poolRouter.run({
+      req: req3,
+      res: res3,
+      body: { model: 'gpt-6.3-astra', input: 'hi' },
+      endpoint: 'responses',
+      handleAccount: async () => { accountCalls++; return 'should-not-run'; },
+      handleUpstream: async () => 'none',
+    }),
+    (err) => err.status === 503 && err.code === 'server_is_overloaded' && err.coolingShield === true && err.retryAfter === 300,
+  );
+  assert.equal(accountCalls, 0);
+});
+
+test('CodexResponsesProxy records diag.retryAfter on WS error frames, HTTP 503 responses, and WS handshake rejections', async () => {
+  // 1. WebSocket JSON error frame with headers['retry-after']
+  const { FakeWebSocket } = createMockWebSocketClass((ws) => {
+    queueMicrotask(() => {
+      ws.emitJson({
+        type: 'error',
+        status: 503,
+        headers: { 'retry-after': '342', 'x-request-id': 'req_ws_ov' },
+        error: { code: 'server_is_overloaded', message: 'Our servers are currently overloaded.' },
+      });
+    });
+  });
+  const wsProxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-1', label: 'P1', email: 'p1@example.invalid', planType: 'pro', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-1', accountId: 'ws-1' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.3-astra', responsesTransport: 'websocket', serviceTierMode: 'client' } } },
+    codex: { version: '0.177.3' },
+    WebSocketImpl: FakeWebSocket,
+  });
+  const reqWs = request({ 'thread-id': 'thr-ra-ws' });
+  await assert.rejects(
+    wsProxy.handle(reqWs, new ResponseSink(), { model: 'gpt-6.3-astra', input: 'hi', tools: [{ type: 'function', name: 'p', parameters: {} }], stream: false }),
+    (err) => err.status === 503 && err.code === 'server_is_overloaded' && err.retryAfter === '342',
+  );
+  const wsUpstreamDiag = reqWs.diagEvents.findLast((e) => e.upstream)?.upstream;
+  assert.equal(wsUpstreamDiag.retryAfter, '342');
+  wsProxy.closeSessions();
+
+  // 2. HTTP 503 response with Retry-After header records diag.retryAfter and err.retryAfter even when accountRetry is off
+  const httpProxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-2', label: 'P2', email: 'p2@example.invalid', planType: 'pro', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-2', accountId: 'ws-2' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.3-astra', responsesTransport: 'http', serviceTierMode: 'client' } } },
+    codex: { version: '0.177.3' },
+    fetchImpl: async () => new Response(JSON.stringify({ error: { code: 'server_is_overloaded', message: 'Overloaded' } }), {
+      status: 503,
+      headers: { 'content-type': 'application/json', 'retry-after': '365', 'x-request-id': 'req_http_ov' },
+    }),
+  });
+  const reqHttp = request({ 'thread-id': 'thr-ra-http' });
+  await assert.rejects(
+    httpProxy.handle(reqHttp, new ResponseSink(), { model: 'gpt-6.3-astra', input: 'hi', tools: [{ type: 'function', name: 'p', parameters: {} }], stream: false }),
+    (err) => err.status === 503 && err.code === 'server_is_overloaded' && err.retryAfter === '365',
+  );
+  const httpUpstreamDiag = reqHttp.diagEvents.findLast((e) => e.upstream)?.upstream;
+  assert.equal(httpUpstreamDiag.retryAfter, '365');
+
+  // 3. WebSocket HTTP 503 handshake rejection preserves status, code, retryAfter, and diag.retryAfter
+  class Handshake503Ws extends EventTarget {
+    constructor() {
+      super();
+      queueMicrotask(() => {
+        const rawErr = Object.assign(new Error('上游拒绝 WebSocket 握手（HTTP 503）'), {
+          upstreamStatus: 503,
+          upstreamCode: 'server_is_overloaded',
+          handshakeHeaders: { 'retry-after': '315' },
+        });
+        this.dispatchEvent(Object.assign(new Event('error'), { error: rawErr, message: rawErr.message }));
+      });
+    }
+    close() {}
+  }
+  const hsProxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-3', label: 'P3', email: 'p3@example.invalid', planType: 'pro', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-3', accountId: 'ws-3' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.3-astra', responsesTransport: 'websocket', serviceTierMode: 'client' } } },
+    codex: { version: '0.177.3' },
+    WebSocketImpl: Handshake503Ws,
+  });
+  const reqHs = request({ 'thread-id': 'thr-ra-hs' });
+  await assert.rejects(
+    hsProxy.handle(reqHs, new ResponseSink(), { model: 'gpt-6.3-astra', input: 'hi', tools: [{ type: 'function', name: 'p', parameters: {} }], stream: false }),
+    (err) => err.status === 503 && err.code === 'server_is_overloaded' && err.retryAfter === '315',
+  );
+  const hsUpstreamDiag = reqHs.diagEvents.findLast((e) => e.upstream)?.upstream;
+  assert.equal(hsUpstreamDiag.retryAfter, '315');
+  assert.equal(hsUpstreamDiag.status, 503);
 });

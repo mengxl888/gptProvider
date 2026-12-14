@@ -658,7 +658,7 @@ class LogEntry {
   failedAttempt(err) {
     const status = err?.status || 500;
     const message = String(err?.message || err);
-    this.log.attempt({ id: this.row.account_id, label: this.row.account_email, ok: false, status, code: err?.code ?? null, message, retryAfter: err?.retryAfter ?? null });
+    this.log.attempt({ id: this.row.account_id, label: this.row.account_email, ok: false, status, code: err?.code ?? null, message, retryAfter: err?.retryAfter ?? null, model: this.row.model ?? null });
     const now = Date.now();
     const startedAt = this.attemptStartedAt ?? this.row.ts;
     this.log.settleUsage({ id: this.row.account_id, ok: false, status,
@@ -722,7 +722,7 @@ class LogEntry {
       aborted: r.status === 'aborted', row: { ...r, ts: this.attemptStartedAt ?? r.ts },
       attemptId: `${r.id}:${this.attempts.length}` });
     if (r.status !== 'aborted') {
-      this.log.attempt({ id: r.account_id, label: r.account_email, ok: r.status === 'success', status: r.http_status, code: r.error_code, message: r.error_message, retryAfter: this.lastRetryAfter ?? null });
+      this.log.attempt({ id: r.account_id, label: r.account_email, ok: r.status === 'success', status: r.http_status, code: r.error_code, message: r.error_message, retryAfter: this.lastRetryAfter ?? null, model: r.model ?? null });
     }
     if (Object.keys(this.diagnostics).length) r.detail = serializeDetail(this.diagnostics);
     // 中断的请求同时打一行到标准输出，方便用 docker logs 收集

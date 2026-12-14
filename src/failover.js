@@ -86,7 +86,7 @@ export async function runWithFailover({ req, res, handle, accounts, settings, up
     try {
       return await handle(model);
     } catch (err) {
-      const overloaded = retry.current && isOverloadError(err) && retryable(err, res);
+      const overloaded = (retry.current || err?.coolingShield) && isOverloadError(err) && retryable(err, res);
       const ms = model == null ? sameAccountRetryDelay(retry, err, res, sameAccountRetries) : null;
       if (ms != null) {
         sameAccountRetries++;
@@ -129,7 +129,7 @@ export async function runWithFailover({ req, res, handle, accounts, settings, up
 
 export function sameAccountRetryDelay(retry, err, res, retries) {
   if (!retry.overloadInPlace || !retry.current || retries >= MAX_SAME_ACCOUNT_RETRIES
-    || !isOverloadError(err) || !retryable(err, res)) return null;
+    || err?.coolingShield || !isOverloadError(err) || !retryable(err, res)) return null;
   return overloadRetryDelay({ get: () => err.retryAfter ?? null });
 }
 

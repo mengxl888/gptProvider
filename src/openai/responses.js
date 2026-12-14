@@ -61,10 +61,12 @@ export async function handleResponses(req, res, body, ctx) {
     });
   }
   const requestAffinity = affinityKey(body, req.headers) || previousEntry?.thread?.affinityKey || null;
+  const requestedModel = (imageMode ? null : body.model) || store?.data?.settings?.defaultModel || null;
   const { account, client } = await accounts.pickClient({
     needsImage: imageGeneration,
     limitExempt,
     affinityKey: requestAffinity,
+    model: requestedModel,
     retry: req.accountRetry,
     req,
     res,

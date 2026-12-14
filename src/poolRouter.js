@@ -78,7 +78,7 @@ export class PoolRouter {
 
   // room(node) 说节点还有没有限额余量（只有账号有并发、每分钟次数限额）：满了的账号先让给其他节点，都满了才照常选。
   // apiKeyId 在账号调用策略为「按 Key 分配」时决定选哪个账号。
-  select(nodes, { mode, key = null, apiKeyId = null, room = () => true } = {}) {
+  select(nodes, { mode, key = null, apiKeyId = null, model = null, room = () => true } = {}) {
     if (!nodes.length) return null;
     const settings = this.store.data.settings;
     const open = nodes.filter(room);
@@ -101,7 +101,7 @@ export class PoolRouter {
         const accounts = nodes.filter((node) => node.type === 'account');
         const eligibleAccount = (id) => eligible.find((node) => node.type === 'account' && node.id === id);
         const record = this.accounts.pickForKey(accounts.map((node) => node.record), apiKeyId,
-          { hasRoom: (id) => Boolean(eligibleAccount(id)) });
+          { hasRoom: (id) => Boolean(eligibleAccount(id)), model, now: this.now() });
         const node = record && eligibleAccount(record.id);
         if (node) return node;
       }
@@ -148,10 +148,11 @@ export class PoolRouter {
     }
     const tried = new Set();
     const key = affinityKey(body, req.headers);
+    const requestModel = body.model || this.store.data.settings.defaultModel || DEFAULT_MODEL;
     // 受信任 Key 的子 Agent 请求不占账号并发，选节点时也按同样的口径判断账号满没满；处于异常冷却的账号也优先让给健康节点。
     const limitExempt = endpoint === 'responses' && subagentLimitExempt(req, body);
     const room = (node) => node.type !== 'account'
-      || (!this.accounts.accountBlocked?.(node.id, { limitExempt }) && !this.accounts.isCooling?.(node.id));
+      || (!this.accounts.accountBlocked?.(node.id, { limitExempt }) && !this.accounts.isCooling?.(node.id, this.now(), requestModel));
     const previousResponseId = endpoint === 'responses' ? body.previous_response_id : null;
     if (previousResponseId != null && (typeof previousResponseId !== 'string' || !previousResponseId || previousResponseId.length > 512)) {
       throw httpError(400, 'previous_response_id 必须是有效响应 ID', 'invalid_previous_response_id');
@@ -176,7 +177,7 @@ export class PoolRouter {
         if (res.destroyed) throw Object.assign(new Error('客户端已断开'), { status: 499, aborted: true });
         const available = this.candidates({ body, endpoint }).filter((node) => !tried.has(`${node.type}:${node.id}`));
         const target = owner ? available.find((node) => node.type === owner.type && node.id === owner.id)
-          : this.select(available, { mode, key, apiKeyId: req.apiKeyId ?? null, room });
+          : this.select(available, { mode, key, apiKeyId: req.apiKeyId ?? null, model: requestModel, room });
         if (!target) {
           if (owner) throw httpError(503, 'previous_response_id 所属节点当前不可用，续聊不能改用其他节点；请稍后重试或回传完整对话历史', 'response_owner_unavailable');
           if (lastError) throw lastError;
@@ -196,6 +197,14 @@ export class PoolRouter {
           attempts++;
           retry.current = null;
           try {
+            if (target.type === 'account' && !owner) {
+              const activeModel = model || requestModel;
+              const shieldErr = this.accounts.coolingShieldError?.([target.record], activeModel, this.now());
+              if (shieldErr) {
+                req.log?.diag?.({ coolingShield: { retryAfter: shieldErr.retryAfter, model: activeModel, code: shieldErr.code } });
+                throw shieldErr;
+              }
+            }
             return target.type === 'account' ? await handleAccount(target, model) : await handleUpstream(target);
           } catch (err) {
             lastError = err;
@@ -220,7 +229,7 @@ export class PoolRouter {
             if (!providerQuota && !retryable(err, res)) throw err;
             // Validation before account allocation is independent of the node;
             // do not send malformed requests to more accounts or paid APIs.
-            if (target.type === 'account' && !retry.current) throw err;
+            if (target.type === 'account' && !retry.current && !err.coolingShield) throw err;
             const otherAccount = retry.overloadInPlace
               && available.some((node) => node.type === 'account' && node.id !== target.id);
             if (target.type === 'account' && !otherAccount && isOverloadError(err) && attempts < MAX_POOL_ATTEMPTS) {

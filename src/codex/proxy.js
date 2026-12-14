@@ -763,6 +763,19 @@ export class ProxiedWebSocket extends EventTarget {
     this.#writeFrame(isText ? 0x01 : 0x02, payload);
   }
 
+  ping(data = '') {
+    if (this.readyState !== ProxiedWebSocket.OPEN || !this.#socket) return false;
+    const payload = Buffer.isBuffer(data)
+      ? data.subarray(0, 125)
+      : Buffer.from(String(data || ''), 'utf8').subarray(0, 125);
+    try {
+      this.#writeFrame(0x09, payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   close(code = 1000, reason = '') {
     if (this.readyState === ProxiedWebSocket.CLOSED || this.readyState === ProxiedWebSocket.CLOSING) return;
     if (this.readyState === ProxiedWebSocket.CONNECTING) {

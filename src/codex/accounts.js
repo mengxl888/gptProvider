@@ -61,12 +61,44 @@ const MAX_ACCOUNT_EXPORT_BYTES = 2 * 1024 * 1024;
 export const SESSION_OWNER_TTL_MS = 30 * 60_000;
 const MAX_SESSION_OWNERS = 2000;
 const COOLDOWN_MEMORY_MS = 5 * 60_000;
+// 遵循上游返回的 Retry-After（OpenAI 近期 503 server_is_overloaded 常下发 300–370 秒），上限 10 分钟。
+export const MAX_UPSTREAM_RETRY_AFTER_MS = 600_000;
+const COOLING_SHIELD_MIN_RETRY_AFTER_MS = 2_000;
+const MAX_MODEL_COOLDOWNS = 2000;
+const OVERLOAD_ERROR_CODES = new Set(['server_is_overloaded', 'server_overloaded', 'serverOverloaded', 'policy_capacity_unavailable']);
 const CLIENT_ERROR_CODES = new Set([
   'invalid_json', 'request_body_too_large', 'request_aborted', 'insufficient_quota',
   'content_policy_violation', 'image_generation_rejected', 'invalid_parameter',
   'unsupported_parameter', 'invalid_request', 'invalid_model', 'account_busy',
   'account_disabled', 'account_quota_exhausted', 'account_not_ready', 'no_retry_account',
 ]);
+
+function normalizeModelKey(model) {
+  if (typeof model !== 'string') return null;
+  const trimmed = model.trim().toLowerCase();
+  return trimmed || null;
+}
+
+export function parseRetryAfterMs(raw, now = Date.now()) {
+  if (raw == null) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.min(MAX_UPSTREAM_RETRY_AFTER_MS, Math.ceil(raw * 1000)) : null;
+  }
+  const text = String(raw).trim();
+  if (!text) return null;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const sec = Number(text);
+    return Number.isFinite(sec) && sec > 0 ? Math.min(MAX_UPSTREAM_RETRY_AFTER_MS, Math.ceil(sec * 1000)) : null;
+  }
+  if (/^[A-Za-z]/.test(text)) {
+    const ts = Date.parse(text);
+    if (Number.isFinite(ts)) {
+      const ms = Math.ceil(ts - now);
+      return ms > 0 ? Math.min(MAX_UPSTREAM_RETRY_AFTER_MS, ms) : null;
+    }
+  }
+  return null;
+}
 
 export class AccountManager {
   constructor({ store, dataDir, cmd, featureNames, codexVersion = null, fetchImpl = fetch }) {
@@ -92,6 +124,7 @@ export class AccountManager {
     this.rateLimitResetVersions = new Map();
     this.accountChanges = new Set();
     this.cooldowns = new Map();
+    this.modelCooldowns = new Map();
     this.sessionOwners = new Map();
     this.picker = new AccountPicker();
     this.keyBindings = new KeyBindings(store);
@@ -168,6 +201,8 @@ export class AccountManager {
         quotaPaused: a.status === 'ready' && a.enabled !== false && this.#pauseExhausted() && limitExhausted(a),
         coolingUntil: cooling ? cooling.until : null,
         cooldownReason: cooling ? cooling.reason : null,
+        cooldownModel: cooling?.model ?? null,
+        cooldownShield: Boolean(cooling?.shield),
         login: this.logins.get(a.id) || null,
         loginResult: this.loginResults.get(a.id) || null,
         running: this.clients.has(a.id),
@@ -884,33 +919,124 @@ export class AccountManager {
     this.refreshStatus(id).catch(() => {});
   }
 
-  cooldownInfo(id, now = Date.now()) {
-    const entry = this.cooldowns.get(id);
+  #activeCooldownEntry(map, key, now) {
+    const entry = map.get(key);
     if (!entry) return null;
     if (entry.until <= now) {
       // 保留最近 5 分钟的连续失败计数用于指数退避（否则冷却一结束就被删掉，下次失败永远从 failures=1 重新开始）；
       // 超过记忆窗口或单次请求成功后立即清空。
-      if (entry.until <= now - COOLDOWN_MEMORY_MS) this.cooldowns.delete(id);
+      if (entry.until <= now - COOLDOWN_MEMORY_MS) map.delete(key);
       return null;
     }
     return entry;
   }
 
-  isCooling(id, now = Date.now()) {
-    return Boolean(this.cooldownInfo(id, now));
+  #mergeCooldownEntries(acct, mod) {
+    if (acct && mod) {
+      const primary = mod.until >= acct.until ? mod : acct;
+      return {
+        ...primary,
+        until: Math.max(acct.until, mod.until),
+        shield: Boolean(acct.shield || mod.shield),
+      };
+    }
+    return acct || mod || null;
+  }
+
+  #longestModelCooldown(id, now) {
+    const prefix = `${id}\0`;
+    let best = null;
+    for (const key of [...this.modelCooldowns.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      const entry = this.#activeCooldownEntry(this.modelCooldowns, key, now);
+      if (entry && (!best || entry.until > best.until)) best = entry;
+    }
+    return best;
+  }
+
+  // 查询账号的活跃冷却信息：
+  // - 传入 model 时：返回账号级冷却与该 (账号, 模型) 过载冷却的合并结果（不影响同一账号上的其他模型）；
+  // - 未传 model 时（例如后台列表展示）：返回账号级冷却或该账号当前最长的单模型过载冷却。
+  cooldownInfo(id, now = Date.now(), model = null) {
+    const acct = this.#activeCooldownEntry(this.cooldowns, id, now);
+    const modelKey = normalizeModelKey(model);
+    if (modelKey) {
+      const mod = this.#activeCooldownEntry(this.modelCooldowns, `${id}\0${modelKey}`, now);
+      return this.#mergeCooldownEntries(acct, mod);
+    }
+    const mod = this.#longestModelCooldown(id, now);
+    return this.#mergeCooldownEntries(acct, mod);
+  }
+
+  #routingCooldown(id, now = Date.now(), model = null) {
+    const acct = this.#activeCooldownEntry(this.cooldowns, id, now);
+    const modelKey = normalizeModelKey(model);
+    if (!modelKey) return acct;
+    const mod = this.#activeCooldownEntry(this.modelCooldowns, `${id}\0${modelKey}`, now);
+    return this.#mergeCooldownEntries(acct, mod);
+  }
+
+  isCooling(id, now = Date.now(), model = null) {
+    return Boolean(this.#routingCooldown(id, now, model));
+  }
+
+  isCoolingShielded(id, now = Date.now(), model = null) {
+    const info = this.#routingCooldown(id, now, model);
+    return Boolean(info && info.shield && info.until > now);
+  }
+
+  // 当候选账号全部处于上游明确指示（Retry-After > 2s）或连续过载/限流触发的冷却保护中时，
+  // 立即构造带剩余 Retry-After 的 503/429 错误，停止每几秒反复撞击上游导致限流窗口无法衰减。
+  coolingShieldError(accounts, model = null, now = Date.now()) {
+    const list = Array.isArray(accounts) ? accounts : [];
+    if (!list.length) return null;
+    let earliestUntil = Infinity;
+    let allRateLimit = true;
+    for (const account of list) {
+      const info = account ? this.#routingCooldown(account.id, now, model) : null;
+      if (!info || !info.shield || info.until <= now) return null;
+      if (info.until < earliestUntil) earliestUntil = info.until;
+      if (info.reason !== 'rate_limit') allRateLimit = false;
+    }
+    if (!Number.isFinite(earliestUntil)) return null;
+    const retryAfter = Math.max(1, Math.ceil((earliestUntil - now) / 1000));
+    const modelLabel = normalizeModelKey(model);
+    const err = allRateLimit
+      ? httpError(429, `所有可用账号当前均处于上游限流冷却保护中（约 ${retryAfter} 秒后恢复）`, 'rate_limit_exceeded')
+      : httpError(503, `所有可用账号当前均处于上游过载冷却保护中（${modelLabel ? `模型 ${modelLabel}，` : ''}约 ${retryAfter} 秒后恢复）`, 'server_is_overloaded');
+    err.retryAfter = retryAfter;
+    err.coolingShield = true;
+    if (!allRateLimit) err.upstreamOverloaded = true;
+    err.details = { coolingShield: true, retryAfter, ...(modelLabel ? { model: modelLabel } : {}) };
+    return err;
   }
 
   clearCooldown(id) {
     this.cooldowns.delete(id);
+    const prefix = `${id}\0`;
+    for (const key of [...this.modelCooldowns.keys()]) {
+      if (key.startsWith(prefix)) this.modelCooldowns.delete(key);
+    }
   }
 
   // 根据每次上游尝试的真实结果自动维护账号短时冷却（429 限流、代理连接失败、过载、上游连接异常）：
-  // 冷却期间新会话优先分流到其他空闲健康账号，成功后立即解除冷却；下游输入错误不触发冷却。
+  // - 503 过载若带 model，则按 (账号, 模型) 隔离冷却，避免单个模型过载误伤同一账号上的其他模型；
+  // - 遵循上游 Retry-After 最长至 600s（10 分钟）；收到长 Retry-After（>2s）或连续 2 次以上过载/限流后开启冷却保护（shield）；
+  // - 冷却期间新会话优先分流到其他空闲健康账号，成功后立即解除对应冷却；下游输入错误不触发冷却。
   observeAttempt(event, now = Date.now()) {
     const id = event?.id;
     if (!id || !this.store.getAccount(id)) return;
+    const modelKey = normalizeModelKey(event.model);
     if (event.ok) {
       this.cooldowns.delete(id);
+      if (modelKey) {
+        this.modelCooldowns.delete(`${id}\0${modelKey}`);
+      } else {
+        const prefix = `${id}\0`;
+        for (const key of [...this.modelCooldowns.keys()]) {
+          if (key.startsWith(prefix)) this.modelCooldowns.delete(key);
+        }
+      }
       return;
     }
     const status = Number(event.status) || 500;
@@ -918,14 +1044,46 @@ export class AccountManager {
     if (CLIENT_ERROR_CODES.has(code) || status === 400 || status === 413 || status === 422 || status === 499) {
       return;
     }
+    const isOverload = status === 503 || OVERLOAD_ERROR_CODES.has(code);
+    const retryMs = parseRetryAfterMs(event.retryAfter, now);
+    if (isOverload && modelKey) {
+      const key = `${id}\0${modelKey}`;
+      const prev = this.modelCooldowns.get(key);
+      const failures = (prev && prev.until > now - COOLDOWN_MEMORY_MS ? prev.failures : 0) + 1;
+      const backoffMs = Math.min(120_000, 15_000 * (2 ** Math.min(failures - 1, 3)));
+      const durationMs = retryMs != null ? Math.max(backoffMs, retryMs) : backoffMs;
+      const shield = Boolean(
+        (retryMs != null && retryMs > COOLING_SHIELD_MIN_RETRY_AFTER_MS)
+        || failures >= 2
+        || (prev && prev.until > now && prev.shield),
+      );
+      this.modelCooldowns.delete(key);
+      this.modelCooldowns.set(key, {
+        model: modelKey,
+        until: Math.max(prev?.until || 0, now + durationMs),
+        reason: 'overloaded',
+        status,
+        code,
+        failures,
+        retryAfterMs: retryMs,
+        shield,
+        updatedAt: now,
+      });
+      while (this.modelCooldowns.size > MAX_MODEL_COOLDOWNS) {
+        this.modelCooldowns.delete(this.modelCooldowns.keys().next().value);
+      }
+      return;
+    }
+
     const prev = this.cooldowns.get(id);
     const failures = (prev && prev.until > now - COOLDOWN_MEMORY_MS ? prev.failures : 0) + 1;
     let durationMs = 0;
     let reason = null;
+    let shield = false;
     if (status === 429) {
-      const retrySec = Number(event.retryAfter);
-      durationMs = Math.min(120_000, Math.max(15_000, Number.isFinite(retrySec) && retrySec > 0 ? retrySec * 1000 : 30_000));
+      durationMs = retryMs != null ? Math.max(15_000, retryMs) : 30_000;
       reason = 'rate_limit';
+      shield = Boolean((retryMs != null && retryMs > COOLING_SHIELD_MIN_RETRY_AFTER_MS) || failures >= 2);
       this.refreshAfterLimit(id);
     } else if (code === 'proxy_error') {
       durationMs = Math.min(120_000, 15_000 * (2 ** Math.min(failures - 1, 3)));
@@ -933,14 +1091,12 @@ export class AccountManager {
     } else if (code === 'account_auth_failed' || code === 'responses_auth_unavailable' || status === 401 || status === 403) {
       durationMs = Math.min(120_000, 30_000 * (2 ** Math.min(failures - 1, 2)));
       reason = 'auth_error';
-    } else if (status === 503 || code === 'server_is_overloaded' || code === 'server_overloaded' || code === 'serverOverloaded' || code === 'policy_capacity_unavailable') {
-      // 过载按连续失败次数指数退避：15s -> 30s -> 60s -> 120s，单次成功立即清零。
-      const retrySec = Number(event.retryAfter);
+    } else if (isOverload) {
+      // 过载按连续失败次数指数退避：15s -> 30s -> 60s -> 120s，上游返回更长 Retry-After 时遵循至 600s；单次成功立即清零。
       const backoffMs = Math.min(120_000, 15_000 * (2 ** Math.min(failures - 1, 3)));
-      durationMs = Number.isFinite(retrySec) && retrySec > 0
-        ? Math.min(120_000, Math.max(backoffMs, retrySec * 1000))
-        : backoffMs;
+      durationMs = retryMs != null ? Math.max(backoffMs, retryMs) : backoffMs;
       reason = 'overloaded';
+      shield = Boolean((retryMs != null && retryMs > COOLING_SHIELD_MIN_RETRY_AFTER_MS) || failures >= 2);
     } else if (status === 502 || status === 504 || code === 'upstream_unreachable' || code === 'websocket_upstream_error' || code === 'upstream_disconnected' || code === 'turn_first_output_timeout') {
       durationMs = Math.min(60_000, 15_000 * (2 ** Math.min(failures - 1, 2)));
       reason = 'transport_error';
@@ -952,6 +1108,8 @@ export class AccountManager {
         status,
         code,
         failures,
+        retryAfterMs: retryMs,
+        shield: Boolean(shield || (prev && prev.until > now && prev.shield)),
         updatedAt: now,
       });
     }
@@ -971,7 +1129,7 @@ export class AccountManager {
     }
   }
 
-  #activeSessionOwner(scope, { needsImage, hasRoom, now = Date.now() }) {
+  #activeSessionOwner(scope, { needsImage, hasRoom, model = null, now = Date.now() }) {
     if (!scope) return null;
     const entry = this.sessionOwners.get(scope);
     if (!entry) return null;
@@ -982,7 +1140,7 @@ export class AccountManager {
     const account = this.store.getAccount(entry.accountId);
     if (!account || !this.usable(account) || accountWeight(account) <= 0) return null;
     if (needsImage && !this.supportsImageGeneration(account)) return null;
-    if (limitExhausted(account, now) || this.isCooling(account.id, now) || !hasRoom(account.id)) return null;
+    if (limitExhausted(account, now) || this.isCooling(account.id, now, model) || !hasRoom(account.id)) return null;
     return account;
   }
 
@@ -995,9 +1153,9 @@ export class AccountManager {
   // 按调用策略给这次请求选账号。needsImage 只在能生图的账号里选；affinityKey 让同一活跃多轮会话粘在同一账号以复用提示词缓存与持久 WS；
   // apiKeyId 在「按 Key 分配」策略（或手动固定绑定）下将 Key 固定到一个主账号。限额已满或处于冷却的账号优先切换到其他空闲账号。
   // 没有可参与轮询的账号时退回当前账号；「当前账号」策略下当前账号不能用（停用、额度用完自动停用、登录失效、冷却）或已满时改用其他空闲可用账号。
-  // retry 是这个请求的换账号记录 {tried, current, needsImage}：已经失败过的账号不会再选，见 server.js。
+  // retry 是这个请求的换账号记录 {tried, current, needsImage, model}：已经失败过的账号不会再选，见 server.js。
   // note 是可选的输出：首选账号因为限额满了或冷却被跳过时记下 note.skipped。
-  pickAccount({ needsImage = false, affinityKey = null, apiKeyId = null, limitExempt = false, retry = null, note = null, now = Date.now() } = {}) {
+  pickAccount({ needsImage = false, affinityKey = null, apiKeyId = null, limitExempt = false, model = null, retry = null, note = null, now = Date.now() } = {}) {
     const pinned = retry?.pinned;
     const sessionScope = this.#sessionScope(apiKeyId, affinityKey);
     if (pinned) {
@@ -1007,26 +1165,57 @@ export class AccountManager {
       if (!this.usable(account) || (needsImage && !this.supportsImageGeneration(account))) {
         throw httpError(503, '原账号当前不可用', 'account_not_ready');
       }
+      const shieldErr = this.coolingShieldError([account], model, now);
+      if (shieldErr) throw shieldErr;
       return account;
     }
     const hasRoom = (id) => !this.queue.blocked(id, { limitExempt });
     const account = retry?.tried.size
-      ? this.#pickRetry(retry, needsImage, hasRoom, now)
-      : this.#pick({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, note, now });
+      ? this.#pickRetry(retry, needsImage, hasRoom, model, now)
+      : this.#pick({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, model, note, now });
     if (sessionScope && account) this.#rememberSessionOwner(sessionScope, account.id, now);
-    if (retry) Object.assign(retry, { current: account.id, needsImage });
+    if (retry) Object.assign(retry, { current: account.id, needsImage, model: model ?? null });
     return account;
   }
 
-  #pick({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, note, now }) {
+  #pick({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, model = null, note, now }) {
+    const picked = this.#pickCandidate({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, model, note, now });
+    if (picked && this.isCoolingShielded(picked.id, now, model)) {
+      // 选中的账号处于上游冷却保护中：先检查池里是否还有未进入冷却保护的其他可用账号，
+      // 若全部候选账号均在冷却保护中，则直接快速失败返回 503/429 + Retry-After，保护上游冷却窗口自然恢复。
+      const loadOf = (id) => this.queue.snapshot(id, now);
+      const isCooling = (id) => this.isCooling(id, now, model);
+      const eligible = this.store.data.accounts.filter((a) => this.usable(a)
+        && accountWeight(a) > 0
+        && (!needsImage || this.supportsImageGeneration(a)));
+      const pool = eligible.length ? eligible : [picked];
+      const unshielded = pool.filter((a) => !this.isCoolingShielded(a.id, now, model));
+      if (unshielded.length) {
+        const fresh = unshielded.filter((a) => !limitExhausted(a, now));
+        const base = fresh.length ? fresh : unshielded;
+        const open = base.filter((a) => hasRoom(a.id));
+        const candidates = [...(open.length ? open : base)];
+        candidates.sort((a, b) => compareIdleLoad(a, b, { loadOf, isCooling, now }));
+        if (note && candidates[0].id !== picked.id) {
+          note.skipped = picked.id;
+          note.reason = 'cooling';
+        }
+        return candidates[0];
+      }
+      throw this.coolingShieldError(pool, model, now);
+    }
+    return picked;
+  }
+
+  #pickCandidate({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, model = null, note, now }) {
     // 活跃多轮会话（如已经溢出到备用空闲账号的长上下文对话）只要当前所属账号仍健康且有余量，继续固定在该账号上，
     // 避免主账号恢复后会话中途跳回导致 100k+ 提示词缓存失效与 WebSocket 重连；新会话不受影响，自动回到主账号。
-    const stickyOwner = this.#activeSessionOwner(sessionScope, { needsImage, hasRoom, now });
+    const stickyOwner = this.#activeSessionOwner(sessionScope, { needsImage, hasRoom, model, now });
     if (stickyOwner) return stickyOwner;
 
     const strategy = this.store.data.settings.accountStrategy;
     const loadOf = (id) => this.queue.snapshot(id, now);
-    const isCooling = (id) => this.isCooling(id, now);
+    const isCooling = (id) => this.isCooling(id, now, model);
     const options = {
       affinityKey,
       apiKeyId,
@@ -1075,15 +1264,19 @@ export class AccountManager {
   }
 
   // 换账号重试：在没试过的可用账号里优先挑选「非冷却 + 完全空闲（active===0）+ 低 RPM + 额度充裕」的账号，不再回到已经失败的账号。
-  #pickRetry(retry, needsImage, hasRoom, now = Date.now()) {
+  #pickRetry(retry, needsImage, hasRoom, model = null, now = Date.now()) {
     const loadOf = (id) => this.queue.snapshot(id, now);
-    const isCooling = (id) => this.isCooling(id, now);
+    const isCooling = (id) => this.isCooling(id, now, model);
     const untried = this.store.data.accounts.filter((a) => !retry.tried.has(a.id)
       && this.usable(a)
       && accountWeight(a) > 0
       && (!needsImage || this.supportsImageGeneration(a)));
-    const fresh = untried.filter((a) => !limitExhausted(a, now));
-    const base = fresh.length ? fresh : untried;
+    const unshielded = untried.filter((a) => !this.isCoolingShielded(a.id, now, model));
+    if (untried.length && !unshielded.length) {
+      throw this.coolingShieldError(untried, model, now);
+    }
+    const fresh = unshielded.filter((a) => !limitExhausted(a, now));
+    const base = fresh.length ? fresh : unshielded;
     const open = base.filter((a) => hasRoom(a.id));
     const candidates = [...(open.length ? open : base)];
     if (!candidates.length) throw httpError(503, '没有其他可用的账号可以重试', 'no_retry_account');
@@ -1091,12 +1284,13 @@ export class AccountManager {
     return candidates[0];
   }
 
-  // 还有没试过、可以换过去的账号吗：能接请求、权重大于 0、限额没满，需要生图时还要能生图。
-  // 其他账号都满了就不换：换过去也只会被限额拒绝，白白多一次失败。
-  hasRetryAccount(retry) {
+  // 还有没试过、可以换过去的账号吗：能接请求、权重大于 0、限额没满、未处于冷却保护，需要生图时还要能生图。
+  // 其他账号都满了或均在冷却保护中就不换：换过去也只会被拒绝，白白多一次失败。
+  hasRetryAccount(retry, now = Date.now()) {
     return this.store.data.accounts.some((a) => !retry.tried.has(a.id) && this.usable(a) && accountWeight(a) > 0
       && (!retry.needsImage || this.supportsImageGeneration(a))
-      && !this.queue.blocked(a.id, { limitExempt: Boolean(retry.limitExempt) }));
+      && !this.queue.blocked(a.id, { limitExempt: Boolean(retry.limitExempt) })
+      && !this.isCoolingShielded(a.id, now, retry.model ?? null));
   }
 
   // 这个账号现在开始一次尝试会不会超限（并发或每分钟次数）：没超限返回 null，否则返回 { limit, retryAfterMs }。
@@ -1105,10 +1299,10 @@ export class AccountManager {
   }
 
   // 「按 Key 分配」：在 records（这次请求能用的账号）里给这个 Key 选账号，绑定规则见 accountPicker.js 的 KeyBindings。
-  pickForKey(records, apiKeyId, { hasRoom = () => true, note = null, now = Date.now() } = {}) {
+  pickForKey(records, apiKeyId, { hasRoom = () => true, note = null, model = null, now = Date.now() } = {}) {
     const general = this.store.data.accounts.filter((a) => this.usable(a) && accountWeight(a) > 0);
     const loadOf = (id) => this.queue.snapshot(id, now);
-    const isCooling = (id) => this.isCooling(id, now);
+    const isCooling = (id) => this.isCooling(id, now, model);
     return this.keyBindings.pick(apiKeyId, { accounts: this.store.data.accounts, pool: records, general, hasRoom, loadOf, isCooling, now, note });
   }
 
@@ -1119,13 +1313,21 @@ export class AccountManager {
     // accountId (e.g. an administrator's Fast check) retains precedence.
     accountId ??= req?.routeAccountId;
     const note = {};
-    const account = accountId == null
-      ? this.pickAccount({ ...options, apiKeyId: req?.apiKeyId ?? null, note })
-      : this.store.getAccount(accountId);
+    let account;
+    try {
+      account = accountId == null
+        ? this.pickAccount({ ...options, apiKeyId: req?.apiKeyId ?? null, note })
+        : this.store.getAccount(accountId);
+    } catch (err) {
+      if (err?.coolingShield) {
+        req?.log?.diag?.({ coolingShield: { retryAfter: err.retryAfter, model: options.model ?? null, code: err.code } });
+      }
+      throw err;
+    }
     if (!account) throw httpError(404, '账号不存在', 'account_not_found');
     if (options.retry) options.retry.limitExempt = Boolean(options.limitExempt);
     if (accountId != null && options.retry) {
-      Object.assign(options.retry, { current: account.id, needsImage: Boolean(options.needsImage) });
+      Object.assign(options.retry, { current: account.id, needsImage: Boolean(options.needsImage), model: options.model ?? null });
     }
     if (accountId != null && !this.usable(account)) {
       throw httpError(503, '指定账号当前不可用', 'account_not_ready');

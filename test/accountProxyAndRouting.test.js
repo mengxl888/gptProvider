@@ -695,15 +695,16 @@ test('public/admin.html inline JavaScript compiles cleanly without syntax errors
   assert.ok(match, 'inline <script> block exists in public/admin.html');
   assert.doesNotThrow(() => new vm.Script(match[1], { filename: 'public/admin.html' }));
 
-  // 运行时校验共享代理 IP 告警渲染不依赖未定义的局部变量（如 st）
-  const snippet = match[1].match(/function proxyCheckNote[\s\S]*?function compactProxyCell[\s\S]*?\n\}/);
-  assert.ok(snippet, 'proxy helper functions exist in public/admin.html');
+  // 运行时校验冷却标签与共享代理 IP 告警渲染不依赖未定义的局部变量（如 st）
+  const snippet = match[1].match(/const COOLDOWN_REASON[\s\S]*?function compactProxyCell[\s\S]*?\n\}/);
+  assert.ok(snippet, 'cooldown and proxy helper functions exist in public/admin.html');
+  const now = Date.now();
   const ctx = {
     S: {
       state: {
         accounts: [
-          { id: 'a1', label: 'A1', status: 'ready', enabled: true, proxy: { host: '1.2.3.4', short: 'socks5://1.2.3.4:1080', hasAuth: true }, proxyCheck: { ok: true, ip: '1.2.3.4', loc: 'US', latencyMs: 25, checkedAt: Date.now() } },
-          { id: 'a2', label: 'A2', status: 'ready', enabled: true, proxy: { host: '1.2.3.4', short: 'socks5://1.2.3.4:1080', hasAuth: true }, proxyCheck: { ok: true, ip: '1.2.3.4', loc: 'US', latencyMs: 30, checkedAt: Date.now() } },
+          { id: 'a1', label: 'A1', status: 'ready', enabled: true, coolingUntil: now + 180_000, cooldownReason: 'overloaded', cooldownModel: 'gpt-6.3-astra', cooldownShield: true, proxy: { host: '1.2.3.4', short: 'socks5://1.2.3.4:1080', hasAuth: true }, proxyCheck: { ok: true, ip: '1.2.3.4', loc: 'US', latencyMs: 25, checkedAt: now } },
+          { id: 'a2', label: 'A2', status: 'ready', enabled: true, proxy: { host: '1.2.3.4', short: 'socks5://1.2.3.4:1080', hasAuth: true }, proxyCheck: { ok: true, ip: '1.2.3.4', loc: 'US', latencyMs: 30, checkedAt: now } },
           { id: 'a3', label: 'A3', status: 'ready', enabled: true, proxy: { host: '5.6.7.8', short: 'socks5://5.6.7.8:1080', hasAuth: false } },
         ],
       },
@@ -712,7 +713,9 @@ test('public/admin.html inline JavaScript compiles cleanly without syntax errors
     icon: () => '',
     fmtTime: () => 'now',
   };
-  vm.runInNewContext(`${snippet[0]}; this.out = { cell1: compactProxyCell(S.state.accounts[0]), bar1: accountProxyBarHtml(S.state.accounts[0]), cell3: compactProxyCell(S.state.accounts[2]) };`, ctx);
+  vm.runInNewContext(`${snippet[0]}; this.out = { chip1: cooldownChip(S.state.accounts[0], ${now}), cell1: compactProxyCell(S.state.accounts[0]), bar1: accountProxyBarHtml(S.state.accounts[0]), cell3: compactProxyCell(S.state.accounts[2]) };`, ctx);
+  assert.match(ctx.out.chip1, /上游过载避让\(gpt-6\.3-astra\) · 180s/);
+  assert.match(ctx.out.chip1, /保护中/);
   assert.match(ctx.out.cell1, /共用 IP（\+1）/);
   assert.match(ctx.out.bar1, /共用 IP（\+1）/);
   assert.doesNotMatch(ctx.out.cell3, /共用 IP/);
