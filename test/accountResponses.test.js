@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { Writable } from 'node:stream';
 import test from 'node:test';
+import lock from '../package-lock.json' with { type: 'json' };
 
 import { AccountManager } from '../src/codex/accounts.js';
 import { CodexResponsesProxy, needsNativeResponses } from '../src/codex/responsesProxy.js';
@@ -104,6 +105,20 @@ const toolBody = (extra = {}) => ({ model: 'gpt-6.1-sol', input: 'Run the tool',
 test('the rewritten User-Agent follows the installed Codex version and the platform app-server reports', () => {
   assert.match(codexCliUserAgent('0.170.0'), /^codex_cli_rs\/0\.170\.0 \([^()]+; [^()]+\) unknown$/);
   assert.match(codexCliUserAgent(null), /^codex_cli_rs\/\d+\.\d+\.\d+ \(/);
+});
+
+test('Magpie Astra requests use the bundled Codex version in both headers when detection fails', async () => {
+  const bundled = lock.packages['node_modules/@openai/codex'].version;
+  for (const version of [bundled, null]) {
+    const h = harness();
+    h.proxy.codex.version = version;
+    const req = request();
+    req.headers['user-agent'] = 'magpie';
+    await h.proxy.handle(req, new ResponseSink(), toolBody({ model: 'gpt-6.3-astra' }));
+    const { headers } = h.fetchCalls[0][1];
+    assert.equal(headers['user-agent'], codexCliUserAgent(bundled));
+    assert.equal(headers.version, bundled);
+  }
 });
 
 test('non-Codex clients use the installed Codex CLI User-Agent and retain their incoming headers', async () => {
