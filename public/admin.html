@@ -2174,6 +2174,22 @@ function proxyCheckNote(check) {
   return `检测失败：${check.error || '无法连接'}`;
 }
 
+function sharedProxyPeers(a) {
+  if (a.enabled === false || a.status !== 'ready') return [];
+  const key = a.proxyCheck?.ip || a.proxy?.host || '';
+  if (!key) return [];
+  return (st.accounts || []).filter((other) => other.id !== a.id
+    && other.enabled !== false && other.status === 'ready'
+    && (other.proxyCheck?.ip || other.proxy?.host || '') === key);
+}
+
+function sharedProxyBadgeHtml(a) {
+  const peers = sharedProxyPeers(a);
+  if (!peers.length) return '';
+  const names = peers.map((p) => p.label || p.email || p.id).join('、');
+  return `<span class="chip danger" title="${esc(`与以下已启用账号共用同一代理 IP：${names}。建议保持一账号一独享 IP 以降低风控与限流风险`)}">共用 IP（+${peers.length}）</span>`;
+}
+
 function accountProxyBarHtml(a) {
   const p = a.proxy;
   const chk = a.proxyCheck;
@@ -2188,8 +2204,9 @@ function accountProxyBarHtml(a) {
       ? `<span class="chip ok" title="${esc(`最近检测：${fmtTime(chk.checkedAt)}${chk.colo ? ` · 节点 ${chk.colo}` : ''}`)}">${esc(proxyCheckNote(chk))}</span>`
       : `<span class="chip danger" title="${esc(chk.error || '代理检测失败')}">检测失败</span>`)
     : '<span class="small muted">未测出口</span>';
+  const dupBadge = sharedProxyBadgeHtml(a);
   return `<div class="proxy-bar" data-acc="config" data-id="${esc(a.id)}" title="点击修改或测试此账号的专属代理 IP">
-    ${icon('globe')}<span class="chip on mono">${esc(p.masked || p.short)}</span>${chkBadge}
+    ${icon('globe')}<span class="chip on mono">${esc(p.masked || p.short)}</span>${chkBadge}${dupBadge}
     <span class="proxy-edit">配置 / 测速</span>
   </div>`;
 }
@@ -2197,12 +2214,13 @@ function accountProxyBarHtml(a) {
 function compactProxyCell(a) {
   const p = a.proxy, chk = a.proxyCheck;
   if (!p) return `<span class="chip warn" title="当前使用宿主机直连，点击配置专属代理 IP">${icon('globe')}直连 · 点击配代理</span>`;
+  const dupBadge = sharedProxyBadgeHtml(a);
   const sub = chk
     ? (chk.ok
       ? `<div class="small text-2" style="margin-top:3px">${esc(proxyCheckNote(chk))}</div>`
       : `<div class="small" style="color:var(--danger);margin-top:3px" title="${esc(chk.error || '')}">检测失败 · 点击排查</div>`)
     : '<div class="small muted" style="margin-top:3px">点击可测出口 IP</div>';
-  return `<div><span class="chip on mono">${esc(p.short)}</span>${p.hasAuth ? ' <span class="chip" title="已配置代理账号密码">认证</span>' : ''}${sub}</div>`;
+  return `<div><span class="chip on mono">${esc(p.short)}</span>${p.hasAuth ? ' <span class="chip" title="已配置代理账号密码">认证</span>' : ''}${dupBadge ? ` ${dupBadge}` : ''}${sub}</div>`;
 }
 
 function compactRuntimeCell(a, settings, now = Date.now()) {

@@ -24,6 +24,10 @@ const WS_IDLE_TTL_MS = 5 * 60_000;
 const WS_POOL_MAX = 64;
 const TURN_STATE_TTL_MS = 6 * 3600_000;
 const TURN_STATE_MAX = 500;
+// 当账号在 client 档位模式下发送 priority（Fast）却被上游降级回标准档或返回 503 过载时，
+// 在该窗口内对该 (账号, 模型) 自动回落标准档，避免反复撞击过载的 Fast 池并导致每回合销毁 WS 连接（WS 复用率归零）。
+const PRIORITY_DOWNGRADE_TTL_MS = 30 * 60_000;
+const PRIORITY_DOWNGRADE_MAX = 500;
 export const RESPONSES_TRANSPORTS = ['websocket', 'auto', 'http'];
 export const DEFAULT_RESPONSES_TRANSPORT = 'websocket';
 const LOCAL_TOOLS = new Set(['image_generation', 'web_search', 'web_search_preview']);
@@ -150,6 +154,7 @@ export class CodexResponsesProxy {
     this.routingCookies = new RoutingCookies();
     this.wsPool = new WsSessionPool();
     this.turnStates = new Map();
+    this.priorityDowngrades = new Map();
   }
 
   closeSessions() {
@@ -163,6 +168,9 @@ export class CodexResponsesProxy {
     this.routingCookies.clearByPrefix(prefix);
     for (const key of [...this.turnStates.keys()]) {
       if (key.startsWith(prefix)) this.turnStates.delete(key);
+    }
+    for (const key of [...this.priorityDowngrades.keys()]) {
+      if (key.startsWith(prefix)) this.priorityDowngrades.delete(key);
     }
   }
 
@@ -209,9 +217,11 @@ export class CodexResponsesProxy {
       systemMessagesConverted ? { ...body, input } : body,
       { plainCompat },
     );
-    const payload = routingFieldsFirst(applyServiceTierPolicy(
+    const serviceTierMode = fastCheck ? 'fast' : (this.store.data.settings.serviceTierMode || 'client');
+    const allowPriorityAutoStandard = !fastCheck && serviceTierMode === 'client';
+    let payload = routingFieldsFirst(applyServiceTierPolicy(
       rawPayload,
-      fastCheck ? 'fast' : this.store.data.settings.serviceTierMode,
+      serviceTierMode,
     ));
     req.log?.request({ model: payload.model, stream: body.stream });
     const { userAgent, userAgentRewritten } = responsesUserAgent(req.headers['user-agent'], this.store.data.settings.userAgentMode, codexCliUserAgent(this.codex.version));
@@ -236,6 +246,11 @@ export class CodexResponsesProxy {
     const diag = { phase: 'auth', handlerMs: ms(), attempts: 0, events: 0, items: 0, bytes: 0 };
     if (fastCheck) diag.fastCheck = true;
     if (account.proxy) diag.proxy = proxySummary(account.proxy)?.short || 'configured';
+    if (allowPriorityAutoStandard && payload.service_tier === 'priority' && this.#isPriorityDowngraded(account.id, payload.model)) {
+      const { service_tier: _dropped, ...rest } = payload;
+      payload = routingFieldsFirst(rest);
+      diag.priorityAutoStandard = true;
+    }
     diag.tier = { requested: clip(body.service_tier, 20), sent: clip(payload.service_tier, 20), early: null, actual: null };
     if (payload.service_tier === 'priority') {
       diag.tier.accountSupports = this.accounts.supportsServiceTier?.(account.id, payload.model, 'priority') ?? null;
@@ -304,19 +319,22 @@ export class CodexResponsesProxy {
       const allowHttpFallback = transport === 'auto';
       if (useWebSocket) {
         const wsState = { tracker: null, stream: null, forwardedFailure: false };
+        const payloadState = { payload };
         try {
           await this.#runWebSocket({
-            req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
+            req, res, body, payloadState, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
             systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce: hasTurnId,
             sessionTurnState, diag, ms, abort, resetIdle, wsState, wsImpl,
-            installationId: accountInstallationId, pinInstallationId, sanitizeDeviceMetadata,
+            installationId: accountInstallationId, pinInstallationId, sanitizeDeviceMetadata, allowPriorityAutoStandard,
           });
+          payload = payloadState.payload;
           auth = authState.auth;
           tracker = wsState.tracker;
           stream = wsState.stream;
           forwardedFailure = wsState.forwardedFailure;
           completedViaWs = true;
         } catch (wsErr) {
+          payload = payloadState.payload;
           auth = authState.auth;
           if (wsState.stream && !wsState.stream.committed) wsState.stream.close();
           const canFallback = allowHttpFallback && wsErr?.wsFallbackable && !wsState.stream?.committed && !wsState.tracker?.output
@@ -400,8 +418,17 @@ export class CodexResponsesProxy {
           }
           if (!upstream.ok) {
             upstreamError = await readResponseError(upstream, { secrets });
+            if (allowPriorityAutoStandard && payload.service_tier === 'priority' && isOverloaded(upstreamError, upstream.status)) {
+              this.#markPriorityDowngraded(account.id, payload.model, 'overloaded');
+            }
             if (!fastCheck && !req.accountRetry?.overloadInPlace && isOverloaded(upstreamError, upstream.status) && !retriedOverload) {
               retriedOverload = true;
+              if (allowPriorityAutoStandard && payload.service_tier === 'priority') {
+                const { service_tier: _dropped, ...rest } = payload;
+                payload = routingFieldsFirst(rest);
+                diag.tier.sent = null;
+                diag.priorityAutoStandard = true;
+              }
               if (await waitForOverloadRetry(upstream.headers, abort.signal)) continue;
             }
           }
@@ -501,6 +528,9 @@ export class CodexResponsesProxy {
           }
         }
         tracker.finish();
+        if (allowPriorityAutoStandard && payload.service_tier === 'priority' && tracker.terminalTier && tracker.terminalTier !== 'priority') {
+          this.#markPriorityDowngraded(account.id, payload.model, 'terminal_downgraded');
+        }
         if (!fastCheck && pendingRouting) {
           const terminalTier = tracker.terminalTier;
           const requestedTier = pendingRouting.requestedTier;
@@ -670,18 +700,20 @@ export class CodexResponsesProxy {
   }
 
   async #runWebSocket({
-    req, res, body, payload, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
+    req, res, body, payloadState, clientHeaders, account, authState, secrets, userAgent, userAgentRewritten,
     systemMessagesConverted, fastCheck, threadKey, turnStateScope, lockTurnStateOnce,
     sessionTurnState, diag, ms, abort, resetIdle, wsState, wsImpl,
     installationId = null, pinInstallationId = false, sanitizeDeviceMetadata = false,
+    allowPriorityAutoStandard = false,
   }) {
-    const wsKey = !fastCheck && threadKey ? `${account.id}\0${account.proxy || 'direct'}\0${threadKey}\0${payload.service_tier || 'auto'}` : null;
-    const routingScope = this.#routingScope(account, payload.service_tier);
     let retriedStale = false;
     let refreshedAuth = false;
     let retriedOverload = false;
 
     for (;;) {
+      const activePayload = payloadState.payload;
+      const wsKey = !fastCheck && threadKey ? `${account.id}\0${account.proxy || 'direct'}\0${threadKey}\0${activePayload.service_tier || 'auto'}` : null;
+      const routingScope = this.#routingScope(account, activePayload.service_tier);
       const auth = authState.auth;
       req.log?.upstreamRequest?.({ userAgent, userAgentRewritten, systemMessagesConverted });
       diag.phase = 'connecting';
@@ -689,7 +721,7 @@ export class CodexResponsesProxy {
       diag.attempts++;
       diag.requestMs ??= ms();
       const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, this.httpUrl);
-      const headers = this.#wsHeaders(clientHeaders, auth, userAgent, payload, routing.header, sessionTurnState, {
+      const headers = this.#wsHeaders(clientHeaders, auth, userAgent, activePayload, routing.header, sessionTurnState, {
         installationId,
         pinInstallationId,
         sanitizeDeviceMetadata,
@@ -769,7 +801,7 @@ export class CodexResponsesProxy {
       let recycled = false;
       try {
         try {
-          entry.ws.send(JSON.stringify(wsCreateFrame(payload, clientHeaders, sessionTurnState, {
+          entry.ws.send(JSON.stringify(wsCreateFrame(activePayload, clientHeaders, sessionTurnState, {
             installationId,
             pinInstallationId,
             sanitizeDeviceMetadata,
@@ -855,12 +887,21 @@ export class CodexResponsesProxy {
         }
 
         wsTracker.finish();
-        const tierMismatch = payload.service_tier && wsTracker.terminalTier !== payload.service_tier;
+        const tierMismatch = activePayload.service_tier && wsTracker.terminalTier !== activePayload.service_tier;
         if (!fastCheck && tierMismatch) this.routingCookies.clear(routingScope);
-        if (wsKey && !fastCheck && !abort.signal.aborted && !tierMismatch
-          && wsTracker.response?.status === 'completed' && !wsTracker.error && entry.isOpen()) {
+        let checkinKey = wsKey;
+        if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && tierMismatch && wsTracker.terminalTier) {
+          // 上游将 priority 降级回标准档（例如 Plus 账号）：记住该 (账号, 模型) 30 分钟内改走标准档，
+          // 并把已建在标准池的健康 WebSocket 直接放入标准档连接池供下一回合立即复用。
+          this.#markPriorityDowngraded(account.id, activePayload.model, 'terminal_downgraded');
+          if (threadKey) checkinKey = `${account.id}\0${account.proxy || 'direct'}\0${threadKey}\0auto`;
+        }
+        const canRecycle = Boolean(checkinKey) && !fastCheck && !abort.signal.aborted
+          && (!tierMismatch || checkinKey !== wsKey)
+          && wsTracker.response?.status === 'completed' && !wsTracker.error && entry.isOpen();
+        if (canRecycle) {
           pump.detach();
-          this.wsPool.checkin(wsKey, entry);
+          this.wsPool.checkin(checkinKey, entry);
           recycled = true;
         }
         return;
@@ -899,8 +940,17 @@ export class CodexResponsesProxy {
         if (err?.upstreamStatus === 401 && (refreshedAuth || err?.code === 'token_revoked')) {
           this.accounts.markAuthInvalidated?.(account.id, err.message);
         }
+        if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && isOverloaded(err, err.status)) {
+          this.#markPriorityDowngraded(account.id, activePayload.model, 'overloaded');
+        }
         if (beforeOutput && !fastCheck && !req.accountRetry?.overloadInPlace && isOverloaded(err, err.status) && !retriedOverload) {
           retriedOverload = true;
+          if (allowPriorityAutoStandard && activePayload.service_tier === 'priority') {
+            const { service_tier: _dropped, ...rest } = activePayload;
+            payloadState.payload = routingFieldsFirst(rest);
+            diag.tier.sent = null;
+            diag.priorityAutoStandard = true;
+          }
           const waited = await waitForOverloadRetry({
             get: (name) => (String(name).toLowerCase() === 'retry-after' ? err.retryAfter ?? null : null),
           }, abort.signal);
@@ -1018,6 +1068,33 @@ export class CodexResponsesProxy {
     const id = typeof account === 'string' ? account : account?.id;
     const proxyKey = typeof account === 'object' && account?.proxy ? account.proxy : 'direct';
     return `${id}\0${proxyKey}\0${serviceTier || 'auto'}`;
+  }
+
+  #priorityDowngradeKey(accountId, model) {
+    if (!accountId || !model) return null;
+    return `${accountId}\0${String(model).trim().toLowerCase()}`;
+  }
+
+  #isPriorityDowngraded(accountId, model, now = Date.now()) {
+    const key = this.#priorityDowngradeKey(accountId, model);
+    if (!key) return false;
+    const entry = this.priorityDowngrades.get(key);
+    if (!entry) return false;
+    if (now - entry.at > PRIORITY_DOWNGRADE_TTL_MS) {
+      this.priorityDowngrades.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  #markPriorityDowngraded(accountId, model, reason = 'downgraded', now = Date.now()) {
+    const key = this.#priorityDowngradeKey(accountId, model);
+    if (!key) return;
+    this.priorityDowngrades.delete(key);
+    this.priorityDowngrades.set(key, { at: now, reason });
+    while (this.priorityDowngrades.size > PRIORITY_DOWNGRADE_MAX) {
+      this.priorityDowngrades.delete(this.priorityDowngrades.keys().next().value);
+    }
   }
 
   #getTurnState(accountId, threadKey) {

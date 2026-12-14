@@ -665,3 +665,165 @@ test('AppServerClient defaults to official codex_cli_rs identity instead of code
   assert.equal(client.clientInfo.title, 'Codex CLI');
   assert.notEqual(client.clientInfo.name, 'codex_local_gateway');
 });
+
+test('priority downgraded to default in client mode auto-switches to standard tier and immediately reuses WS v2', async () => {
+  let seq = 0;
+  const { FakeWebSocket, sockets } = createMockWebSocketClass((ws, frame) => {
+    const id = `resp_tier_${++seq}`;
+    queueMicrotask(() => {
+      ws.emitJson({ type: 'response.created', response: { id, object: 'response', status: 'in_progress', model: frame.model, service_tier: 'auto' } });
+      ws.emitJson({ type: 'response.output_text.delta', delta: 'ok' });
+      ws.emitJson({
+        type: 'response.completed',
+        response: { id, object: 'response', status: 'completed', model: frame.model, service_tier: 'default', output: [] },
+      });
+    });
+  });
+
+  const proxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-plus', label: 'Plus', email: 'plus@example.invalid', planType: 'plus', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-plus', accountId: 'ws-plus' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.3-astra', responsesTransport: 'websocket', serviceTierMode: 'client' } } },
+    codex: { version: '0.177.3' },
+    WebSocketImpl: FakeWebSocket,
+  });
+
+  const sendTurn = async (model, threadId = 'thr-priority-1') => {
+    const diagEvents = [];
+    const req = request({ 'thread-id': threadId, 'session-id': threadId });
+    req.log.diag = (v) => diagEvents.push(v);
+    const res = new ResponseSink();
+    await proxy.handle(req, res, {
+      model,
+      input: 'hello',
+      tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+      service_tier: 'priority',
+      stream: false,
+    });
+    return { res, upstream: diagEvents.findLast((e) => e.upstream)?.upstream };
+  };
+
+  // Turn 1: sends priority, upstream downgrades to default -> caches downgrade AND pools healthy WS under standard tier
+  const t1 = await sendTurn('gpt-6.3-astra');
+  assert.equal(t1.res.statusCode, 200);
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].headers['x-codex-routing-hint'], 'model=gpt-6.3-astra;tier=priority');
+  assert.equal(sockets[0].sent[0].service_tier, 'priority');
+  assert.equal(t1.upstream.wsReused, false);
+  assert.equal(t1.upstream.tier.sent, 'priority');
+  assert.equal(t1.upstream.tier.actual, 'default');
+
+  // Turn 2 (same thread & model): automatically strips priority AND immediately reuses Turn 1's live WebSocket!
+  const t2 = await sendTurn('gpt-6.3-astra');
+  assert.equal(t2.res.statusCode, 200);
+  assert.equal(sockets.length, 1, 'must reuse Turn 1 WebSocket instead of opening a new one');
+  assert.equal(sockets[0].sent.length, 2);
+  assert.equal(Object.hasOwn(sockets[0].sent[1], 'service_tier'), false);
+  assert.equal(t2.upstream.wsReused, true);
+  assert.equal(t2.upstream.priorityAutoStandard, true);
+  assert.equal(t2.upstream.tier.requested, 'priority');
+  assert.equal(t2.upstream.tier.sent, null);
+  assert.equal(t2.upstream.wire.routingHint, 'model=gpt-6.3-astra');
+
+  // Turn 3 (different model on same account): downgrade is scoped per (account, model)
+  const t3 = await sendTurn('gpt-6.1-sol', 'thr-priority-2');
+  assert.equal(t3.res.statusCode, 200);
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[1].sent[0].service_tier, 'priority');
+
+  // Resetting account transport clears priority downgrade cache
+  proxy.resetAccountTransport('acc-plus');
+  const t4 = await sendTurn('gpt-6.3-astra', 'thr-priority-3');
+  assert.equal(t4.res.statusCode, 200);
+  assert.equal(sockets.length, 3);
+  assert.equal(sockets[2].sent[0].service_tier, 'priority');
+  proxy.closeSessions();
+});
+
+test('priority 503 overload in client mode drops service_tier on retry and keeps forced fast mode intact', async () => {
+  let attempt = 0;
+  const { FakeWebSocket, sockets } = createMockWebSocketClass((ws, frame) => {
+    attempt++;
+    queueMicrotask(() => {
+      if (attempt === 1 && frame.service_tier === 'priority') {
+        ws.emitJson({
+          type: 'error',
+          status: 503,
+          headers: { 'retry-after': '0' },
+          error: { code: 'server_is_overloaded', message: 'Our servers are currently overloaded. Please try again later.' },
+        });
+        return;
+      }
+      ws.emitJson({ type: 'response.created', response: { id: `resp_ov_${attempt}`, object: 'response', status: 'in_progress', model: frame.model, service_tier: 'auto' } });
+      ws.emitJson({ type: 'response.output_text.delta', delta: 'recovered' });
+      ws.emitJson({
+        type: 'response.completed',
+        response: { id: `resp_ov_${attempt}`, object: 'response', status: 'completed', model: frame.model, service_tier: 'default', output: [] },
+      });
+    });
+  });
+
+  const proxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-ov', label: 'Plus', email: 'plus@example.invalid', planType: 'plus', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-ov', accountId: 'ws-ov' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.3-astra', responsesTransport: 'websocket', serviceTierMode: 'client' } } },
+    codex: { version: '0.177.3' },
+    WebSocketImpl: FakeWebSocket,
+  });
+
+  const diagEvents = [];
+  const req = request({ 'thread-id': 'thr-ov-1', 'session-id': 'thr-ov-1' });
+  req.log.diag = (v) => diagEvents.push(v);
+  const res = new ResponseSink();
+  await proxy.handle(req, res, {
+    model: 'gpt-6.3-astra',
+    input: 'hello',
+    tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+    service_tier: 'priority',
+    stream: false,
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[0].sent[0].service_tier, 'priority');
+  assert.equal(Object.hasOwn(sockets[1].sent[0], 'service_tier'), false, 'retry after priority 503 drops service_tier');
+  assert.equal(sockets[1].headers['x-codex-routing-hint'], 'model=gpt-6.3-astra');
+  const upstreamDiag = diagEvents.findLast((e) => e.upstream)?.upstream;
+  assert.equal(upstreamDiag.priorityAutoStandard, true);
+  assert.equal(upstreamDiag.tier.sent, null);
+
+  // Forced fast mode does NOT auto-downgrade even after receiving default
+  const forcedSockets = createMockWebSocketClass((ws, frame) => {
+    queueMicrotask(() => {
+      ws.emitJson({ type: 'response.created', response: { id: 'resp_forced', object: 'response', status: 'in_progress', model: frame.model } });
+      ws.emitJson({ type: 'response.output_text.delta', delta: 'ok' });
+      ws.emitJson({ type: 'response.completed', response: { id: 'resp_forced', object: 'response', status: 'completed', model: frame.model, service_tier: 'default', output: [] } });
+    });
+  });
+  const forcedProxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-forced', label: 'Forced', email: 'f@example.invalid', planType: 'plus', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-f', accountId: 'ws-f' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.3-astra', responsesTransport: 'websocket', serviceTierMode: 'fast' } } },
+    codex: { version: '0.177.3' },
+    WebSocketImpl: forcedSockets.FakeWebSocket,
+  });
+  for (let i = 0; i < 2; i++) {
+    await forcedProxy.handle(request({ 'thread-id': 'thr-f' }), new ResponseSink(), {
+      model: 'gpt-6.3-astra',
+      input: 'hi',
+      tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+      stream: false,
+    });
+  }
+  assert.equal(forcedSockets.sockets.length, 2);
+  assert.equal(forcedSockets.sockets[0].sent[0].service_tier, 'priority');
+  assert.equal(forcedSockets.sockets[1].sent[0].service_tier, 'priority');
+  proxy.closeSessions();
+  forcedProxy.closeSessions();
+});
