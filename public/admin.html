@@ -2174,11 +2174,11 @@ function proxyCheckNote(check) {
   return `检测失败：${check.error || '无法连接'}`;
 }
 
-function sharedProxyPeers(a) {
+function sharedProxyPeers(a, accounts = S.state?.accounts || []) {
   if (a.enabled === false || a.status !== 'ready') return [];
   const key = a.proxyCheck?.ip || a.proxy?.host || '';
   if (!key) return [];
-  return (st.accounts || []).filter((other) => other.id !== a.id
+  return accounts.filter((other) => other.id !== a.id
     && other.enabled !== false && other.status === 'ready'
     && (other.proxyCheck?.ip || other.proxy?.host || '') === key);
 }
