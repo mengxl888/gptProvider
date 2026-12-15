@@ -6,6 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 import { affinityKey } from './accountPicker.js';
 import { httpError } from './accounts.js';
+import { ItemReferenceCache } from './itemReferenceCache.js';
 import { ProxiedWebSocket, proxiedFetch, proxySummary } from './proxy.js';
 import { readResponseError } from './responseErrors.js';
 import { codexCliUserAgent, codexIdentityForUserAgent, normalizeSystemMessages, responsesUserAgent } from './clientCompatibility.js';
@@ -142,7 +143,7 @@ export function canUseNativeResponses(body) {
 }
 
 export class CodexResponsesProxy {
-  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl, httpUrl = RESPONSES_URL, wsUrl }) {
+  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl, httpUrl = RESPONSES_URL, wsUrl, itemRefCache = new ItemReferenceCache() }) {
     this.accounts = accounts;
     this.store = store;
     this.codex = codex;
@@ -158,6 +159,7 @@ export class CodexResponsesProxy {
     this.wsPool = new WsSessionPool();
     this.turnStates = new Map();
     this.priorityDowngrades = new Map();
+    this.itemRefCache = itemRefCache;
   }
 
   closeSessions() {
@@ -215,10 +217,11 @@ export class CodexResponsesProxy {
       : req.headers;
     // 参数校验失败也要记录请求模型，避免日志一律显示“默认”。
     req.log?.request({ model: body.model || this.store.data.settings.defaultModel || 'gpt-6.1-sol', stream: body.stream });
+    const itemRefScope = req.apiKeyId || 'anon';
     const { input, systemMessagesConverted } = normalizeSystemMessages(body.input);
-    const { payload: rawPayload, ignoredParams } = this.#payload(
+    const { payload: rawPayload, ignoredParams, itemRefs } = this.#payload(
       systemMessagesConverted ? { ...body, input } : body,
-      { plainCompat },
+      { plainCompat, itemRefScope },
     );
     const serviceTierMode = fastCheck ? 'fast' : (this.store.data.settings.serviceTierMode || 'client');
     const allowPriorityAutoStandard = !fastCheck && serviceTierMode === 'client';
@@ -248,6 +251,7 @@ export class CodexResponsesProxy {
     linkFollowUp(req.log, threadKey, startedAt, client.turnId, inputItems);
     const diag = { phase: 'auth', handlerMs: ms(), attempts: 0, events: 0, items: 0, bytes: 0 };
     if (fastCheck) diag.fastCheck = true;
+    if (itemRefs) diag.itemRefs = itemRefs;
     if (account.proxy) diag.proxy = proxySummary(account.proxy)?.short || 'configured';
     if (allowPriorityAutoStandard && payload.service_tier === 'priority' && this.#isPriorityDowngraded(account.id, payload.model)) {
       const { service_tier: _dropped, ...rest } = payload;
@@ -641,6 +645,17 @@ export class CodexResponsesProxy {
         else inflightThreads.delete(threadKey);
       }
       if (tracker) {
+        if (!fastCheck && this.itemRefCache) {
+          const seenIds = new Set();
+          const outItems = [];
+          for (const item of [...(tracker.response?.output || []), ...tracker.items.values()]) {
+            if (item && typeof item === 'object' && typeof item.id === 'string' && item.id && !seenIds.has(item.id)) {
+              seenIds.add(item.id);
+              outItems.push(item);
+            }
+          }
+          if (outItems.length) this.itemRefCache.remember(itemRefScope, outItems);
+        }
         diag.tier.early = clip(tracker.initial.service_tier, 20);
         diag.tier.actual = clip(tracker.terminalTier, 20);
         req.log?.request({ serviceTier: tracker.terminalTier });
@@ -659,7 +674,7 @@ export class CodexResponsesProxy {
     }
   }
 
-  #payload(body, { plainCompat = false } = {}) {
+  #payload(body, { plainCompat = false, itemRefScope = 'anon' } = {}) {
     const ignoredParams = [];
     if (body.max_output_tokens != null) {
       if (!Number.isSafeInteger(body.max_output_tokens) || body.max_output_tokens <= 0) {
@@ -687,9 +702,18 @@ export class CodexResponsesProxy {
         throw httpError(400, 'Codex 账号原生工具请求不支持 metadata', 'unsupported_parameter');
       }
     }
-    const input = plainCompat
-      ? normalizePlainResponsesInput(body.input)
-      : (typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : body.input);
+    const baseInput = typeof body.input === 'string'
+      ? (plainCompat ? normalizePlainResponsesInput(body.input) : [{ role: 'user', content: body.input }])
+      : body.input;
+    const resolved = Array.isArray(baseInput) && this.itemRefCache
+      ? this.itemRefCache.resolveInput(itemRefScope, baseInput, {
+        allowEncryptedReasoning: true,
+        stripUnencryptedReasoning: true,
+      })
+      : { input: baseInput, changed: false, stats: null };
+    const input = plainCompat && Array.isArray(resolved.input)
+      ? normalizePlainResponsesInput(resolved.input)
+      : resolved.input;
     if (!Array.isArray(input) || input.length === 0) throw httpError(400, 'input 不能为空', 'invalid_request');
     const payload = {
       ...body,
@@ -712,7 +736,7 @@ export class CodexResponsesProxy {
     delete payload.background;
     delete payload.metadata;
     delete payload.max_output_tokens;
-    return { payload, ignoredParams };
+    return { payload, ignoredParams, itemRefs: resolved.stats };
   }
 
   async #runWebSocket({

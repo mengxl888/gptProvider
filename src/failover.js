@@ -156,8 +156,8 @@ export function clearHeaders(res) {
 }
 
 // 官方 API 要求带 model；Codex 账号返回的加密推理只有 ChatGPT 后端能解开，官方 API 会以 400 拒绝，
-// 去掉后对话、工具调用和工具结果仍然完整。其余内容原样转发。
-export function fallbackBody(raw, { contentType, endpoint, defaultModel }) {
+// 去掉后对话、工具调用和工具结果仍然完整。若下游发来 Codex 生成项的 item_reference，也会一并展开为完整无状态条目。
+export function fallbackBody(raw, { contentType, endpoint, defaultModel, itemRefCache = null, apiKeyId = null }) {
   if (!raw.length || !String(contentType || '').includes('application/json')) return raw;
   let json;
   try {
@@ -172,11 +172,24 @@ export function fallbackBody(raw, { contentType, endpoint, defaultModel }) {
     changed = true;
   }
   if (endpoint === 'responses' && Array.isArray(json.input)) {
-    const input = json.input.filter((item) => !(item?.type === 'reasoning' && item.encrypted_content));
-    if (input.length !== json.input.length) {
-      json.input = input;
+    let nextInput = json.input;
+    if (itemRefCache) {
+      const resolved = itemRefCache.resolveInput(apiKeyId || 'anon', nextInput, {
+        allowEncryptedReasoning: false,
+        stripUnencryptedReasoning: false,
+        rejectUnknownNonOptional: false,
+      });
+      if (resolved.changed) {
+        nextInput = resolved.input;
+        changed = true;
+      }
+    }
+    const filtered = nextInput.filter((item) => !(item?.type === 'reasoning' && item.encrypted_content));
+    if (filtered.length !== nextInput.length) {
+      nextInput = filtered;
       changed = true;
     }
+    if (changed) json.input = nextInput;
   }
   return changed ? Buffer.from(JSON.stringify(json)) : raw;
 }

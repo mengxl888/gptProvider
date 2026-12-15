@@ -3995,6 +3995,12 @@ function logDiagnostics(r) {
       `${esc(fmtBytes(u.bytes || 0))}`, u.drainWaits && `等客户端读取 ${esc(u.drainWaits)} 次 / ${esc(fmtMs(u.drainMs))}`,
       u.requestId && `x-request-id <span class="mono">${esc(u.requestId)}</span>`,
       u.retryAfter && `retry-after <span class="mono">${esc(u.retryAfter)}</span>`,
+      u.itemRefs && `item_reference 兼容（${joinDot([
+        u.itemRefs.expanded && `还原 ${u.itemRefs.expanded} 项`,
+        u.itemRefs.droppedReasoning && `跳过推理引用 ${u.itemRefs.droppedReasoning} 项`,
+        u.itemRefs.droppedMissing && `略过失效引用 ${u.itemRefs.droppedMissing} 项`,
+        u.itemRefs.strippedInlineReasoning && `剔除未加密推理 ${u.itemRefs.strippedInlineReasoning} 项`,
+      ])}）`,
     ])}</div>${u.wire ? `<div class="small">${joinDot([
       u.wire.originator && `originator <span class="mono">${esc(u.wire.originator)}</span>`,
       u.wire.version && `version <span class="mono">${esc(u.wire.version)}</span>`,

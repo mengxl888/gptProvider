@@ -6,6 +6,7 @@ import { handleAdmin } from './admin/routes.js';
 import { AlertMonitor } from './alerts.js';
 import { AccountManager, httpError } from './codex/accounts.js';
 import { CodexRuntime } from './codex/runtime.js';
+import { ItemReferenceCache } from './codex/itemReferenceCache.js';
 import { CodexResponsesProxy } from './codex/responsesProxy.js';
 import { FastBenchmark } from './codex/fastBenchmark.js';
 import { config, exposedBeyondLoopback, hostFromHeader, isAllowedHostHeader } from './config.js';
@@ -38,7 +39,8 @@ const accounts = new AccountManager({
   featureNames: codex.featureNames,
   codexVersion: codex.version,
 });
-const upstreams = new UpstreamManager({ store, codex });
+const itemRefCache = new ItemReferenceCache();
+const upstreams = new UpstreamManager({ store, codex, itemRefCache });
 const images = new ImageLibrary({ store, dataDir: config.dataDir });
 const pricing = new PricingCatalog({ store });
 const requestLog = await openRequestLog(config.dataDir, {
@@ -55,7 +57,7 @@ if (!store.data.upstreamDailyUsageMigrated && requestLog.enabled) {
 }
 const poolRouter = new PoolRouter({ store, accounts, upstreams });
 const updater = new AppUpdater({ config });
-const accountResponses = new CodexResponsesProxy({ accounts, store, codex });
+const accountResponses = new CodexResponsesProxy({ accounts, store, codex, itemRefCache });
 const alerts = new AlertMonitor({ store, accounts, appVersion: config.appVersion });
 // 每次尝试的结果交给告警统计失败率，并由账号池自动维护短时冷却（429 限流刷新额度、代理异常避让、成功立即解除）
 requestLog.onAttempt = (event) => {
@@ -245,7 +247,7 @@ async function proxyToPool(req, res, url, keyRecord) {
         model || (name === 'responses' || name === 'chat.completions' ? requested : null)),
       handleUpstream: (target) => upstreams.proxy(req, res, {
         subPath, search: url.search,
-        body: fallbackBody(raw, { contentType: req.headers['content-type'], endpoint: name, defaultModel: requested }),
+        body: fallbackBody(raw, { contentType: req.headers['content-type'], endpoint: name, defaultModel: requested, itemRefCache, apiKeyId: req.apiKeyId ?? null }),
         upstreamId: target.id, allowFallback: false, throwOnError: true,
       }),
       backupModels: () => req.backupModels || [],
@@ -261,6 +263,8 @@ async function fallbackToUpstream(req, res, url, raw, name, err) {
     contentType: req.headers['content-type'],
     endpoint: name,
     defaultModel: store.data.settings.defaultModel,
+    itemRefCache,
+    apiKeyId: req.apiKeyId ?? null,
   });
   return upstreams.proxy(req, res, { subPath: url.pathname.slice('/v1'.length), search: url.search, body });
 }

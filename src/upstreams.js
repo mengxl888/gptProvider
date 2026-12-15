@@ -43,10 +43,11 @@ export class UpstreamManager {
   #modelCatalog = new Map();
   #weights = new Map();
 
-  constructor({ store, codex, now = () => Date.now() }) {
+  constructor({ store, codex, now = () => Date.now(), itemRefCache = null }) {
     this.store = store;
     this.codex = codex;
     this.now = now;
+    this.itemRefCache = itemRefCache;
     this.quota = new UpstreamQuota({ store, now });
   }
 
@@ -385,13 +386,13 @@ export class UpstreamManager {
         req.log?.failedAttempt?.(httpError(upstreamRes.statusCode, upstream.lastError, 'upstream_error'));
         continue;
       }
-      return this.#relay(upstream, upstreamRes, res, req.log, stripUsageChunk, tier, subPath);
+      return this.#relay(upstream, upstreamRes, res, req.log, stripUsageChunk, tier, subPath, req.apiKeyId ?? null);
     }
     throw httpError(503, '候选 API 上游的每日额度已用完或已停用', 'no_upstream');
   }
 
   // 把上游响应原样回写给下游，同时从里面取出用量、模型和错误用于日志
-  async #relay(upstream, upstreamRes, res, log, stripUsageChunk, tier, subPath) {
+  async #relay(upstream, upstreamRes, res, log, stripUsageChunk, tier, subPath, apiKeyId = null) {
     if (res.destroyed) {
       upstreamRes.destroy();
       throw Object.assign(new Error('客户端已断开'), { aborted: true, status: 499 });
@@ -461,6 +462,9 @@ export class UpstreamManager {
 
     const info = tracker ? tracker.result() : json ? parseJsonBody(Buffer.concat(json), { embedding: subPath.replace(/\/$/, '') === '/embeddings' }) : {};
     rememberResponse(info);
+    if (this.itemRefCache && subPath.replace(/\/$/, '') === '/responses' && info.outputItems?.length) {
+      this.itemRefCache.remember(apiKeyId || 'anon', info.outputItems);
+    }
     log?.resolvedModel(info.model);
     log?.usage(info.usage);
     if (info.images != null) log?.images(info.images);
@@ -556,6 +560,7 @@ class SseTracker {
   constructor() {
     this.decoder = new StringDecoder('utf8');
     this.buffer = '';
+    this.outputItems = new Map();
     this.info = { model: null, responseId: null, usage: null, serviceTier: null, earlyTier: null, terminalTier: null, error: null, errorCode: null, output: false };
   }
 
@@ -584,7 +589,17 @@ class SseTracker {
     const tier = event.response?.service_tier ?? event.service_tier;
     this.info.serviceTier = tier ?? this.info.serviceTier;
     if (event.type === 'response.created') this.info.earlyTier = tier;
-    if (['response.completed', 'response.incomplete', 'response.failed'].includes(event.type)) this.info.terminalTier = tier;
+    if (event.type === 'response.output_item.done' && event.item && typeof event.item.id === 'string' && event.item.id) {
+      this.outputItems.set(event.item.id, event.item);
+    }
+    if (['response.completed', 'response.incomplete', 'response.failed'].includes(event.type)) {
+      this.info.terminalTier = tier;
+      if (Array.isArray(event.response?.output)) {
+        for (const item of event.response.output) {
+          if (item && typeof item.id === 'string' && item.id) this.outputItems.set(item.id, item);
+        }
+      }
+    }
     const usage = toUsage(event.usage || event.response?.usage);
     if (usage) this.info.usage = usage;
     const error = event.error || (event.type === 'response.failed' ? event.response?.error : null);
@@ -595,7 +610,10 @@ class SseTracker {
   }
 
   result() {
-    return this.info;
+    return {
+      ...this.info,
+      ...(this.outputItems.size ? { outputItems: [...this.outputItems.values()] } : {}),
+    };
   }
 }
 
@@ -657,6 +675,7 @@ function parseJsonBody(buf, options) {
       images: images || null,
       error: json.error?.message || null,
       errorCode: json.error?.code || json.error?.type || null,
+      outputItems: Array.isArray(json.output) ? json.output : (Array.isArray(json.response?.output) ? json.response.output : null),
     };
   } catch {
     return {};

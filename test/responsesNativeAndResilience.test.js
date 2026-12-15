@@ -12,6 +12,7 @@ import test from 'node:test';
 
 import { AccountManager, MAX_UPSTREAM_RETRY_AFTER_MS, parseRetryAfterMs } from '../src/codex/accounts.js';
 import { AppServerClient } from '../src/codex/appServer.js';
+import { ItemReferenceCache } from '../src/codex/itemReferenceCache.js';
 import { ProxiedWebSocket } from '../src/codex/proxy.js';
 import {
   CodexResponsesProxy,
@@ -24,7 +25,7 @@ import {
   toAsciiJsonString,
 } from '../src/codex/responsesProxy.js';
 import { runTurn } from '../src/codex/turn.js';
-import { runWithFailover } from '../src/failover.js';
+import { fallbackBody, runWithFailover } from '../src/failover.js';
 import { handleResponses } from '../src/openai/responses.js';
 import { PoolRouter } from '../src/poolRouter.js';
 import { RequestLog } from '../src/requestLog.js';
@@ -1212,4 +1213,162 @@ test('CodexResponsesProxy records diag.retryAfter on WS error frames, HTTP 503 r
   const hsUpstreamDiag = reqHs.diagEvents.findLast((e) => e.upstream)?.upstream;
   assert.equal(hsUpstreamDiag.retryAfter, '315');
   assert.equal(hsUpstreamDiag.status, 503);
+});
+
+test('ItemReferenceCache transparently resolves item_reference across multi-turn Responses, isolates by API key, strips unencrypted reasoning, and expands in fallbackBody', async () => {
+  const itemRefCache = new ItemReferenceCache();
+
+  // Reproduce exact ai-sdk/openai/4.0.15 two-turn flow:
+  // Turn 1 returns reasoning (no encrypted_content), assistant commentary message (with annotations), and function_call.
+  // Turn 2 sends item_reference for rs_... and msg_..., plus function_call and function_call_output.
+  let turn = 0;
+  const { FakeWebSocket, sockets } = createMockWebSocketClass((ws, frame) => {
+    turn++;
+    queueMicrotask(() => {
+      if (turn === 1) {
+        const items = [
+          { type: 'reasoning', id: 'rs_0c461c78', summary: [{ type: 'summary_text', text: 'thinking' }] },
+          {
+            type: 'message',
+            id: 'msg_0c461c78',
+            status: 'completed',
+            role: 'assistant',
+            phase: 'commentary',
+            content: [{ type: 'output_text', text: 'Writing file now.', annotations: [{ type: 'url_citation' }] }],
+          },
+          {
+            type: 'function_call',
+            id: 'fc_0c461c78',
+            status: 'completed',
+            call_id: 'call_write_1',
+            name: 'Write',
+            arguments: '{"path":"a.txt"}',
+          },
+        ];
+        ws.emitJson({ type: 'response.created', response: { id: 'resp_t1', object: 'response', status: 'in_progress', model: frame.model } });
+        items.forEach((item, output_index) => ws.emitJson({ type: 'response.output_item.done', output_index, item }));
+        ws.emitJson({
+          type: 'response.completed',
+          response: { id: 'resp_t1', object: 'response', status: 'completed', model: frame.model, output: items },
+        });
+        return;
+      }
+      const finalMsg = {
+        type: 'message',
+        id: 'msg_t2',
+        status: 'completed',
+        role: 'assistant',
+        phase: 'final_answer',
+        content: [{ type: 'output_text', text: 'All done.' }],
+      };
+      ws.emitJson({ type: 'response.created', response: { id: 'resp_t2', object: 'response', status: 'in_progress', model: frame.model } });
+      ws.emitJson({ type: 'response.output_item.done', output_index: 0, item: finalMsg });
+      ws.emitJson({
+        type: 'response.completed',
+        response: { id: 'resp_t2', object: 'response', status: 'completed', model: frame.model, output: [finalMsg] },
+      });
+    });
+  });
+
+  const proxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-ref', label: 'Pro', email: 'pro@example.invalid', planType: 'pro', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-ref', accountId: 'ws-ref' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.3-astra', responsesTransport: 'websocket', serviceTierMode: 'client' } } },
+    codex: { version: '0.177.4' },
+    WebSocketImpl: FakeWebSocket,
+    itemRefCache,
+  });
+
+  const tools = [{ type: 'function', name: 'Write', parameters: { type: 'object', properties: {} } }];
+
+  // Turn 1 under key-A
+  const req1 = request({ 'user-agent': 'ai-sdk/openai/4.0.15' });
+  req1.apiKeyId = 'key-A';
+  const res1 = new ResponseSink();
+  await proxy.handle(req1, res1, { model: 'gpt-6.3-astra', input: [{ role: 'user', content: 'Write a.txt' }], tools, stream: false });
+  assert.equal(res1.statusCode, 200);
+
+  // Turn 2 under key-A sends item_reference for rs_0c461c78 and msg_0c461c78
+  const req2 = request({ 'user-agent': 'ai-sdk/openai/4.0.15' });
+  req2.apiKeyId = 'key-A';
+  const res2 = new ResponseSink();
+  await proxy.handle(req2, res2, {
+    model: 'gpt-6.3-astra',
+    tools,
+    stream: false,
+    input: [
+      { role: 'user', content: 'Write a.txt' },
+      { type: 'item_reference', id: 'rs_0c461c78' },
+      { type: 'item_reference', id: 'msg_0c461c78' },
+      { type: 'function_call', call_id: 'call_write_1', name: 'Write', arguments: '{"path":"a.txt"}' },
+      { type: 'function_call_output', call_id: 'call_write_1', output: 'ok' },
+    ],
+  });
+  assert.equal(res2.statusCode, 200);
+  assert.equal(res2.json.id, 'resp_t2');
+  const sentTurn2 = sockets.at(-1).sent.at(-1);
+  // rs_0c461c78 (no encrypted_content) dropped; msg_0c461c78 expanded cleanly without id/status/annotations!
+  assert.deepEqual(sentTurn2.input, [
+    { role: 'user', content: 'Write a.txt' },
+    { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'Writing file now.' }] },
+    { type: 'function_call', call_id: 'call_write_1', name: 'Write', arguments: '{"path":"a.txt"}' },
+    { type: 'function_call_output', call_id: 'call_write_1', output: 'ok' },
+  ]);
+  const diag2 = req2.diagEvents.findLast((e) => e.upstream)?.upstream;
+  assert.deepEqual(diag2.itemRefs, { expanded: 1, droppedReasoning: 1, droppedMissing: 0, strippedInlineReasoning: 0 });
+
+  // API key isolation: key-B must NOT read key-A's cached msg_0c461c78 (treated as miss -> dropped safely, never leaked!)
+  const resolvedB = itemRefCache.resolveInput('key-B', [
+    { role: 'user', content: 'hi' },
+    { type: 'item_reference', id: 'msg_0c461c78' },
+    { type: 'item_reference', id: 'rs_unknown_after_restart' },
+  ]);
+  assert.deepEqual(resolvedB.input, [{ role: 'user', content: 'hi' }]);
+  assert.deepEqual(resolvedB.stats, { expanded: 0, droppedReasoning: 1, droppedMissing: 1, strippedInlineReasoning: 0 });
+
+  // Uncached non-optional item_reference (e.g. fc_unknown) rejects with clear 400 stored_item_reference_unsupported
+  assert.throws(
+    () => itemRefCache.resolveInput('key-B', [{ type: 'item_reference', id: 'fc_unknown_1' }]),
+    { status: 400, code: 'stored_item_reference_unsupported' },
+  );
+
+  // Encrypted reasoning item_reference expands for Codex, and is stripped in fallbackBody (while msg_ expands for API upstream!)
+  itemRefCache.remember('key-A', [
+    { type: 'reasoning', id: 'rs_enc_1', summary: [{ type: 'summary_text', text: 's' }], encrypted_content: 'cipher_blob' },
+  ]);
+  const resolvedCodex = itemRefCache.resolveInput('key-A', [
+    { type: 'item_reference', id: 'rs_enc_1' },
+    { type: 'reasoning', id: 'rs_inline_plain', summary: [] },
+    { type: 'item_reference', id: 'msg_0c461c78' },
+  ]);
+  assert.deepEqual(resolvedCodex.input, [
+    { type: 'reasoning', summary: [{ type: 'summary_text', text: 's' }], encrypted_content: 'cipher_blob' },
+    { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'Writing file now.' }] },
+  ]);
+  assert.equal(resolvedCodex.stats.strippedInlineReasoning, 1);
+
+  const rawFallback = Buffer.from(JSON.stringify({
+    model: 'gpt-6.3-astra',
+    input: [
+      { role: 'user', content: 'next' },
+      { type: 'item_reference', id: 'rs_enc_1' },
+      { type: 'item_reference', id: 'msg_0c461c78' },
+      { type: 'item_reference', id: 'fc_0c461c78' },
+    ],
+  }));
+  const rewritten = JSON.parse(fallbackBody(rawFallback, {
+    contentType: 'application/json',
+    endpoint: 'responses',
+    defaultModel: 'gpt-6.3-astra',
+    itemRefCache,
+    apiKeyId: 'key-A',
+  }).toString('utf8'));
+  assert.deepEqual(rewritten.input, [
+    { role: 'user', content: 'next' },
+    { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'Writing file now.' }] },
+    { type: 'function_call', call_id: 'call_write_1', name: 'Write', arguments: '{"path":"a.txt"}' },
+  ]);
+  proxy.closeSessions();
 });
