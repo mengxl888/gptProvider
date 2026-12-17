@@ -933,7 +933,7 @@ export class AccountManager {
 
   #mergeCooldownEntries(acct, mod) {
     if (acct && mod) {
-      const primary = mod.until >= acct.until ? mod : acct;
+      const primary = mod.until > acct.until ? mod : acct;
       return {
         ...primary,
         until: Math.max(acct.until, mod.until),
@@ -1021,20 +1021,31 @@ export class AccountManager {
 
   // 根据每次上游尝试的真实结果自动维护账号短时冷却（429 限流、代理连接失败、过载、上游连接异常）：
   // - 503 过载若带 model，则按 (账号, 模型) 隔离冷却，避免单个模型过载误伤同一账号上的其他模型；
+  //   但若同一账号同时出现 >= 2 个不同模型活跃过载，立即升级为账号级冷却保护（shield），阻止第 3/4/5 个模型继续撞击上游；
   // - 遵循上游 Retry-After 最长至 600s（10 分钟）；收到长 Retry-After（>2s）或连续 2 次以上过载/限流后开启冷却保护（shield）；
-  // - 冷却期间新会话优先分流到其他空闲健康账号，成功后立即解除对应冷却；下游输入错误不触发冷却。
+  // - 仅当成功尝试的开始时间 startedAt >= 冷却记录时间 updatedAt 时才解除冷却，防止先发起的在途旧请求晚到 200 误清刚生效的 503 冷却。
   observeAttempt(event, now = Date.now()) {
     const id = event?.id;
     if (!id || !this.store.getAccount(id)) return;
     const modelKey = normalizeModelKey(event.model);
+    const startedAt = Number.isFinite(event.startedAt) ? event.startedAt : now;
     if (event.ok) {
-      this.cooldowns.delete(id);
+      const acctEntry = this.cooldowns.get(id);
+      if (acctEntry && startedAt >= (acctEntry.updatedAt ?? 0)) {
+        this.cooldowns.delete(id);
+      }
       if (modelKey) {
-        this.modelCooldowns.delete(`${id}\0${modelKey}`);
+        const key = `${id}\0${modelKey}`;
+        const modEntry = this.modelCooldowns.get(key);
+        if (modEntry && startedAt >= (modEntry.updatedAt ?? 0)) {
+          this.modelCooldowns.delete(key);
+        }
       } else {
         const prefix = `${id}\0`;
-        for (const key of [...this.modelCooldowns.keys()]) {
-          if (key.startsWith(prefix)) this.modelCooldowns.delete(key);
+        for (const [key, modEntry] of [...this.modelCooldowns.entries()]) {
+          if (key.startsWith(prefix) && startedAt >= (modEntry.updatedAt ?? 0)) {
+            this.modelCooldowns.delete(key);
+          }
         }
       }
       return;
@@ -1057,10 +1068,11 @@ export class AccountManager {
         || failures >= 2
         || (prev && prev.until > now && prev.shield),
       );
+      const until = Math.max(prev?.until || 0, now + durationMs);
       this.modelCooldowns.delete(key);
       this.modelCooldowns.set(key, {
         model: modelKey,
-        until: Math.max(prev?.until || 0, now + durationMs),
+        until,
         reason: 'overloaded',
         status,
         code,
@@ -1071,6 +1083,34 @@ export class AccountManager {
       });
       while (this.modelCooldowns.size > MAX_MODEL_COOLDOWNS) {
         this.modelCooldowns.delete(this.modelCooldowns.keys().next().value);
+      }
+      // 多模型同时过载（>= 2 个不同模型处于活跃 503 冷却）说明已升级为账号级限流，立即激活账号级冷却保护。
+      const prefix = `${id}\0`;
+      let activeOverloadedModels = 0;
+      let maxUntil = until;
+      for (const [mKey, mEntry] of this.modelCooldowns.entries()) {
+        if (!mKey.startsWith(prefix)) continue;
+        if (mEntry.reason === 'overloaded' && mEntry.until > now) {
+          activeOverloadedModels++;
+          if (mEntry.until > maxUntil) maxUntil = mEntry.until;
+        }
+      }
+      if (activeOverloadedModels >= 2) {
+        const prevAcct = this.cooldowns.get(id);
+        const acctFailures = Math.max(
+          activeOverloadedModels,
+          (prevAcct && prevAcct.until > now - COOLDOWN_MEMORY_MS ? prevAcct.failures : 0) + 1,
+        );
+        this.cooldowns.set(id, {
+          until: Math.max(prevAcct?.until || 0, maxUntil),
+          reason: 'overloaded',
+          status,
+          code,
+          failures: acctFailures,
+          retryAfterMs: retryMs,
+          shield: true,
+          updatedAt: now,
+        });
       }
       return;
     }

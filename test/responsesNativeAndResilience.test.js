@@ -16,6 +16,7 @@ import { ItemReferenceCache } from '../src/codex/itemReferenceCache.js';
 import { ProxiedWebSocket } from '../src/codex/proxy.js';
 import {
   CodexResponsesProxy,
+  PRIORITY_DOWNGRADE_TTL_MS,
   WS_IDLE_PING_MS,
   WS_IDLE_TTL_MS,
   WsSessionEntry,
@@ -1371,4 +1372,160 @@ test('ItemReferenceCache transparently resolves item_reference across multi-turn
     { type: 'function_call', call_id: 'call_write_1', name: 'Write', arguments: '{"path":"a.txt"}' },
   ]);
   proxy.closeSessions();
+});
+
+test('Codex 0.178.0 alignment: client_metadata.originator matches handshake, default x-codex-exclude-stream-fields, memory_consolidation strip, and 4h priority downgrade TTL', async () => {
+  assert.equal(PRIORITY_DOWNGRADE_TTL_MS, 4 * 3600_000);
+
+  // 1. memory_consolidation turn_trigger is stripped in codex_cli_rs mode
+  const cleanedMeta = JSON.parse(sanitizeTurnMetadata(
+    JSON.stringify({ thread_id: 't1', turn_trigger: 'memory_consolidation', installation_id: 'old-id' }),
+    { installationId: 'acct-id', pinInstallationId: true, sanitizeDeviceMetadata: true, originator: 'codex_cli_rs' },
+  ));
+  assert.equal(cleanedMeta.turn_trigger, undefined);
+  assert.equal(cleanedMeta.installation_id, 'acct-id');
+  assert.equal(cleanedMeta.thread_id, 't1');
+
+  // 2. WebSocket path overrides foreign client_metadata.originator and fills default x-codex-exclude-stream-fields
+  const { FakeWebSocket, sockets } = createMockWebSocketClass((ws, frame) => {
+    queueMicrotask(() => {
+      ws.emitJson({ type: 'response.created', response: { id: 'resp_0178_ws', object: 'response', status: 'in_progress', model: frame.model } });
+      ws.emitJson({ type: 'response.output_text.delta', delta: 'ok' });
+      ws.emitJson({ type: 'response.completed', response: { id: 'resp_0178_ws', object: 'response', status: 'completed', model: frame.model, output: [] } });
+    });
+  });
+  const wsProxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-178', label: 'Pro', email: 'pro@example.invalid', planType: 'pro', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-178', accountId: 'ws-178' }),
+      installationId: () => 'acct-install-178',
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket', userAgentMode: 'always', serviceTierMode: 'client' } } },
+    codex: { version: '0.178.0' },
+    WebSocketImpl: FakeWebSocket,
+  });
+
+  await wsProxy.handle(
+    request({ 'user-agent': 'Codex Desktop/0.178.0-alpha.5 (Windows 10.0.26200; x86_64) unknown' }),
+    new ResponseSink(),
+    {
+      model: 'gpt-6.1-sol',
+      input: 'hi',
+      tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+      client_metadata: { originator: 'Codex Desktop', custom_tag: 'keep-me' },
+      stream: false,
+    },
+  );
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].headers.originator, 'codex_cli_rs');
+  assert.equal(sockets[0].headers['x-codex-exclude-stream-fields'], 'delta.sequence_number,reasoning.added.encrypted_content');
+  assert.equal(sockets[0].sent[0].client_metadata.originator, 'codex_cli_rs');
+  assert.equal(sockets[0].sent[0].client_metadata.custom_tag, 'keep-me');
+  wsProxy.closeSessions();
+
+  // 3. HTTP SSE path also aligns client_metadata.originator when client_metadata is present, without injecting it when absent
+  const httpBodies = [];
+  const httpHeaders = [];
+  const httpProxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-178-http', label: 'Pro', email: 'pro@example.invalid', planType: 'pro', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-178', accountId: 'ws-178' }),
+      installationId: () => 'acct-install-178',
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'http', userAgentMode: 'always', serviceTierMode: 'client' } } },
+    codex: { version: '0.178.0' },
+    fetchImpl: async (_url, init) => {
+      httpHeaders.push(init.headers);
+      httpBodies.push(JSON.parse(init.body));
+      const sse = [
+        `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_0178_http', object: 'response', status: 'in_progress', model: 'gpt-6.1-sol' } })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_0178_http', object: 'response', status: 'completed', model: 'gpt-6.1-sol', output: [] } })}\n\n`,
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+
+  await httpProxy.handle(
+    request({ 'user-agent': 'zed/0.178.0' }),
+    new ResponseSink(),
+    {
+      model: 'gpt-6.1-sol',
+      input: 'hi',
+      tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } }],
+      client_metadata: { originator: 'zed', installation_id: 'foreign-http-id' },
+      stream: false,
+    },
+  );
+  assert.equal(httpHeaders[0]['x-codex-exclude-stream-fields'], 'delta.sequence_number,reasoning.added.encrypted_content');
+  assert.equal(httpBodies[0].client_metadata.originator, 'codex_cli_rs');
+  assert.equal(httpBodies[0].client_metadata.installation_id, 'acct-install-178');
+});
+
+test('AccountManager guards active cooldown against stale in-flight 200 OK and escalates >=2 overloaded models to account-wide Cooling Shield', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stale-ok-multi-'));
+  const db = new DatabaseSync(':memory:');
+  t.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  const store = new Store(dir);
+  store.data.accounts = [
+    { id: 'pro1', label: 'Pro 1', email: 'seamateo@example.invalid', planType: 'pro', status: 'ready', enabled: true, weight: 1 },
+  ];
+  store.data.activeAccountId = 'pro1';
+  const m = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: new Set() });
+  t.after(() => m.shutdown());
+
+  const t0 = Math.floor(Date.now() / 1000) * 1000;
+
+  // 1. Stale in-flight 200 OK (started BEFORE 503 recorded) must NOT wipe active cooldown!
+  // Request A starts at t0, Request B fails 503 (Retry-After: 306s) at t0 + 8s, Request A finishes 200 OK at t0 + 14s.
+  m.observeAttempt({ id: 'pro1', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '306', model: 'gpt-6.1-terra', startedAt: t0 + 2_000 }, t0 + 8_000);
+  assert.equal(m.isCoolingShielded('pro1', t0 + 14_000, 'gpt-6.1-terra'), true);
+
+  m.observeAttempt({ id: 'pro1', ok: true, status: 200, model: 'gpt-6.1-terra', startedAt: t0 }, t0 + 14_000);
+  assert.equal(m.isCoolingShielded('pro1', t0 + 14_000, 'gpt-6.1-terra'), true, 'older in-flight 200 OK must not wipe newer 503 cooldown');
+
+  // Fresh probe started AFTER cooldown was set (startedAt >= updatedAt) DOES clear it
+  m.observeAttempt({ id: 'pro1', ok: true, status: 200, model: 'gpt-6.1-terra', startedAt: t0 + 320_000 }, t0 + 322_000);
+  assert.equal(m.isCooling('pro1', t0 + 322_000, 'gpt-6.1-terra'), false);
+
+  // 2. Single-model 503 stays isolated; 2nd distinct model hitting 503 escalates to account-wide Cooling Shield!
+  const t1 = t0 + 400_000;
+  m.observeAttempt({ id: 'pro1', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '304', model: 'gpt-6.3-astra' }, t1);
+  assert.equal(m.isCoolingShielded('pro1', t1, 'gpt-6.3-astra'), true);
+  assert.equal(m.isCoolingShielded('pro1', t1, 'gpt-6.2-sol'), false, 'single overloaded model stays isolated');
+  assert.equal(m.isCoolingShielded('pro1', t1, 'gpt-6.1-terra'), false);
+
+  // 2nd distinct model hits 503 at t1 + 10s -> escalates to account-wide Cooling Shield covering 3rd/4th/5th models!
+  m.observeAttempt({ id: 'pro1', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '330', model: 'gpt-6.2-sol' }, t1 + 10_000);
+  assert.equal(m.isCoolingShielded('pro1', t1 + 10_000, 'gpt-6.1-terra'), true, '3rd model blocked by account-wide escalation');
+  assert.equal(m.isCoolingShielded('pro1', t1 + 10_000, 'gpt-6-luna'), true, '4th model blocked by account-wide escalation');
+  const listed = m.list().find((a) => a.id === 'pro1');
+  assert.equal(listed.cooldownShield, true);
+  assert.equal(listed.cooldownModel, null, 'account-wide escalation clears single-model label in list()');
+  assert.throws(
+    () => m.pickAccount({ model: 'gpt-6.1-terra', now: t1 + 10_000 }),
+    (err) => err.status === 503 && err.coolingShield === true && err.retryAfter === 330,
+  );
+
+  // Stale 200 OK from an earlier in-flight 3rd-model request must NOT wipe the account-wide escalated shield!
+  m.observeAttempt({ id: 'pro1', ok: true, status: 200, model: 'gpt-6-luna', startedAt: t1 + 2_000 }, t1 + 15_000);
+  assert.equal(m.isCoolingShielded('pro1', t1 + 15_000, 'gpt-6.1-terra'), true);
+
+  // 3. Verify RequestLog forwards startedAt on both failedAttempt() and end()
+  const observed = [];
+  const log = new RequestLog(db);
+  log.onAttempt = (ev) => observed.push(ev);
+  const entry = log.begin({ endpoint: 'responses', source: 'api', model: 'gpt-6.1-terra' });
+  entry.account(store.data.accounts[0]);
+  const attemptStart = entry.attemptStartedAt;
+  assert.ok(Number.isFinite(attemptStart));
+  entry.failedAttempt({ status: 503, code: 'server_is_overloaded', message: 'overloaded', retryAfter: '306' });
+  entry.account(store.data.accounts[0]);
+  const secondStart = entry.attemptStartedAt;
+  entry.end({ statusCode: 200 });
+  assert.equal(observed.length, 2);
+  assert.equal(observed[0].ok, false);
+  assert.equal(observed[0].startedAt, attemptStart);
+  assert.equal(observed[1].ok, true);
+  assert.equal(observed[1].startedAt, secondStart);
 });

@@ -30,7 +30,7 @@ const TURN_STATE_TTL_MS = 6 * 3600_000;
 const TURN_STATE_MAX = 500;
 // 当账号在 client 档位模式下发送 priority（Fast）却被上游降级回标准档或返回 503 过载时，
 // 在该窗口内对该 (账号, 模型) 自动回落标准档，避免反复撞击过载的 Fast 池并导致每回合销毁 WS 连接（WS 复用率归零）。
-const PRIORITY_DOWNGRADE_TTL_MS = 30 * 60_000;
+export const PRIORITY_DOWNGRADE_TTL_MS = 4 * 3600_000;
 const PRIORITY_DOWNGRADE_MAX = 500;
 export const RESPONSES_TRANSPORTS = ['websocket', 'auto', 'http'];
 export const DEFAULT_RESPONSES_TRANSPORT = 'websocket';
@@ -51,8 +51,10 @@ const PLAIN_COMPAT_STRIP_PARAMS = [
   'prompt_cache_retention', 'safety_identifier', 'moderation', 'multi_agent', 'user',
 ];
 const DEFAULT_PLAIN_INSTRUCTIONS = 'You are a helpful assistant.';
-// 对齐 codex-rs/core/src/client.rs build_responses_headers：默认裁剪工具回显与逐项归因，不改动消息或增量结构。
+// 对齐 codex-rs/core/src/client.rs build_responses_headers / with_default_stream_exclusions：
+// 默认裁剪工具回显、逐项归因与流式冗余字段，不改动消息或增量结构。
 const DEFAULT_CODEX_EXCLUDE = 'tools,usage.attribution';
+const DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS = 'delta.sequence_number,reasoning.added.encrypted_content';
 // 统一伪装为 codex_cli_rs 时剥离的桌面端 / exec 专属 turn_trigger，避免与 originator=codex_cli_rs 冲突
 const NON_CLI_TURN_TRIGGERS = new Set([
   'composer',
@@ -61,6 +63,7 @@ const NON_CLI_TURN_TRIGGERS = new Set([
   'edit_user_message',
   'thread_title',
   'thread_description',
+  'memory_consolidation',
   'exec',
 ]);
 const REQUEST_HEADERS = [
@@ -387,12 +390,18 @@ export class CodexResponsesProxy {
             routingHint: clip(headers['x-codex-routing-hint'], 120),
             ...(headers['x-codex-installation-id'] ? { installationId: true } : {}),
           };
+          const httpWirePayload = httpPayloadForWire(payload, {
+            installationId: accountInstallationId,
+            pinInstallationId,
+            sanitizeDeviceMetadata,
+            originator: headers.originator,
+          });
           upstream = await this.#fetchFor(account, this.httpUrl, {
             method: 'POST',
             redirect: 'error',
             signal: abort.signal,
             headers,
-            body: JSON.stringify(payload),
+            body: JSON.stringify(httpWirePayload),
           });
           diag.status = upstream.status;
           diag.requestId = clip(upstream.headers.get('x-request-id'), 80);
@@ -1078,9 +1087,12 @@ export class CodexResponsesProxy {
     for (const name of REQUEST_HEADERS) {
       if (typeof clientHeaders[name] === 'string') headers[name] = clientHeaders[name];
     }
-    // 对齐 codex-rs/core/src/client.rs build_responses_headers（#62863 / #63219）：补齐官方默认裁剪头
+    // 对齐 codex-rs/core/src/client.rs build_responses_headers / with_default_stream_exclusions（#62863 / #63219 / 0.178.0）：补齐官方默认裁剪头
     if (!headers['x-codex-exclude']) {
       headers['x-codex-exclude'] = DEFAULT_CODEX_EXCLUDE;
+    }
+    if (!headers['x-codex-exclude-stream-fields']) {
+      headers['x-codex-exclude-stream-fields'] = DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS;
     }
     // 对齐 codex-rs/core/src/client.rs add_responses_installation_id（#65183）：
     // 统一伪装或非 Codex 客户端请求时，一律绑定到该账号自己的持久化 installation_id，
@@ -1295,6 +1307,29 @@ export function sanitizeTurnMetadata(raw, {
   }
 }
 
+function httpPayloadForWire(payload, {
+  installationId = null, pinInstallationId = false, sanitizeDeviceMetadata = false, originator = 'codex_cli_rs',
+} = {}) {
+  const rawMeta = payload.client_metadata;
+  if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) return payload;
+  const meta = { ...rawMeta };
+  // 对齐 openai/codex 0.178.0 (#68053)：若请求体自带 client_metadata，确保 originator 与 HTTP 头一致。
+  if (originator) meta.originator = originator;
+  if (installationId && pinInstallationId) {
+    if ('x-codex-installation-id' in meta) meta['x-codex-installation-id'] = installationId;
+    if ('installation_id' in meta) meta.installation_id = installationId;
+  }
+  if (typeof meta['x-codex-turn-metadata'] === 'string') {
+    meta['x-codex-turn-metadata'] = sanitizeTurnMetadata(meta['x-codex-turn-metadata'], {
+      installationId,
+      pinInstallationId,
+      sanitizeDeviceMetadata,
+      originator,
+    });
+  }
+  return { ...payload, client_metadata: meta };
+}
+
 // 官方 WebSocket v2 帧格式（codex-rs/codex-api/src/common.rs ResponseCreateWsRequest + core/src/client.rs）：
 // 1. type 置顶，紧跟 model、stream、service_tier；
 // 2. 复用连接时不再重发每回合 HTTP 头，官方客户端把 Responses Lite、x-codex-turn-state、W3C Trace、
@@ -1310,6 +1345,9 @@ function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null, {
       else if (typeof v === 'number' || typeof v === 'boolean') meta[k] = String(v);
     }
   }
+  // 对齐 openai/codex 0.178.0 (#68053)：client_metadata.originator 始终与握手 originator 头一致，
+  // 防止伪装为 codex_cli_rs 时下游请求体里残留 Codex Desktop / codex_vscode / zed 等异构 originator。
+  if (originator) meta.originator = originator;
   const fill = (key, value) => {
     if (meta[key] == null && typeof value === 'string' && value) meta[key] = value;
   };

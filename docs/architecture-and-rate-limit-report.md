@@ -1,6 +1,6 @@
 # gptProvider 架构与限流防护策略技术报告
 
-> **基线版本**：`v1.7.10` · **内置 Codex 运行时**：`@openai/codex ^0.177.3`（运行时可升级至 `0.177.4+`） · **运行环境**：Node.js `>= 22.13`（零外部网络/代理运行依赖） · **测试基线**：`466 / 466` 单元测试通过
+> **基线版本**：`v1.7.11` · **内置 Codex 运行时**：`@openai/codex ^0.178.0` · **运行环境**：Node.js `>= 22.13`（零外部网络/代理运行依赖） · **测试基线**：`468 / 468` 单元测试通过
 
 ---
 
@@ -181,9 +181,9 @@ flowchart LR
 1. **WS v2 15 分钟空闲复用 + 45 秒 Ping 保活（`v1.7.8`）**：
    - `WS_IDLE_TTL_MS` 从 `5 分钟` 延长至 **`15 分钟`**（连接池上限 `64` 条），覆盖人类阅读代码、思考、修改文件导致的 5–15 分钟对话间隔，第二轮直接复用热 WS v2 连接（`wsReused: true`），避免被迫发起冷握手撞上上游过载池。
    - 空闲入池期间，每 **`45 秒`**（`WS_IDLE_PING_MS`）通过 `ProxiedWebSocket.ping()` 发送 RFC 6455 Ping (`0x09`) 保活帧，保持 Cloudflare / NAT / SOCKS5 隧道存活，并在探测失败时提前驱逐半开死连接。
-2. **Priority（Fast）档位 30 分钟自动降级熔断（`v1.7.6`）**：
+2. **Priority（Fast）档位 4 小时自动降级熔断（`v1.7.6` → `v1.7.11`）**：
    - 此前在 `serviceTierMode = "client"` 下，部分客户端请求 `service_tier: "priority"`，若账号/模型不支持 Fast，上游会在终态降级回 `default` 或直接返回 `503 server_is_overloaded`，导致每回合校验档位不匹配而销毁 WS（复用率跌至 0%）。
-   - 现按 `(accountId, model)` 维护 **`30 分钟`** 熔断窗口（`PRIORITY_DOWNGRADE_TTL_MS`）：一旦上游降级回标准档或返回 priority 503，网关立即自动回落标准档重试，并在 30 分钟内去掉 `service_tier=priority` 与 `;tier=priority` 路由提示；首回合已建在标准池的健康 WS 直接收入标准池，下一回合起 WS 复用率立即恢复至 **100%**。显式强制 `fast` 模式仍保持原有强制行为。
+   - 现按 `(accountId, model)` 维护 **`4 小时`** 熔断窗口（`PRIORITY_DOWNGRADE_TTL_MS`，`v1.7.11` 由 30 分钟延长至 4 小时）：一旦上游降级回标准档或返回 priority 503，网关立即自动回落标准档重试，并在 4 小时内去掉 `service_tier=priority` 与 `;tier=priority` 路由提示；首回合已建在标准池的健康 WS 直接收入标准池，下一回合起 WS 复用率立即恢复至 **100%**。显式强制 `fast` 模式仍保持原有强制行为。
 
 ### 4.4 防线 4：事后精准冷却、按模型隔离与冷却保护盾（Cooling Shield）
 
@@ -191,7 +191,7 @@ flowchart LR
 
 | 触发错误类型 | 作用范围 | 冷却时长策略 | 是否触发 Cooling Shield | 备注 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`503` 过载** (`server_is_overloaded` / `server_overloaded` / `serverOverloaded` / `policy_capacity_unavailable`) | **按 `(账号, 模型)` 隔离**（无 `model` 时回退账号级） | 指数退避 `15s → 30s → 60s → 120s`；若上游返回 `Retry-After`（秒数或 HTTP 日期），取 `max(退避, Retry-After)` **上限 `600s`（10 分钟）** | 是：上游 `Retry-After > 2s` **首击即开启**；否则连续失败 **`≥ 2` 次** 开启 | `gpt-6.3-astra` 过载不阻塞同号 `gpt-6.2-sol` / `gpt-6.1-sol`；该模型单次 200 成功立即清零 |
+| **`503` 过载** (`server_is_overloaded` / `server_overloaded` / `serverOverloaded` / `policy_capacity_unavailable`) | **单模型按 `(账号, 模型)` 隔离；同号同时 ≥ 2 个不同模型活跃过载时自动升级为账号级** | 指数退避 `15s → 30s → 60s → 120s`；若上游返回 `Retry-After`（秒数或 HTTP 日期），取 `max(退避, Retry-After)` **上限 `600s`（10 分钟）** | 是：上游 `Retry-After > 2s` **首击即开启**；否则连续失败 **`≥ 2` 次** 或 **≥ 2 模型过载升级** 时开启 | 单模型抖动不误伤同号其他模型；多模型同时 503 时立即全号熔断；仅 `startedAt >= updatedAt` 的新请求 200 成功才解除冷却（防止先发起的在途旧请求晚到 200 误清刚生效的冷却） |
 | **`429` 限流** | **账号级** | 默认 `30s`；若有 `Retry-After`，取 `max(15s, Retry-After)` **上限 `600s`** | 是：`Retry-After > 2s` 首击开启，或连续 `≥ 2` 次开启 | 同时触发限频额度刷新（`60s` 冷却） |
 | **代理故障** (`proxy_error`) | **账号级** | 指数退避 `15s → 30s → 60s → 120s` | 否（仍优先避让其他健康号） | 修改代理配置立即清除冷却与传输池 |
 | **鉴权异常** (`401 / 403 / account_auth_failed`) | **账号级** | 指数退避 `30s → 60s → 120s` | 否 | WS/HTTP 首次 401 自动刷新令牌重试一次；仍失效或 `token_revoked` 自动标记账号失效 |
@@ -220,7 +220,7 @@ flowchart LR
 
 ---
 
-## 5. 从限流频发到稳定运行的演进复盘（`v1.6.0 → v1.7.10`）
+## 5. 从限流频发到稳定运行的演进复盘（`v1.6.0 → v1.7.11`）
 
 | 版本 | 线上核心痛点 | 定位出的根本原因 | 落地机制与效果 |
 | :--- | :--- | :--- | :--- |
@@ -232,6 +232,7 @@ flowchart LR
 | **`v1.7.8`** | 人工对话停顿 5 分钟后第二轮立刻 503，随后每 6–8 秒被客户端撞死 | WS 空闲 TTL 仅 5 分钟且无 Ping 保活；冷却被截断在 120s 且全冷却时仍放行请求打上游 | WS 空闲延长至 **15 分钟 + 45 秒 Ping 保活**；遵循 `Retry-After` 至 **600s**；**按 `(账号, 模型)` 隔离过载冷却**；上线 **Cooling Shield** 彻底阻断冷却期撞击 |
 | **`v1.7.9`** | `@ai-sdk/openai` 多轮工具调用在首次输出推理后报 `404 Item not found` | 客户端默认 `store: true` 发送 `item_reference`，而 Codex 后端强制 `store: false` | 新增 `ItemReferenceCache` 透明展开历史引用并打通 API 上游兜底 |
 | **`v1.7.10`** | 宽屏下后台账号列表左右留白多 | `.main` 存在 `1240px` 宽度上限 | 全屏响应式布局并放宽精简表邮箱/额度列宽 |
+| **`v1.7.11`** | Pro 单号并发请求下 503 冷却被晚到 200 误清、多模型 503 逐个撞击；`codex 0.178.0` 新增 `client_metadata.originator` 产生异构客户端冲突 | 先发起的在途请求晚到 200 无条件清冷却；单模型隔离未对多模型同时过载升级；`wsCreateFrame` 未覆盖 `client_metadata.originator` 且缺少 `x-codex-exclude-stream-fields` | 对齐 `@openai/codex 0.178.0`（锁定 `client_metadata.originator`、补齐 `x-codex-exclude-stream-fields`、剥离 `memory_consolidation`）；引入 `startedAt` 防旧 200 清冷却竞态；≥ 2 模型过载自动升级账号级 Cooling Shield；`priority` 降级缓存延长至 **4 小时** |
 
 ---
 
@@ -243,7 +244,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **原生转发传输（`responsesTransport`）** | `websocket`（仅 WebSocket v2） | 与官方 Codex CLI 行为完全一致，充分利用 15m 长连接与 45s Ping 保活 |
 | **User-Agent 模式（`userAgentMode`）** | `always` | 统一为官方 `codex_cli_rs` 身份，同时启用 `installation_id` 锁定与 `turn-metadata` 设备指纹清洗 |
-| **速度档位（`serviceTierMode`）** | `client`（或全池仅标准档时选 `standard`） | `client` 配合 30 分钟自动降级熔断兼顾 Pro Fast 与 Plus/过载稳态 |
+| **速度档位（`serviceTierMode`）** | `client`（或全池仅标准档时选 `standard`） | `client` 配合 4 小时自动降级熔断兼顾 Pro Fast 与 Plus/过载稳态 |
 | **账号代理 IP** | **严格一账号一独立静态住宅/干净独享 SOCKS5 IP** | 关注后台列表，消除任何红色 `共用 IP（+N）` 告警 |
 | **调用策略（`accountStrategy`）** | `api_key`（按 Key 分配） | 最大化缓存命中与 IP 行为一致性，核心业务 Key 可手动固定主号 |
 | **单账号限额** | 并发 `2–3` 路 / 每分钟 `20–30` 次 | 防止突发并发触发短窗口限流；Pro 20x 号可适度放宽至并发 3 |
