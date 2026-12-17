@@ -1,6 +1,6 @@
 # gptProvider 架构与限流防护策略技术报告
 
-> **基线版本**：`v1.7.11` · **内置 Codex 运行时**：`@openai/codex ^0.178.0` · **运行环境**：Node.js `>= 22.13`（零外部网络/代理运行依赖） · **测试基线**：`468 / 468` 单元测试通过
+> **基线版本**：`v1.7.12` · **内置 Codex 运行时**：`@openai/codex ^0.178.0` · **运行环境**：Node.js `>= 22.13`（零外部网络/代理运行依赖） · **测试基线**：`471 / 471` 单元测试通过
 
 ---
 
@@ -178,9 +178,10 @@ flowchart LR
 ### 4.3 防线 3：WS v2 15 分钟空闲保活与 Fast 档位过载熔断
 这两项机制直接消除了此前 Pro/Plus 账号在“多轮对话间隔 5 分钟后”或“Fast 档位被降级后”的高频 503 过载问题：
 
-1. **WS v2 15 分钟空闲复用 + 45 秒 Ping 保活（`v1.7.8`）**：
-   - `WS_IDLE_TTL_MS` 从 `5 分钟` 延长至 **`15 分钟`**（连接池上限 `64` 条），覆盖人类阅读代码、思考、修改文件导致的 5–15 分钟对话间隔，第二轮直接复用热 WS v2 连接（`wsReused: true`），避免被迫发起冷握手撞上上游过载池。
-   - 空闲入池期间，每 **`45 秒`**（`WS_IDLE_PING_MS`）通过 `ProxiedWebSocket.ping()` 发送 RFC 6455 Ping (`0x09`) 保活帧，保持 Cloudflare / NAT / SOCKS5 隧道存活，并在探测失败时提前驱逐半开死连接。
+1. **WS v2 15 分钟空闲复用 + 45 秒 Ping 保活 + 无会话多槽位热连接池（`v1.7.8` → `v1.7.12`）**：
+   - `WS_IDLE_TTL_MS` 从 `5 分钟` 延长至 **`15 分钟`**（总连接池上限 `64` 条，单桶最多 **`4` 条 LIFO 热连接**），覆盖人类阅读代码、思考、修改文件导致的 5–15 分钟对话间隔，第二轮直接复用热 WS v2 连接（`wsReused: true`），避免被迫发起冷握手撞上上游过载池。
+   - 针对不发送 `thread-id` / `session-id` / `prompt_cache_key` 的无状态 SDK（如 `@ai-sdk/openai-compatible`），`v1.7.12` 引入账号级无状态热连接桶（`__stateless__`）并为每条持久 WS 自动绑定持久合成会话 UUID，彻底消除每请求新建并销毁 WS 的冷握手风暴。
+   - 空闲入池期间，每 **`45 秒`**（`WS_IDLE_PING_MS`）通过 `ProxiedWebSocket.ping()` 发送 RFC 6455 Ping (`0x09`) 保活帧（`v1.7.12` 起无代理直连也统一走 `ProxiedWebSocket`），保持 Cloudflare / NAT / SOCKS5 隧道存活并完整解析握手 HTTP 401/503/429 与 `Retry-After`。
 2. **Priority（Fast）档位 4 小时自动降级熔断（`v1.7.6` → `v1.7.11`）**：
    - 此前在 `serviceTierMode = "client"` 下，部分客户端请求 `service_tier: "priority"`，若账号/模型不支持 Fast，上游会在终态降级回 `default` 或直接返回 `503 server_is_overloaded`，导致每回合校验档位不匹配而销毁 WS（复用率跌至 0%）。
    - 现按 `(accountId, model)` 维护 **`4 小时`** 熔断窗口（`PRIORITY_DOWNGRADE_TTL_MS`，`v1.7.11` 由 30 分钟延长至 4 小时）：一旦上游降级回标准档或返回 priority 503，网关立即自动回落标准档重试，并在 4 小时内去掉 `service_tier=priority` 与 `;tier=priority` 路由提示；首回合已建在标准池的健康 WS 直接收入标准池，下一回合起 WS 复用率立即恢复至 **100%**。显式强制 `fast` 模式仍保持原有强制行为。
@@ -220,7 +221,7 @@ flowchart LR
 
 ---
 
-## 5. 从限流频发到稳定运行的演进复盘（`v1.6.0 → v1.7.11`）
+## 5. 从限流频发到稳定运行的演进复盘（`v1.6.0 → v1.7.12`）
 
 | 版本 | 线上核心痛点 | 定位出的根本原因 | 落地机制与效果 |
 | :--- | :--- | :--- | :--- |
@@ -233,6 +234,7 @@ flowchart LR
 | **`v1.7.9`** | `@ai-sdk/openai` 多轮工具调用在首次输出推理后报 `404 Item not found` | 客户端默认 `store: true` 发送 `item_reference`，而 Codex 后端强制 `store: false` | 新增 `ItemReferenceCache` 透明展开历史引用并打通 API 上游兜底 |
 | **`v1.7.10`** | 宽屏下后台账号列表左右留白多 | `.main` 存在 `1240px` 宽度上限 | 全屏响应式布局并放宽精简表邮箱/额度列宽 |
 | **`v1.7.11`** | Pro 单号并发请求下 503 冷却被晚到 200 误清、多模型 503 逐个撞击；`codex 0.178.0` 新增 `client_metadata.originator` 产生异构客户端冲突 | 先发起的在途请求晚到 200 无条件清冷却；单模型隔离未对多模型同时过载升级；`wsCreateFrame` 未覆盖 `client_metadata.originator` 且缺少 `x-codex-exclude-stream-fields` | 对齐 `@openai/codex 0.178.0`（锁定 `client_metadata.originator`、补齐 `x-codex-exclude-stream-fields`、剥离 `memory_consolidation`）；引入 `startedAt` 防旧 200 清冷却竞态；≥ 2 模型过载自动升级账号级 Cooling Shield；`priority` 降级缓存延长至 **4 小时** |
+| **`v1.7.12`** | 无会话短请求冷握手扫空全池；1.7MB 超长会话跨号多米诺传染；共用代理 IP 连坐限流；无代理已失效直连号空撞 639 次 502 破坏保护盾 | `threadKey=null` 未入 WS 池导致 0% 复用；重会话连续跨号无熔断；共用代理 IP 未共享负载与冷却；直连走原生 `WebSocket` 吞掉握手 401 且 `refreshStatus` 未将 `token_revoked` 标为失效 | 账号级多槽位无状态热 WS 池 + 持久合成会话 ID；直连统一走 `ProxiedWebSocket` + 启动/刷新自动摘除 `token_revoked` 账号；同代理出口 IP 负载聚合与 **90s 联动冷却**；重会话连续 2 号过载防传染隔离；`cyber_session_blocked` 禁止跨号重试 |
 
 ---
 

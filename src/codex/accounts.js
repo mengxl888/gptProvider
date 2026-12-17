@@ -63,12 +63,17 @@ const MAX_SESSION_OWNERS = 2000;
 const COOLDOWN_MEMORY_MS = 5 * 60_000;
 // 遵循上游返回的 Retry-After（OpenAI 近期 503 server_is_overloaded 常下发 300–370 秒），上限 10 分钟。
 export const MAX_UPSTREAM_RETRY_AFTER_MS = 600_000;
+export const SHARED_PROXY_COOLDOWN_MS = 90_000;
 const COOLING_SHIELD_MIN_RETRY_AFTER_MS = 2_000;
 const MAX_MODEL_COOLDOWNS = 2000;
+const MAX_PROXY_COOLDOWNS = 1000;
+const SESSION_OVERLOAD_WINDOW_MS = 10 * 60_000;
+const SESSION_CONTAGION_MAX_ACCOUNTS = 2;
+const MAX_SESSION_OVERLOADS = 1000;
 const OVERLOAD_ERROR_CODES = new Set(['server_is_overloaded', 'server_overloaded', 'serverOverloaded', 'policy_capacity_unavailable']);
 const CLIENT_ERROR_CODES = new Set([
   'invalid_json', 'request_body_too_large', 'request_aborted', 'insufficient_quota',
-  'content_policy_violation', 'image_generation_rejected', 'invalid_parameter',
+  'content_policy_violation', 'cyber_session_blocked', 'image_generation_rejected', 'invalid_parameter',
   'unsupported_parameter', 'invalid_request', 'invalid_model', 'account_busy',
   'account_disabled', 'account_quota_exhausted', 'account_not_ready', 'no_retry_account',
 ]);
@@ -125,7 +130,9 @@ export class AccountManager {
     this.accountChanges = new Set();
     this.cooldowns = new Map();
     this.modelCooldowns = new Map();
+    this.proxyCooldowns = new Map();
     this.sessionOwners = new Map();
+    this.sessionOverloads = new Map();
     this.picker = new AccountPicker();
     this.keyBindings = new KeyBindings(store);
     this.queue = new AccountQueue({
@@ -134,6 +141,23 @@ export class AccountManager {
     });
     this.suspended = false;
     fs.mkdirSync(this.accountsDir, { recursive: true });
+    this.#expirePersistedRevokedAccounts();
+  }
+
+  #expirePersistedRevokedAccounts() {
+    const accounts = this.store?.data?.accounts;
+    if (!Array.isArray(accounts)) return;
+    let changed = false;
+    for (const acc of accounts) {
+      if (acc?.status === 'ready' && typeof acc.error === 'string' && /token_revoked|invalid_grant|invalidated oauth token/i.test(acc.error)) {
+        acc.status = 'expired';
+        if (!acc.error.startsWith('账号登录凭据已失效')) {
+          acc.error = `账号登录凭据已失效，请重新登录（${acc.error.slice(0, 240)}）`;
+        }
+        changed = true;
+      }
+    }
+    if (changed) this.store.save?.();
   }
 
   // 升级 codex 期间停掉所有 app-server，并拒绝新请求。
@@ -753,8 +777,16 @@ export class AccountManager {
         // 兑换前发出的读取不能在兑换后覆盖新的额度信息。
         if (resetVersion === this.rateLimitResetVersions.get(id)) Object.assign(patch, rateLimitsPatch(limits));
       } catch (err) {
-        if (resetVersion === this.rateLimitResetVersions.get(id)) {
-          patch.error = `读取额度失败：${err.message}`;
+        const msg = String(err?.message || err);
+        if (!this.logins.has(id) && /token_revoked|invalid_grant|invalidated oauth token/i.test(msg)) {
+          this.clearCooldown?.(id);
+          this.#clearSessionOwnerForAccount?.(id);
+          Object.assign(patch, {
+            status: 'expired',
+            error: `账号登录凭据已失效，请重新登录（${msg.slice(0, 240)}）`,
+          });
+        } else if (resetVersion === this.rateLimitResetVersions.get(id)) {
+          patch.error = `读取额度失败：${msg}`;
           patch.rateLimitResetCreditsError = patch.error;
         }
       }
@@ -954,26 +986,96 @@ export class AccountManager {
     return best;
   }
 
+  #proxyExitKey(account) {
+    const ip = account?.proxyCheck?.ip;
+    if (typeof ip === 'string' && ip.trim()) return `ip:${ip.trim().toLowerCase()}`;
+    const p = account?.proxy;
+    if (typeof p === 'string' && p.trim()) return `url:${p.trim()}`;
+    return null;
+  }
+
+  #sharedProxyPeers(id) {
+    const account = this.store.getAccount(id);
+    const exitKey = this.#proxyExitKey(account);
+    if (!exitKey) return null;
+    const peers = [];
+    for (const a of this.store.data.accounts || []) {
+      if (a && this.usable(a) && this.#proxyExitKey(a) === exitKey) peers.push(a.id);
+    }
+    return peers.length >= 2 ? { exitKey, peers } : null;
+  }
+
+  #effectiveLoad(id, now = Date.now()) {
+    const base = this.queue.snapshot(id, now);
+    const shared = this.#sharedProxyPeers(id);
+    if (!shared) return base;
+    let active = 0;
+    let subagentActive = 0;
+    let recent = 0;
+    for (const peerId of shared.peers) {
+      const snap = peerId === id ? base : this.queue.snapshot(peerId, now);
+      active += snap?.active || 0;
+      subagentActive += snap?.subagentActive || 0;
+      recent += snap?.recent || 0;
+    }
+    return { ...base, active, subagentActive, recent };
+  }
+
+  #proxyCooldownForAccount(id, now, model = null) {
+    const shared = this.#sharedProxyPeers(id);
+    if (!shared) return null;
+    const base = this.#activeCooldownEntry(this.proxyCooldowns, shared.exitKey, now);
+    const modelKey = normalizeModelKey(model);
+    if (modelKey) {
+      const mod = this.#activeCooldownEntry(this.proxyCooldowns, `${shared.exitKey}\0${modelKey}`, now);
+      return this.#mergeCooldownEntries(base, mod);
+    }
+    const prefix = `${shared.exitKey}\0`;
+    let bestMod = null;
+    for (const key of [...this.proxyCooldowns.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      const entry = this.#activeCooldownEntry(this.proxyCooldowns, key, now);
+      if (entry && (!bestMod || entry.until > bestMod.until)) bestMod = entry;
+    }
+    return this.#mergeCooldownEntries(base, bestMod);
+  }
+
+  #setSharedProxyCooldown(exitKey, modelKey, entry) {
+    const pKey = modelKey ? `${exitKey}\0${modelKey}` : exitKey;
+    const prev = this.proxyCooldowns.get(pKey);
+    this.proxyCooldowns.delete(pKey);
+    this.proxyCooldowns.set(pKey, {
+      ...entry,
+      sharedProxy: true,
+      until: Math.max(prev?.until || 0, entry.until),
+      shield: Boolean(entry.shield || (prev && prev.until > entry.updatedAt && prev.shield)),
+    });
+    while (this.proxyCooldowns.size > MAX_PROXY_COOLDOWNS) {
+      this.proxyCooldowns.delete(this.proxyCooldowns.keys().next().value);
+    }
+  }
+
   // 查询账号的活跃冷却信息：
-  // - 传入 model 时：返回账号级冷却与该 (账号, 模型) 过载冷却的合并结果（不影响同一账号上的其他模型）；
-  // - 未传 model 时（例如后台列表展示）：返回账号级冷却或该账号当前最长的单模型过载冷却。
+  // - 传入 model 时：返回账号级冷却、该 (账号, 模型) 过载冷却及同代理出口 IP 联动冷却的合并结果；
+  // - 未传 model 时（例如后台列表展示）：返回账号级冷却或该账号当前最长的单模型/同代理过载冷却。
   cooldownInfo(id, now = Date.now(), model = null) {
     const acct = this.#activeCooldownEntry(this.cooldowns, id, now);
     const modelKey = normalizeModelKey(model);
-    if (modelKey) {
-      const mod = this.#activeCooldownEntry(this.modelCooldowns, `${id}\0${modelKey}`, now);
-      return this.#mergeCooldownEntries(acct, mod);
-    }
-    const mod = this.#longestModelCooldown(id, now);
-    return this.#mergeCooldownEntries(acct, mod);
+    const mod = modelKey
+      ? this.#activeCooldownEntry(this.modelCooldowns, `${id}\0${modelKey}`, now)
+      : this.#longestModelCooldown(id, now);
+    const own = this.#mergeCooldownEntries(acct, mod);
+    const proxyCd = this.#proxyCooldownForAccount(id, now, model);
+    return this.#mergeCooldownEntries(own, proxyCd);
   }
 
   #routingCooldown(id, now = Date.now(), model = null) {
     const acct = this.#activeCooldownEntry(this.cooldowns, id, now);
     const modelKey = normalizeModelKey(model);
-    if (!modelKey) return acct;
-    const mod = this.#activeCooldownEntry(this.modelCooldowns, `${id}\0${modelKey}`, now);
-    return this.#mergeCooldownEntries(acct, mod);
+    const mod = modelKey ? this.#activeCooldownEntry(this.modelCooldowns, `${id}\0${modelKey}`, now) : null;
+    const own = this.#mergeCooldownEntries(acct, mod);
+    const proxyCd = this.#proxyCooldownForAccount(id, now, model);
+    return this.#mergeCooldownEntries(own, proxyCd);
   }
 
   isCooling(id, now = Date.now(), model = null) {
@@ -1012,10 +1114,19 @@ export class AccountManager {
   }
 
   clearCooldown(id) {
+    const account = this.store.getAccount(id);
+    const exitKey = this.#proxyExitKey(account);
     this.cooldowns.delete(id);
     const prefix = `${id}\0`;
     for (const key of [...this.modelCooldowns.keys()]) {
       if (key.startsWith(prefix)) this.modelCooldowns.delete(key);
+    }
+    if (exitKey) {
+      this.proxyCooldowns.delete(exitKey);
+      const pPrefix = `${exitKey}\0`;
+      for (const key of [...this.proxyCooldowns.keys()]) {
+        if (key.startsWith(pPrefix)) this.proxyCooldowns.delete(key);
+      }
     }
   }
 
@@ -1026,9 +1137,11 @@ export class AccountManager {
   // - 仅当成功尝试的开始时间 startedAt >= 冷却记录时间 updatedAt 时才解除冷却，防止先发起的在途旧请求晚到 200 误清刚生效的 503 冷却。
   observeAttempt(event, now = Date.now()) {
     const id = event?.id;
-    if (!id || !this.store.getAccount(id)) return;
+    const account = id ? this.store.getAccount(id) : null;
+    if (!account) return;
     const modelKey = normalizeModelKey(event.model);
     const startedAt = Number.isFinite(event.startedAt) ? event.startedAt : now;
+    const exitKey = this.#proxyExitKey(account);
     if (event.ok) {
       const acctEntry = this.cooldowns.get(id);
       if (acctEntry && startedAt >= (acctEntry.updatedAt ?? 0)) {
@@ -1048,6 +1161,21 @@ export class AccountManager {
           }
         }
       }
+      if (exitKey) {
+        const pAcct = this.proxyCooldowns.get(exitKey);
+        if (pAcct && startedAt >= (pAcct.updatedAt ?? 0)) this.proxyCooldowns.delete(exitKey);
+        if (modelKey) {
+          const pModKey = `${exitKey}\0${modelKey}`;
+          const pMod = this.proxyCooldowns.get(pModKey);
+          if (pMod && startedAt >= (pMod.updatedAt ?? 0)) this.proxyCooldowns.delete(pModKey);
+        }
+      }
+      if (event.sessionScope) {
+        const sRec = this.sessionOverloads.get(event.sessionScope);
+        if (sRec && startedAt >= (sRec.updatedAt ?? 0)) {
+          this.sessionOverloads.delete(event.sessionScope);
+        }
+      }
       return;
     }
     const status = Number(event.status) || 500;
@@ -1057,6 +1185,7 @@ export class AccountManager {
     }
     const isOverload = status === 503 || OVERLOAD_ERROR_CODES.has(code);
     const retryMs = parseRetryAfterMs(event.retryAfter, now);
+    const shared = this.#sharedProxyPeers(id);
     if (isOverload && modelKey) {
       const key = `${id}\0${modelKey}`;
       const prev = this.modelCooldowns.get(key);
@@ -1112,6 +1241,23 @@ export class AccountManager {
           updatedAt: now,
         });
       }
+      if (shared) {
+        const proxyDur = Math.min(durationMs, SHARED_PROXY_COOLDOWN_MS);
+        this.#setSharedProxyCooldown(shared.exitKey, activeOverloadedModels >= 2 ? null : modelKey, {
+           ...(activeOverloadedModels >= 2 ? {} : { model: modelKey }),
+          until: now + proxyDur,
+          reason: 'overloaded',
+          status,
+          code,
+          failures,
+          retryAfterMs: retryMs,
+          shield,
+          updatedAt: now,
+        });
+      }
+      if (shield && event.sessionScope) {
+        this.#recordSessionOverload(event.sessionScope, id, until, modelKey, now);
+      }
       return;
     }
 
@@ -1128,9 +1274,11 @@ export class AccountManager {
     } else if (code === 'proxy_error') {
       durationMs = Math.min(120_000, 15_000 * (2 ** Math.min(failures - 1, 3)));
       reason = 'proxy_error';
+      shield = failures >= 3;
     } else if (code === 'account_auth_failed' || code === 'responses_auth_unavailable' || status === 401 || status === 403) {
       durationMs = Math.min(120_000, 30_000 * (2 ** Math.min(failures - 1, 2)));
       reason = 'auth_error';
+      shield = failures >= 2;
     } else if (isOverload) {
       // 过载按连续失败次数指数退避：15s -> 30s -> 60s -> 120s，上游返回更长 Retry-After 时遵循至 600s；单次成功立即清零。
       const backoffMs = Math.min(120_000, 15_000 * (2 ** Math.min(failures - 1, 3)));
@@ -1140,18 +1288,37 @@ export class AccountManager {
     } else if (status === 502 || status === 504 || code === 'upstream_unreachable' || code === 'websocket_upstream_error' || code === 'upstream_disconnected' || code === 'turn_first_output_timeout') {
       durationMs = Math.min(60_000, 15_000 * (2 ** Math.min(failures - 1, 2)));
       reason = 'transport_error';
+      shield = failures >= 3;
     }
     if (durationMs > 0) {
+      const until = Math.max(prev?.until || 0, now + durationMs);
+      const effectiveShield = Boolean(shield || (prev && prev.until > now && prev.shield));
       this.cooldowns.set(id, {
-        until: Math.max(prev?.until || 0, now + durationMs),
+        until,
         reason,
         status,
         code,
         failures,
         retryAfterMs: retryMs,
-        shield: Boolean(shield || (prev && prev.until > now && prev.shield)),
+        shield: effectiveShield,
         updatedAt: now,
       });
+      if (shared && (reason === 'rate_limit' || reason === 'overloaded' || reason === 'proxy_error')) {
+        const proxyDur = Math.min(durationMs, SHARED_PROXY_COOLDOWN_MS);
+        this.#setSharedProxyCooldown(shared.exitKey, null, {
+          until: now + proxyDur,
+          reason,
+          status,
+          code,
+          failures,
+          retryAfterMs: retryMs,
+          shield: effectiveShield,
+          updatedAt: now,
+        });
+      }
+      if (isOverload && effectiveShield && event.sessionScope) {
+        this.#recordSessionOverload(event.sessionScope, id, until, modelKey, now);
+      }
     }
   }
 
@@ -1190,6 +1357,59 @@ export class AccountManager {
     }
   }
 
+  #recordSessionOverload(sessionScope, accountId, until, modelKey, now) {
+    if (!sessionScope || !accountId) return;
+    let rec = this.sessionOverloads.get(sessionScope);
+    if (!rec || rec.until <= now - COOLDOWN_MEMORY_MS || now - rec.updatedAt > SESSION_OVERLOAD_WINDOW_MS) {
+      rec = { accounts: new Set(), until: 0, model: modelKey || null, updatedAt: now };
+    }
+    rec.accounts.add(accountId);
+    rec.until = Math.max(rec.until, until);
+    rec.model = modelKey || rec.model;
+    rec.updatedAt = now;
+    this.sessionOverloads.delete(sessionScope);
+    this.sessionOverloads.set(sessionScope, rec);
+    while (this.sessionOverloads.size > MAX_SESSION_OVERLOADS) {
+      this.sessionOverloads.delete(this.sessionOverloads.keys().next().value);
+    }
+  }
+
+  #sessionQuarantineError(sessionScope, model, now) {
+    if (!sessionScope) return null;
+    const rec = this.sessionOverloads.get(sessionScope);
+    if (!rec) return null;
+    if (rec.until <= now) {
+      if (rec.until <= now - COOLDOWN_MEMORY_MS) this.sessionOverloads.delete(sessionScope);
+      return null;
+    }
+    if (rec.accounts.size < SESSION_CONTAGION_MAX_ACCOUNTS) return null;
+    let earliestUntil = rec.until;
+    let activeShielded = 0;
+    for (const accId of rec.accounts) {
+      const acc = this.store.getAccount(accId);
+      if (!acc || !this.usable(acc)) continue;
+      const info = this.#routingCooldown(accId, now, model);
+      // 只要该会话此前试过的任意可用账号已结束保护恢复，立即放行回到该账号
+      if (!info || !info.shield || info.until <= now) return null;
+      activeShielded++;
+      if (info.until < earliestUntil) earliestUntil = info.until;
+    }
+    if (activeShielded < SESSION_CONTAGION_MAX_ACCOUNTS) return null;
+    const retryAfter = Math.max(1, Math.ceil((earliestUntil - now) / 1000));
+    const modelLabel = normalizeModelKey(model);
+    const err = httpError(
+      503,
+      `当前重负载会话已连续在 ${rec.accounts.size} 个账号触发上游过载，已暂停跨账号扩散以保护账号池（${modelLabel ? `模型 ${modelLabel}，` : ''}约 ${retryAfter} 秒后恢复）`,
+      'server_is_overloaded',
+    );
+    err.retryAfter = retryAfter;
+    err.coolingShield = true;
+    err.upstreamOverloaded = true;
+    err.sessionQuarantined = true;
+    err.details = { coolingShield: true, sessionQuarantined: true, retryAfter, ...(modelLabel ? { model: modelLabel } : {}) };
+    return err;
+  }
+
   // 按调用策略给这次请求选账号。needsImage 只在能生图的账号里选；affinityKey 让同一活跃多轮会话粘在同一账号以复用提示词缓存与持久 WS；
   // apiKeyId 在「按 Key 分配」策略（或手动固定绑定）下将 Key 固定到一个主账号。限额已满或处于冷却的账号优先切换到其他空闲账号。
   // 没有可参与轮询的账号时退回当前账号；「当前账号」策略下当前账号不能用（停用、额度用完自动停用、登录失效、冷却）或已满时改用其他空闲可用账号。
@@ -1209,6 +1429,10 @@ export class AccountManager {
       if (shieldErr) throw shieldErr;
       return account;
     }
+    if (!retry?.tried.size) {
+      const quarantineErr = this.#sessionQuarantineError(sessionScope, model, now);
+      if (quarantineErr) throw quarantineErr;
+    }
     const hasRoom = (id) => !this.queue.blocked(id, { limitExempt });
     const account = retry?.tried.size
       ? this.#pickRetry(retry, needsImage, hasRoom, model, now)
@@ -1223,7 +1447,7 @@ export class AccountManager {
     if (picked && this.isCoolingShielded(picked.id, now, model)) {
       // 选中的账号处于上游冷却保护中：先检查池里是否还有未进入冷却保护的其他可用账号，
       // 若全部候选账号均在冷却保护中，则直接快速失败返回 503/429 + Retry-After，保护上游冷却窗口自然恢复。
-      const loadOf = (id) => this.queue.snapshot(id, now);
+      const loadOf = (id) => this.#effectiveLoad(id, now);
       const isCooling = (id) => this.isCooling(id, now, model);
       const eligible = this.store.data.accounts.filter((a) => this.usable(a)
         && accountWeight(a) > 0
@@ -1254,7 +1478,7 @@ export class AccountManager {
     if (stickyOwner) return stickyOwner;
 
     const strategy = this.store.data.settings.accountStrategy;
-    const loadOf = (id) => this.queue.snapshot(id, now);
+    const loadOf = (id) => this.#effectiveLoad(id, now);
     const isCooling = (id) => this.isCooling(id, now, model);
     const options = {
       affinityKey,
@@ -1305,7 +1529,7 @@ export class AccountManager {
 
   // 换账号重试：在没试过的可用账号里优先挑选「非冷却 + 完全空闲（active===0）+ 低 RPM + 额度充裕」的账号，不再回到已经失败的账号。
   #pickRetry(retry, needsImage, hasRoom, model = null, now = Date.now()) {
-    const loadOf = (id) => this.queue.snapshot(id, now);
+    const loadOf = (id) => this.#effectiveLoad(id, now);
     const isCooling = (id) => this.isCooling(id, now, model);
     const untried = this.store.data.accounts.filter((a) => !retry.tried.has(a.id)
       && this.usable(a)
@@ -1341,7 +1565,7 @@ export class AccountManager {
   // 「按 Key 分配」：在 records（这次请求能用的账号）里给这个 Key 选账号，绑定规则见 accountPicker.js 的 KeyBindings。
   pickForKey(records, apiKeyId, { hasRoom = () => true, note = null, model = null, now = Date.now() } = {}) {
     const general = this.store.data.accounts.filter((a) => this.usable(a) && accountWeight(a) > 0);
-    const loadOf = (id) => this.queue.snapshot(id, now);
+    const loadOf = (id) => this.#effectiveLoad(id, now);
     const isCooling = (id) => this.isCooling(id, now, model);
     return this.keyBindings.pick(apiKeyId, { accounts: this.store.data.accounts, pool: records, general, hasRoom, loadOf, isCooling, now, note });
   }
@@ -1352,6 +1576,8 @@ export class AccountManager {
     // A unified-pool request already selected a specific account. An explicit
     // accountId (e.g. an administrator's Fast check) retains precedence.
     accountId ??= req?.routeAccountId;
+    const sessionScope = this.#sessionScope(req?.apiKeyId ?? null, options.affinityKey ?? null);
+    req?.log?.sessionScope?.(sessionScope);
     const note = {};
     let account;
     try {
@@ -1360,7 +1586,14 @@ export class AccountManager {
         : this.store.getAccount(accountId);
     } catch (err) {
       if (err?.coolingShield) {
-        req?.log?.diag?.({ coolingShield: { retryAfter: err.retryAfter, model: options.model ?? null, code: err.code } });
+        req?.log?.diag?.({
+          coolingShield: {
+            retryAfter: err.retryAfter,
+            model: options.model ?? null,
+            code: err.code,
+            ...(err.sessionQuarantined ? { sessionQuarantined: true } : {}),
+          },
+        });
       }
       throw err;
     }

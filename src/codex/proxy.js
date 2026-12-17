@@ -187,6 +187,49 @@ export async function connectThroughProxy(proxyInput, targetHost, targetPort, { 
   }
 }
 
+async function connectDirect(targetHost, targetPort, { signal, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS } = {}) {
+  const cleanTargetHost = targetHost.startsWith('[') && targetHost.endsWith(']')
+    ? targetHost.slice(1, -1)
+    : targetHost;
+  const port = Number(targetPort);
+  if (!cleanTargetHost || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`目标地址无效：${targetHost}:${targetPort}`);
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error('已取消'));
+    const sock = net.connect({ host: cleanTargetHost, port });
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      sock.off('connect', onConnect);
+      sock.off('error', onError);
+      sock.off('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) {
+        try { sock.destroy(); } catch {}
+        reject(err);
+      } else {
+        resolve(value);
+      }
+    };
+    const onConnect = () => finish(null, sock);
+    const onError = (err) => finish(err);
+    const onClose = () => finish(new Error('目标服务器在握手前关闭连接'));
+    const onAbort = () => finish(signal.reason || new Error('已取消'));
+    const timer = setTimeout(() => finish(new Error(`连接目标服务器超时（${timeoutMs}ms）`)), timeoutMs);
+    timer.unref?.();
+    sock.once('connect', onConnect);
+    sock.once('error', onError);
+    sock.once('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function openProxySocket(proxy, { signal, timeoutMs }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason || new Error('已取消'));
@@ -638,7 +681,9 @@ export class ProxiedWebSocket extends EventTarget {
     const targetPort = Number(url.port) || (isSecure ? 443 : 80);
     let tunnel = null;
     try {
-      tunnel = await connectThroughProxy(proxyUrl, url.hostname, targetPort, { signal, timeoutMs: connectTimeoutMs });
+      tunnel = proxyUrl
+        ? await connectThroughProxy(proxyUrl, url.hostname, targetPort, { signal, timeoutMs: connectTimeoutMs })
+        : await connectDirect(url.hostname, targetPort, { signal, timeoutMs: connectTimeoutMs });
       if (this.readyState !== ProxiedWebSocket.CONNECTING) {
         tunnel.destroy();
         return;

@@ -26,6 +26,8 @@ const WS_CONNECT_TIMEOUT_MS = 15_000;
 export const WS_IDLE_TTL_MS = 15 * 60_000;
 export const WS_IDLE_PING_MS = 45_000;
 const WS_POOL_MAX = 64;
+const WS_MAX_IDLE_PER_KEY = 4;
+const STATELESS_WS_POOL_THREAD = '__stateless__';
 const TURN_STATE_TTL_MS = 6 * 3600_000;
 const TURN_STATE_MAX = 500;
 // 当账号在 client 档位模式下发送 priority（Fast）却被上游降级回标准档或返回 503 过载时，
@@ -64,6 +66,7 @@ const NON_CLI_TURN_TRIGGERS = new Set([
   'thread_title',
   'thread_description',
   'memory_consolidation',
+  'guardian_review',
   'exec',
 ]);
 const REQUEST_HEADERS = [
@@ -156,7 +159,7 @@ export class CodexResponsesProxy {
     this.customFetch = fetchImpl !== fetch;
     this.customWebSocket = WebSocketImpl !== undefined;
     this.explicitWebSocket = WebSocketImpl !== undefined || fetchImpl === fetch;
-    const wsCandidate = WebSocketImpl !== undefined ? WebSocketImpl : (fetchImpl === fetch ? globalThis.WebSocket : null);
+    const wsCandidate = WebSocketImpl !== undefined ? WebSocketImpl : (fetchImpl === fetch ? ProxiedWebSocket : null);
     this.WebSocket = typeof wsCandidate === 'function' ? wsCandidate : null;
     this.routingCookies = new RoutingCookies();
     this.wsPool = new WsSessionPool();
@@ -761,7 +764,8 @@ export class CodexResponsesProxy {
 
     for (;;) {
       const activePayload = payloadState.payload;
-      const wsKey = !fastCheck && threadKey ? `${account.id}\0${account.proxy || 'direct'}\0${threadKey}\0${activePayload.service_tier || 'auto'}` : null;
+      const poolThread = threadKey || STATELESS_WS_POOL_THREAD;
+      const wsKey = !fastCheck ? `${account.id}\0${account.proxy || 'direct'}\0${poolThread}\0${activePayload.service_tier || 'auto'}` : null;
       const routingScope = this.#routingScope(account, activePayload.service_tier);
       const auth = authState.auth;
       req.log?.upstreamRequest?.({ userAgent, userAgentRewritten, systemMessagesConverted });
@@ -769,8 +773,14 @@ export class CodexResponsesProxy {
       diag.transport = 'websocket';
       diag.attempts++;
       diag.requestMs ??= ms();
+      let entry = wsKey ? this.wsPool.checkout(wsKey, auth.accessToken) : null;
+      const reused = Boolean(entry);
+      const syntheticSessionId = (!fastCheck && !threadKey) ? (entry?.syntheticSessionId || randomUUID()) : null;
+      const effectiveClientHeaders = syntheticSessionId
+        ? withSyntheticSessionHeaders(clientHeaders, syntheticSessionId)
+        : clientHeaders;
       const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, this.httpUrl);
-      const headers = this.#wsHeaders(clientHeaders, auth, userAgent, activePayload, routing.header, sessionTurnState, {
+      const headers = this.#wsHeaders(effectiveClientHeaders, auth, userAgent, activePayload, routing.header, sessionTurnState, {
         installationId,
         pinInstallationId,
         sanitizeDeviceMetadata,
@@ -783,8 +793,6 @@ export class CodexResponsesProxy {
       };
       diag.routing = { sent: routing.names, received: [], cfRay: null };
 
-      let entry = wsKey ? this.wsPool.checkout(wsKey, auth.accessToken) : null;
-      const reused = Boolean(entry);
       if (!entry) {
         try {
           entry = await openWebSocket(
@@ -795,6 +803,7 @@ export class CodexResponsesProxy {
             fastCheck ? FAST_CHECK_TIMEOUT_MS : WS_CONNECT_TIMEOUT_MS,
             auth.accessToken,
             account.proxy || null,
+            syntheticSessionId,
           );
         } catch (err) {
           if (!abort.signal.aborted && !res.destroyed && err?.upstreamStatus === 401) {
@@ -866,7 +875,7 @@ export class CodexResponsesProxy {
       let recycled = false;
       try {
         try {
-          entry.ws.send(JSON.stringify(wsCreateFrame(activePayload, clientHeaders, sessionTurnState, {
+          entry.ws.send(JSON.stringify(wsCreateFrame(activePayload, effectiveClientHeaders, sessionTurnState, {
             installationId,
             pinInstallationId,
             sanitizeDeviceMetadata,
@@ -956,10 +965,10 @@ export class CodexResponsesProxy {
         if (!fastCheck && tierMismatch) this.routingCookies.clear(routingScope);
         let checkinKey = wsKey;
         if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && tierMismatch && wsTracker.terminalTier) {
-          // 上游将 priority 降级回标准档（例如 Plus 账号）：记住该 (账号, 模型) 30 分钟内改走标准档，
+          // 上游将 priority 降级回标准档（例如 Plus 账号）：记住该 (账号, 模型) 4 小时内改走标准档，
           // 并把已建在标准池的健康 WebSocket 直接放入标准档连接池供下一回合立即复用。
           this.#markPriorityDowngraded(account.id, activePayload.model, 'terminal_downgraded');
-          if (threadKey) checkinKey = `${account.id}\0${account.proxy || 'direct'}\0${threadKey}\0auto`;
+          checkinKey = `${account.id}\0${account.proxy || 'direct'}\0${poolThread}\0auto`;
         }
         const canRecycle = Boolean(checkinKey) && !fastCheck && !abort.signal.aborted
           && (!tierMismatch || checkinKey !== wsKey)
@@ -1394,16 +1403,31 @@ function wsCreateFrame(payload, clientHeaders = {}, activeTurnState = null, {
   };
 }
 
+function withSyntheticSessionHeaders(clientHeaders = {}, syntheticSessionId) {
+  if (!syntheticSessionId) return clientHeaders;
+  const hasSession = Boolean(clientHeaders['session-id'] || clientHeaders.session_id || clientHeaders.conversation_id);
+  const hasThread = Boolean(clientHeaders['thread-id']);
+  const hasReqId = Boolean(clientHeaders['x-client-request-id']);
+  if (hasSession && hasThread && hasReqId) return clientHeaders;
+  return {
+    ...clientHeaders,
+    ...(hasSession ? {} : { 'session-id': syntheticSessionId }),
+    ...(hasThread ? {} : { 'thread-id': syntheticSessionId }),
+    ...(hasReqId ? {} : { 'x-client-request-id': syntheticSessionId }),
+  };
+}
+
 function formatSseFrame(eventType, rawJson) {
   return eventType ? `event: ${eventType}\ndata: ${rawJson}\n\n` : `data: ${rawJson}\n\n`;
 }
 
-// 按 (账号, 线程, 速度档位) 复用空闲的 WebSocket v2 连接，对应官方客户端的 ModelClientSession。
-// 同一条连接同时只服务一个回合；并发请求另开独立连接，互不串帧。
+// 按 (账号, 线程/无状态桶, 速度档位) 复用空闲的 WebSocket v2 连接，对应官方客户端的 ModelClientSession。
+// 同一条连接同时只服务一个回合；并发请求另开独立连接，每个桶支持多槽位（LIFO 优先取最近活跃热连接）互不串帧。
 export class WsSessionEntry {
-  constructor(ws, accessToken) {
+  constructor(ws, accessToken, { syntheticSessionId = null } = {}) {
     this.ws = ws;
     this.accessToken = accessToken;
+    this.syntheticSessionId = syntheticSessionId;
     this.open = true;
     this.idleTimer = null;
     this.pingTimer = null;
@@ -1440,25 +1464,33 @@ export class WsSessionEntry {
 
 export class WsSessionPool {
   #idle = new Map();
+  #totalIdle = 0;
   #idleTtlMs;
   #pingIntervalMs;
+  #maxPerKey;
 
-  constructor({ idleTtlMs = WS_IDLE_TTL_MS, pingIntervalMs = WS_IDLE_PING_MS } = {}) {
+  constructor({ idleTtlMs = WS_IDLE_TTL_MS, pingIntervalMs = WS_IDLE_PING_MS, maxPerKey = WS_MAX_IDLE_PER_KEY } = {}) {
     this.#idleTtlMs = idleTtlMs;
     this.#pingIntervalMs = pingIntervalMs;
+    this.#maxPerKey = Math.max(1, maxPerKey);
   }
 
   checkout(key, accessToken) {
     if (!key) return null;
-    const entry = this.#idle.get(key);
-    if (!entry) return null;
-    this.#idle.delete(key);
-    entry.clearIdle();
-    if (!entry.isOpen() || entry.accessToken !== accessToken) {
+    const bucket = this.#idle.get(key);
+    if (!bucket?.length) return null;
+    while (bucket.length > 0) {
+      const entry = bucket.pop();
+      this.#totalIdle = Math.max(0, this.#totalIdle - 1);
+      entry.clearIdle();
+      if (!bucket.length) this.#idle.delete(key);
+      if (entry.isOpen() && entry.accessToken === accessToken) {
+        return entry;
+      }
       entry.close();
-      return null;
     }
-    return entry;
+    this.#idle.delete(key);
+    return null;
   }
 
   checkin(key, entry) {
@@ -1466,19 +1498,35 @@ export class WsSessionPool {
       entry?.close();
       return;
     }
-    const existing = this.#idle.get(key);
-    if (existing) {
-      this.#idle.delete(key);
-      existing.close();
+    let bucket = this.#idle.get(key);
+    if (bucket?.includes(entry)) return;
+    while (bucket && bucket.length >= this.#maxPerKey) {
+      const oldestInBucket = bucket.shift();
+      this.#totalIdle = Math.max(0, this.#totalIdle - 1);
+      if (!bucket.length) {
+        this.#idle.delete(key);
+        bucket = null;
+      }
+      oldestInBucket?.close();
     }
-    while (this.#idle.size >= WS_POOL_MAX) {
+    while (this.#totalIdle >= WS_POOL_MAX && this.#idle.size > 0) {
       const oldestKey = this.#idle.keys().next().value;
-      const oldest = this.#idle.get(oldestKey);
-      this.#idle.delete(oldestKey);
+      const oldestBucket = this.#idle.get(oldestKey);
+      const oldest = oldestBucket?.shift();
+      this.#totalIdle = Math.max(0, this.#totalIdle - 1);
+      if (!oldestBucket?.length) this.#idle.delete(oldestKey);
       oldest?.close();
     }
     const evict = () => {
-      if (this.#idle.get(key) === entry) this.#idle.delete(key);
+      const cur = this.#idle.get(key);
+      if (cur) {
+        const idx = cur.indexOf(entry);
+        if (idx !== -1) {
+          cur.splice(idx, 1);
+          this.#totalIdle = Math.max(0, this.#totalIdle - 1);
+          if (!cur.length) this.#idle.delete(key);
+        }
+      }
       entry.close();
     };
     entry.onIdleClose = evict;
@@ -1500,30 +1548,46 @@ export class WsSessionPool {
       }, this.#pingIntervalMs);
       entry.pingTimer.unref?.();
     }
-    this.#idle.set(key, entry);
+    bucket = this.#idle.get(key);
+    if (!bucket) {
+      bucket = [];
+      this.#idle.set(key, bucket);
+    }
+    bucket.push(entry);
+    this.#totalIdle++;
   }
 
   closeByPrefix(prefix) {
-    for (const [key, entry] of [...this.#idle.entries()]) {
+    for (const [key, bucket] of [...this.#idle.entries()]) {
       if (key.startsWith(prefix)) {
         this.#idle.delete(key);
-        entry.close();
+        this.#totalIdle = Math.max(0, this.#totalIdle - bucket.length);
+        for (const entry of bucket) entry.close();
       }
     }
   }
 
   closeAll() {
-    for (const entry of this.#idle.values()) entry.close();
+    for (const bucket of this.#idle.values()) {
+      for (const entry of bucket) entry.close();
+    }
     this.#idle.clear();
+    this.#totalIdle = 0;
   }
 }
 
-function openWebSocket(WebSocketImpl, url, headers, signal, timeoutMs, accessToken, proxyUrl = null) {
+function openWebSocket(WebSocketImpl, url, headers, signal, timeoutMs, accessToken, proxyUrl = null, syntheticSessionId = null) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason || new Error('已取消'));
     let ws;
     try {
-      ws = new WebSocketImpl(url, proxyUrl ? { headers, proxyUrl, connectTimeoutMs: timeoutMs, signal } : { headers });
+      const useExtendedOpts = Boolean(proxyUrl) || WebSocketImpl === ProxiedWebSocket;
+      ws = new WebSocketImpl(
+        url,
+        useExtendedOpts
+          ? { headers, ...(proxyUrl ? { proxyUrl } : {}), connectTimeoutMs: timeoutMs, signal }
+          : { headers },
+      );
     } catch (err) {
       return reject(new Error(`创建 WebSocket 失败：${err.message}`));
     }
@@ -1546,7 +1610,7 @@ function openWebSocket(WebSocketImpl, url, headers, signal, timeoutMs, accessTok
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(new WsSessionEntry(ws, accessToken));
+      resolve(new WsSessionEntry(ws, accessToken, { syntheticSessionId }));
     };
     const onError = (event) => {
       const rawErr = event?.error;

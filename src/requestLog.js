@@ -532,6 +532,7 @@ class LogEntry {
     // 失败后换了账号或上游的尝试，结束时写进 failed_attempts；attemptStartedAt 是当前这次尝试开始的时间
     this.attempts = [];
     this.attemptStartedAt = null;
+    this.currentSessionScope = null;
     this.row = {
       id: crypto.randomUUID(),
       ts: Date.now(),
@@ -613,6 +614,10 @@ class LogEntry {
     }
   }
 
+  sessionScope(scope) {
+    this.currentSessionScope = typeof scope === 'string' && scope ? scope : null;
+  }
+
   // 每次选定账号或上游时调用，也是这次尝试的开始
   account(account) {
     // A new upstream attempt must not inherit already-observed usage from its predecessor.
@@ -660,7 +665,7 @@ class LogEntry {
     const message = String(err?.message || err);
     const now = Date.now();
     const startedAt = this.attemptStartedAt ?? this.row.ts;
-    this.log.attempt({ id: this.row.account_id, label: this.row.account_email, ok: false, status, code: err?.code ?? null, message, retryAfter: err?.retryAfter ?? null, model: this.row.model ?? null, startedAt });
+    this.log.attempt({ id: this.row.account_id, label: this.row.account_email, ok: false, status, code: err?.code ?? null, message, retryAfter: err?.retryAfter ?? null, model: this.row.model ?? null, startedAt, sessionScope: this.currentSessionScope });
     this.log.settleUsage({ id: this.row.account_id, ok: false, status,
       row: { ...this.row, ts: startedAt }, attemptId: `${this.row.id}:${this.attempts.length}` });
     this.attempts.push({
@@ -722,7 +727,7 @@ class LogEntry {
       aborted: r.status === 'aborted', row: { ...r, ts: this.attemptStartedAt ?? r.ts },
       attemptId: `${r.id}:${this.attempts.length}` });
     if (r.status !== 'aborted') {
-      this.log.attempt({ id: r.account_id, label: r.account_email, ok: r.status === 'success', status: r.http_status, code: r.error_code, message: r.error_message, retryAfter: this.lastRetryAfter ?? null, model: r.model ?? null, startedAt: this.attemptStartedAt ?? r.ts });
+      this.log.attempt({ id: r.account_id, label: r.account_email, ok: r.status === 'success', status: r.http_status, code: r.error_code, message: r.error_message, retryAfter: this.lastRetryAfter ?? null, model: r.model ?? null, startedAt: this.attemptStartedAt ?? r.ts, sessionScope: this.currentSessionScope });
     }
     if (Object.keys(this.diagnostics).length) r.detail = serializeDetail(this.diagnostics);
     // 中断的请求同时打一行到标准输出，方便用 docker logs 收集

@@ -10,7 +10,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { Writable } from 'node:stream';
 import test from 'node:test';
 
-import { AccountManager, MAX_UPSTREAM_RETRY_AFTER_MS, parseRetryAfterMs } from '../src/codex/accounts.js';
+import {
+  AccountManager,
+  MAX_UPSTREAM_RETRY_AFTER_MS,
+  SHARED_PROXY_COOLDOWN_MS,
+  parseRetryAfterMs,
+} from '../src/codex/accounts.js';
 import { AppServerClient } from '../src/codex/appServer.js';
 import { ItemReferenceCache } from '../src/codex/itemReferenceCache.js';
 import { ProxiedWebSocket } from '../src/codex/proxy.js';
@@ -26,7 +31,7 @@ import {
   toAsciiJsonString,
 } from '../src/codex/responsesProxy.js';
 import { runTurn } from '../src/codex/turn.js';
-import { fallbackBody, runWithFailover } from '../src/failover.js';
+import { fallbackBody, retryable, runWithFailover } from '../src/failover.js';
 import { handleResponses } from '../src/openai/responses.js';
 import { PoolRouter } from '../src/poolRouter.js';
 import { RequestLog } from '../src/requestLog.js';
@@ -216,7 +221,8 @@ test('plain /v1/responses bypasses app-server, normalizes input/instructions/par
   }, ctx);
   assert.equal(res2.statusCode, 200);
   assert.equal(res2.json.id, 'resp_native_2');
-  const frame2 = sockets[1].sent[0];
+  assert.equal(sockets.length, 1, 'stateless /v1/responses reuses warm account-level WebSocket');
+  const frame2 = sockets[0].sent[1];
   assert.equal(frame2.previous_response_id, undefined);
   assert.deepEqual(frame2.input, [
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: '第一轮问题' }] },
@@ -1528,4 +1534,218 @@ test('AccountManager guards active cooldown against stale in-flight 200 OK and e
   assert.equal(observed[0].startedAt, attemptStart);
   assert.equal(observed[1].ok, true);
   assert.equal(observed[1].startedAt, secondStart);
+});
+
+test('Stateless warm WS v2 pool: multi-slot LIFO reuse, persistent synthetic session ID, priority downgrade checkin, and guardian_review strip', async () => {
+  // 1. guardian_review trigger is stripped under codex_cli_rs
+  const cleaned = JSON.parse(sanitizeTurnMetadata(
+    JSON.stringify({ thread_id: 'thr_g', turn_trigger: 'guardian_review' }),
+    { sanitizeDeviceMetadata: true, originator: 'codex_cli_rs' },
+  ));
+  assert.equal(cleaned.turn_trigger, undefined);
+  assert.equal(cleaned.thread_id, 'thr_g');
+
+  // 2. Two concurrent stateless requests (no thread-id / session-id / prompt_cache_key) open 2 sockets,
+  //    both check into the multi-slot LIFO pool without evicting each other, and subsequent stateless requests reuse them!
+  let seq = 0;
+  const pendingReplies = [];
+  const { FakeWebSocket, sockets } = createMockWebSocketClass((ws, frame) => {
+    const n = ++seq;
+    pendingReplies.push(() => {
+      ws.emitJson({ type: 'response.created', response: { id: `resp_sl_${n}`, object: 'response', status: 'in_progress', model: frame.model } });
+      ws.emitJson({ type: 'response.output_text.delta', delta: `ok-${n}` });
+      ws.emitJson({
+        type: 'response.completed',
+        response: { id: `resp_sl_${n}`, object: 'response', status: 'completed', model: frame.model, service_tier: 'default', output: [] },
+      });
+    });
+  });
+
+  const proxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-sl', label: 'Plus', email: 'plus@example.invalid', planType: 'plus', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'tok-sl', accountId: 'ws-sl' }),
+      installationId: () => 'inst-sl-1',
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-terra', responsesTransport: 'websocket', userAgentMode: 'always', serviceTierMode: 'client' } } },
+    codex: { version: '0.178.0' },
+    WebSocketImpl: FakeWebSocket,
+  });
+
+  const reqA = request({ 'user-agent': 'ai-sdk/openai-compatible/3.0.11' });
+  const reqB = request({ 'user-agent': 'ai-sdk/openai-compatible/3.0.11' });
+  const pA = proxy.handle(reqA, new ResponseSink(), { model: 'gpt-6.1-terra', input: 'q1', tools: [], service_tier: 'priority', stream: false });
+  const pB = proxy.handle(reqB, new ResponseSink(), { model: 'gpt-6.1-terra', input: 'q2', tools: [], service_tier: 'priority', stream: false });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sockets.length, 2, 'two concurrent stateless requests open 2 sockets');
+  while (pendingReplies.length) pendingReplies.shift()();
+  await Promise.all([pA, pB]);
+  assert.equal(sockets[0].readyState, 1, 'first socket kept warm in multi-slot stateless pool (downgraded to auto)');
+  assert.equal(sockets[1].readyState, 1, 'second socket also kept warm without evicting first');
+  assert.match(sockets[0].headers['session-id'], /^[0-9a-f-]{36}$/i);
+  assert.equal(sockets[0].headers['thread-id'], sockets[0].headers['session-id']);
+  assert.equal(sockets[0].headers['x-client-request-id'], sockets[0].headers['session-id']);
+  assert.notEqual(sockets[0].headers['session-id'], sockets[1].headers['session-id']);
+
+  // Next two concurrent stateless requests reuse BOTH warm sockets (0 new cold handshakes!) and preserve each socket's synthetic session_id!
+  const reqC = request({ 'user-agent': 'ai-sdk/openai-compatible/3.0.11' });
+  const reqD = request({ 'user-agent': 'ai-sdk/openai-compatible/3.0.11' });
+  const pC = proxy.handle(reqC, new ResponseSink(), { model: 'gpt-6.1-terra', input: 'q3', tools: [], service_tier: 'priority', stream: false });
+  const pD = proxy.handle(reqD, new ResponseSink(), { model: 'gpt-6.1-terra', input: 'q4', tools: [], service_tier: 'priority', stream: false });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sockets.length, 2, 'subsequent concurrent stateless requests reuse both warm sockets');
+  while (pendingReplies.length) pendingReplies.shift()();
+  await Promise.all([pC, pD]);
+
+  assert.equal(sockets[0].sent.length, 2);
+  assert.equal(sockets[1].sent.length, 2);
+  assert.equal(sockets[0].sent[1].client_metadata.session_id, sockets[0].headers['session-id']);
+  assert.equal(sockets[1].sent[1].client_metadata.session_id, sockets[1].headers['session_id'] || sockets[1].headers['session-id']);
+  assert.equal(reqC.diagEvents.findLast((e) => e.upstream)?.upstream?.wsReused, true);
+  assert.equal(reqD.diagEvents.findLast((e) => e.upstream)?.upstream?.wsReused, true);
+  proxy.closeSessions();
+});
+
+test('Direct ProxiedWebSocket (!proxyUrl) parses HTTP 401/503 handshakes, auto-expires token_revoked on boot & refreshStatus, and shields 3x transport failures', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'direct-ws-revoked-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Persisted status='ready' account with token_revoked in error is auto-expired immediately on AccountManager startup
+  const store = new Store(dir);
+  store.data.accounts = [
+    {
+      id: 'acc-persisted-revoked',
+      label: 'TT',
+      email: 'poll_untaxed@example.invalid',
+      planType: 'plus',
+      status: 'ready',
+      enabled: true,
+      error: '读取额度失败：GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized; "code": "token_revoked"',
+    },
+    {
+      id: 'acc-direct-live',
+      label: 'Direct',
+      email: 'direct@example.invalid',
+      planType: 'plus',
+      status: 'ready',
+      enabled: true,
+      proxy: null,
+    },
+  ];
+  const m = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: new Set() });
+  t.after(() => m.shutdown());
+  assert.equal(store.getAccount('acc-persisted-revoked').status, 'expired');
+
+  // 2. Direct (!proxy) account connecting via default ProxiedWebSocket parses HTTP 401 token_revoked & HTTP 503 Retry-After
+  let mode = '503';
+  const server = http.createServer((_req, res) => {
+    if (mode === '503') {
+      res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '333' });
+      res.end(JSON.stringify({ error: { code: 'server_is_overloaded', message: 'Overloaded direct' } }));
+    } else {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'token_revoked', message: 'Encountered invalidated oauth token' } }));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const port = server.address().port;
+
+  const proxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => store.getAccount('acc-direct-live'),
+      responsesAuth: async (_id, opts) => {
+        if (opts?.rejectedToken) {
+          throw Object.assign(new Error('OAuth refresh failed: token_revoked'), { status: 503, code: 'responses_auth_unavailable' });
+        }
+        return { accessToken: 'tok-direct', accountId: 'ws-direct' };
+      },
+      markAuthInvalidated: (id, msg) => m.markAuthInvalidated(id, msg),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-terra', responsesTransport: 'websocket', serviceTierMode: 'client' } } },
+    codex: { version: '0.178.0' },
+    httpUrl: `http://127.0.0.1:${port}/backend-api/codex/responses`,
+    wsUrl: `ws://127.0.0.1:${port}/backend-api/codex/responses`,
+  });
+
+  // HTTP 503 handshake over direct (!proxy) extracts status=503, code=server_is_overloaded, and retryAfter='333'
+  await assert.rejects(
+    proxy.handle(request(), new ResponseSink(), { model: 'gpt-6.1-terra', input: 'hi', tools: [{ type: 'function', name: 'p', parameters: {} }], stream: false }),
+    (err) => err.status === 503 && err.code === 'server_is_overloaded' && err.retryAfter === '333',
+  );
+
+  // HTTP 401 token_revoked handshake over direct (!proxy) triggers refresh -> responses_auth_unavailable -> marks account status='expired'!
+  mode = '401';
+  await assert.rejects(
+    proxy.handle(request(), new ResponseSink(), { model: 'gpt-6.1-terra', input: 'hi', tools: [{ type: 'function', name: 'p', parameters: {} }], stream: false }),
+    (err) => err.code === 'responses_auth_unavailable',
+  );
+  assert.equal(store.getAccount('acc-direct-live').status, 'expired');
+
+  // 3. Three consecutive 502 transport_errors activate Cooling Shield so dead transports do not defeat Cooling Shield
+  store.upsertAccount({ id: 'acc-flaky', label: 'Flaky', email: 'flaky@example.invalid', planType: 'plus', status: 'ready', enabled: true });
+  const now = Date.now();
+  m.observeAttempt({ id: 'acc-flaky', ok: false, status: 502, code: 'websocket_upstream_error' }, now);
+  assert.equal(m.isCoolingShielded('acc-flaky', now, 'gpt-6.1-terra'), false);
+  m.observeAttempt({ id: 'acc-flaky', ok: false, status: 502, code: 'websocket_upstream_error' }, now + 1000);
+  assert.equal(m.isCoolingShielded('acc-flaky', now + 1000, 'gpt-6.1-terra'), false);
+  m.observeAttempt({ id: 'acc-flaky', ok: false, status: 502, code: 'websocket_upstream_error' }, now + 2000);
+  assert.equal(m.isCoolingShielded('acc-flaky', now + 2000, 'gpt-6.1-terra'), true);
+});
+
+test('Shared proxy exit-IP cooldown & load aggregation, heavy-session domino contagion quarantine, and cyber_session_blocked no-retry', (t) => {
+  assert.equal(retryable({ status: 403, code: 'cyber_session_blocked' }, { headersSent: false, destroyed: false }), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-ip-quarantine-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  const sharedSocks = 'socks5://u:p@38.181.253.82:9756';
+  store.data.accounts = [
+    { id: 'sh1', label: 'Shared 1', email: 'sh1@example.invalid', planType: 'plus', status: 'ready', enabled: true, weight: 1, proxy: sharedSocks },
+    { id: 'sh2', label: 'Shared 2', email: 'sh2@example.invalid', planType: 'plus', status: 'ready', enabled: true, weight: 1, proxy: sharedSocks },
+    { id: 'ded1', label: 'Dedicated 1', email: 'ded1@example.invalid', planType: 'plus', status: 'ready', enabled: true, weight: 1, proxy: 'socks5://u:p@198.64.75.64:39885' },
+    { id: 'ded2', label: 'Dedicated 2', email: 'ded2@example.invalid', planType: 'plus', status: 'ready', enabled: true, weight: 1, proxy: 'socks5://u:p@198.65.17.206:37197' },
+  ];
+  store.data.activeAccountId = 'sh1';
+  store.data.settings.accountStrategy = 'weighted';
+  const m = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: new Set() });
+  t.after(() => m.shutdown());
+
+  const t0 = Math.floor(Date.now() / 1000) * 1000;
+
+  // 1. Shared proxy exit-IP load aggregation: while sh1 has an in-flight slot, sh2 (same proxy IP) is NOT treated as idle ahead of ded1/ded2
+  const slot1 = m.queue.acquire('sh1');
+  const pickedWhileBusy = m.pickAccount({ model: 'gpt-6.1-terra', now: t0 });
+  assert.ok(['ded1', 'ded2'].includes(pickedWhileBusy.id), `expected distinct idle IP account, got ${pickedWhileBusy.id}`);
+  slot1.release();
+
+  // 2. Shared proxy exit-IP cooldown: when sh1 hits 503 (Retry-After: 330s) on gpt-6.1-terra, sibling sh2 on the SAME IP is shielded for 90s!
+  m.observeAttempt({ id: 'sh1', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '330', model: 'gpt-6.1-terra' }, t0);
+  assert.equal(m.isCoolingShielded('sh1', t0 + 10_000, 'gpt-6.1-terra'), true);
+  assert.equal(m.isCoolingShielded('sh2', t0 + 10_000, 'gpt-6.1-terra'), true, 'sibling account sharing identical proxy IP enters 90s shared shield');
+  assert.equal(m.isCoolingShielded('ded1', t0 + 10_000, 'gpt-6.1-terra'), false, 'distinct proxy IP unaffected');
+  // After SHARED_PROXY_COOLDOWN_MS (90s), sh2 unlocks while sh1 continues its own 330s cooldown
+  assert.equal(m.isCoolingShielded('sh2', t0 + SHARED_PROXY_COOLDOWN_MS + 1_000, 'gpt-6.1-terra'), false);
+  assert.equal(m.isCoolingShielded('sh1', t0 + SHARED_PROXY_COOLDOWN_MS + 1_000, 'gpt-6.1-terra'), true);
+
+  // 3. Heavy-session domino contagion quarantine:
+  //    Suppose heavy thread 'thr-1700kb' hits shielded 503 on ded1 (Turn 1) and then shielded 503 on ded2 (Turn 2).
+  //    On Turn 3, 'thr-1700kb' is quarantined from marching onto sh2, while normal session 'thr-clean' still uses sh2 freely!
+  const t1 = t0 + 100_000;
+  const heavyScope = 'key-T3\0thr-1700kb';
+  m.observeAttempt({ id: 'ded1', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '340', model: 'gpt-6.3-astra', sessionScope: heavyScope }, t1);
+  m.observeAttempt({ id: 'ded2', ok: false, status: 503, code: 'server_is_overloaded', retryAfter: '320', model: 'gpt-6.3-astra', sessionScope: heavyScope }, t1 + 5_000);
+
+  assert.throws(
+    () => m.pickAccount({ apiKeyId: 'key-T3', affinityKey: 'thr-1700kb', model: 'gpt-6.3-astra', now: t1 + 10_000 }),
+    (err) => err.status === 503 && err.coolingShield === true && err.sessionQuarantined === true,
+  );
+  // Meanwhile, normal clean session 'thr-clean' routes to healthy sh2 without any block!
+  const cleanPicked = m.pickAccount({ apiKeyId: 'key-T3', affinityKey: 'thr-clean', model: 'gpt-6.3-astra', now: t1 + 10_000 });
+  assert.ok(['sh1', 'sh2'].includes(cleanPicked.id));
+
+  // Once ded2 finishes cooling (t1 + 326s), 'thr-1700kb' automatically unquarantines and resumes on ded2!
+  const resumed = m.pickAccount({ apiKeyId: 'key-T3', affinityKey: 'thr-1700kb', model: 'gpt-6.3-astra', now: t1 + 326_000 });
+  assert.equal(resumed.id, 'ded2');
 });
