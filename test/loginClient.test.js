@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { parseExpectedOAuthCallback, startLocalCallbackServer } from '../tools/login-client/callbackServer.js';
+import { GatewayApiClient } from '../tools/login-client/gatewayApi.js';
 import { createClientServer } from '../tools/login-client/index.js';
 import { parseAccountsInput } from '../tools/login-client/parser.js';
 import { LoginPipelineManager } from '../tools/login-client/pipeline.js';
@@ -338,4 +339,118 @@ test('login client UI inline JS compiles cleanly and server protects loopback ho
   assert.equal(state.tasks.length, 1);
   assert.equal(state.tasks[0].remoteMatch.id, 'acc001');
   assert.match(state.tasks[0].totpPreview.code, /^\d{6}$/);
+});
+
+test('GatewayApiClient seamlessly falls back to legacy v1.7.12 routes with email deduplication', async (t) => {
+  const accounts = [
+    { id: 'old1', label: '旧号', email: 'alice@example.test', status: 'expired', proxy: null },
+  ];
+  let activeAccountId = 'old1';
+  let seq = 1;
+  const calls = [];
+
+  const legacyServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    const url = new URL(req.url, 'http://127.0.0.1');
+    calls.push(`${req.method} ${url.pathname}`);
+    const send = (status, data) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+
+    if (req.method === 'GET' && url.pathname === '/admin/api/state') {
+      return send(200, { activeAccountId, accounts });
+    }
+    if (req.method === 'POST' && url.pathname === '/admin/api/accounts') {
+      const acc = { id: `new${seq++}`, label: body.label || 'new', email: null, status: 'pending', proxy: body.proxy || null };
+      accounts.push(acc);
+      return send(200, { account: acc, login: { loginId: 'l-new', authUrl: 'https://auth.openai.com/oauth?state=s1' } });
+    }
+    const patchMatch = /^\/admin\/api\/accounts\/([^/]+)$/.exec(url.pathname);
+    if (req.method === 'PATCH' && patchMatch) {
+      const acc = accounts.find((a) => a.id === patchMatch[1]);
+      Object.assign(acc, body);
+      return send(200, { account: acc });
+    }
+    if (req.method === 'DELETE' && patchMatch) {
+      const idx = accounts.findIndex((a) => a.id === patchMatch[1]);
+      if (idx >= 0) accounts.splice(idx, 1);
+      return send(200, { ok: true });
+    }
+    const actionMatch = /^\/admin\/api\/accounts\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+    if (req.method === 'POST' && actionMatch) {
+      const [, id, action] = actionMatch;
+      const acc = accounts.find((a) => a.id === id);
+      if (action === 'login') {
+        return send(200, { login: { loginId: `l-${id}`, authUrl: 'https://auth.openai.com/oauth?state=s2' } });
+      }
+      if (action === 'login-callback') {
+        acc.status = 'ready';
+        acc.email = 'alice@example.test';
+        // 旧版不返回 action / deduplicated
+        return send(200, { ok: true, account: acc });
+      }
+      if (action === 'cancel-login') {
+        if (acc && acc.status === 'pending') acc.status = 'failed';
+        return send(200, { ok: true });
+      }
+      if (action === 'activate') {
+        activeAccountId = id;
+        return send(200, { ok: true });
+      }
+    }
+    // 模拟旧版 v1.7.12 对 /pipeline/start、/pipeline-abort、/import-batch 返回 404 未知接口
+    return send(404, { error: { message: '未知接口' } });
+  });
+
+  await new Promise((resolve) => legacyServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => legacyServer.close(resolve)));
+
+  const client = new GatewayApiClient({
+    baseUrl: `http://127.0.0.1:${legacyServer.address().port}`,
+    adminToken: 'adm-test',
+  });
+
+  // 1. skip 命中旧账号直接跳过
+  const skipped = await client.startPipelineLogin({ email: 'ALICE@example.test', onDuplicate: 'skip' });
+  assert.equal(skipped.action, 'skipped');
+  assert.equal(skipped.legacyFallback, true);
+
+  // 2. update 命中旧账号走 PATCH + POST /:id/login
+  const updated = await client.startPipelineLogin({
+    email: 'alice@example.test',
+    proxy: 'http://u:p@204.1.88.140:7690',
+    onDuplicate: 'update',
+  });
+  assert.equal(updated.action, 'login');
+  assert.equal(updated.isNew, false);
+  assert.equal(updated.account.id, 'old1');
+  assert.equal(updated.account.proxy, 'http://u:p@204.1.88.140:7690');
+
+  // 3. 新建账号但回调实际登录成重复邮箱 -> 客户端自动保留新账号、转移 active 并删掉旧重复项
+  const created = await client.startPipelineLogin({ email: 'other@example.test', onDuplicate: 'update' });
+  assert.equal(created.isNew, true);
+  const newId = created.account.id;
+  const done = await client.submitLoginCallback(newId, {
+    callbackUrl: 'http://localhost:1455/auth/callback?code=c1&state=s1',
+    dedupeByEmail: true,
+    onDuplicate: 'update',
+    isNew: true,
+  });
+  assert.equal(done.action, 'updated');
+  assert.equal(done.deduplicated, true);
+  assert.equal(done.account.id, newId);
+  assert.equal(activeAccountId, newId);
+  assert.equal(accounts.length, 1);
+
+  // 4. abort 在旧版走 cancel-login + DELETE 清理未完成的新建临时账号
+  const toAbort = await client.startPipelineLogin({ email: 'cancel@example.test', onDuplicate: 'update' });
+  assert.equal(accounts.length, 2);
+  const aborted = await client.abortPipelineLogin(toAbort.account.id, { cleanupIfNew: true });
+  assert.equal(aborted.removed, true);
+  assert.equal(accounts.length, 1);
+  assert.ok(calls.includes('POST /admin/api/accounts/pipeline/start'));
+  assert.ok(calls.includes(`POST /admin/api/accounts/${toAbort.account.id}/cancel-login`));
 });

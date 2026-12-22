@@ -487,7 +487,7 @@ export class LoginPipelineManager {
       if (!remoteAccountId || !authUrl) {
         throw new Error('远端 gptProvider 未返回有效的 OAuth 登录链接');
       }
-      this.log('info', `[${task.email}] 远端已启动 OAuth（${isNewRemoteAccount ? '新建账号' : '更新已有账号'} ${remoteAccountId}）`);
+      this.log('info', `[${task.email}] 远端已启动 OAuth（${isNewRemoteAccount ? '新建账号' : '更新已有账号'} ${remoteAccountId}${started.legacyFallback ? '，兼容模式' : ''}）`);
 
       if (ctrl.signal.aborted) throw ctrl.signal.reason;
 
@@ -582,6 +582,7 @@ export class LoginPipelineManager {
         callbackUrl: callbackResult.callbackUrl,
         dedupeByEmail: true,
         onDuplicate: this.config.onDuplicate,
+        isNew: isNewRemoteAccount,
       });
 
       loginCompleted = true;
