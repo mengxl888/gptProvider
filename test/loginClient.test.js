@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { buildFillInputScript } from '../tools/login-client/browserCdp.js';
 import { parseExpectedOAuthCallback, startLocalCallbackServer } from '../tools/login-client/callbackServer.js';
 import { GatewayApiClient } from '../tools/login-client/gatewayApi.js';
 import { createClientServer } from '../tools/login-client/index.js';
@@ -653,4 +654,119 @@ test('server remark and encrypted task queue persist across client restarts and 
   assert.equal(clearRes.status, 200);
   const p3 = new LoginPipelineManager({ configFile: cfgPath });
   assert.equal(p3.tasks.length, 0);
+});
+
+test('buildFillInputScript never clicks help/OAuth buttons like 如何找到验证码 or 使用 Google 继续 and waits for submit to enable', async () => {
+  const runInFakeDom = async (script, { inputs, buttons }) => {
+    const form = {
+      querySelectorAll(sel) {
+        if (sel.includes('button')) return buttons;
+        return [];
+      },
+    };
+    for (const inp of inputs) inp.closest = () => form;
+    const fakeWin = {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+    const fakeDoc = {
+      querySelectorAll(sel) {
+        if (sel === 'input') return inputs;
+        if (sel.includes('button')) return buttons;
+        return [];
+      },
+    };
+    const FakeHTMLInputElement = { prototype: {} };
+    const fn = new Function('window', 'document', 'HTMLInputElement', 'Event', 'InputEvent', `return (${script});`);
+    return fn(fakeWin, fakeDoc, FakeHTMLInputElement, Event, Event);
+  };
+
+  // 1. 复现 OpenAI 中文 mfa-challenge 页：帮助按钮「如何找到验证码」先于「继续」且默认可点，真正的 submit 按钮在输入后 150ms 才启用
+  const clickedTexts = [];
+  const submitBtn = {
+    isConnected: true,
+    disabled: true,
+    innerText: '继续',
+    getAttribute: (k) => (k === 'type' ? 'submit' : null),
+    getBoundingClientRect: () => ({ width: 120, height: 40 }),
+    click() { clickedTexts.push(this.innerText); },
+  };
+  const helpBtn = {
+    isConnected: true,
+    disabled: false,
+    innerText: '如何找到验证码',
+    getAttribute: (k) => (k === 'type' ? 'button' : null),
+    getBoundingClientRect: () => ({ width: 120, height: 30 }),
+    click() { clickedTexts.push(this.innerText); },
+  };
+  const otpInput = {
+    isConnected: true,
+    disabled: false,
+    readOnly: false,
+    type: 'text',
+    name: 'code',
+    id: 'code',
+    autocomplete: 'one-time-code',
+    inputMode: 'numeric',
+    placeholder: '一次性验证码',
+    value: '',
+    focus() {},
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 200, height: 40 }),
+    dispatchEvent(ev) {
+      if (ev.type === 'input' && this.value === '654321') {
+        setTimeout(() => { submitBtn.disabled = false; }, 150);
+      }
+    },
+  };
+
+  const totpRes = await runInFakeDom(buildFillInputScript('totp_step', '654321'), {
+    inputs: [otpInput],
+    buttons: [helpBtn, submitBtn],
+  });
+  assert.equal(otpInput.value, '654321');
+  assert.equal(totpRes.ok, true);
+  assert.equal(totpRes.clicked, true);
+  assert.equal(totpRes.buttonText, '继续');
+  assert.deepEqual(clickedTexts, ['继续']);
+
+  // 2. 邮箱页存在「使用 Google 继续」按钮时，也不会误点，必须点击真正的 submit 按钮
+  const emailClicked = [];
+  const googleBtn = {
+    isConnected: true,
+    disabled: false,
+    innerText: '使用 Google 继续',
+    getAttribute: (k) => (k === 'type' ? 'button' : null),
+    getBoundingClientRect: () => ({ width: 200, height: 40 }),
+    click() { emailClicked.push(this.innerText); },
+  };
+  const emailSubmitBtn = {
+    isConnected: true,
+    disabled: false,
+    innerText: '继续',
+    getAttribute: (k) => (k === 'type' ? 'submit' : null),
+    getBoundingClientRect: () => ({ width: 200, height: 40 }),
+    click() { emailClicked.push(this.innerText); },
+  };
+  const emailInput = {
+    isConnected: true,
+    disabled: false,
+    readOnly: false,
+    type: 'email',
+    name: 'email',
+    id: 'email',
+    autocomplete: 'email',
+    value: '',
+    focus() {},
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 200, height: 40 }),
+    dispatchEvent() {},
+  };
+
+  const emailRes = await runInFakeDom(buildFillInputScript('email_step', 'alice@example.test'), {
+    inputs: [emailInput],
+    buttons: [googleBtn, emailSubmitBtn],
+  });
+  assert.equal(emailRes.ok, true);
+  assert.equal(emailRes.buttonText, '继续');
+  assert.deepEqual(emailClicked, ['继续']);
 });

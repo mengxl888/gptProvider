@@ -440,18 +440,32 @@ const INSPECT_PAGE_SCRIPT = `(() => {
   return { kind: 'unknown', href, title, errorText };
 })()`;
 
-function buildFillInputScript(kind, value, extra = {}) {
+export function buildFillInputScript(kind, value, extra = {}) {
   const payload = JSON.stringify({ kind, value, extra });
-  return `(() => {
+  return `(async () => {
     const cfg = ${payload};
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const isVisible = (el) => {
-      if (!el) return false;
+      if (!el || !el.isConnected) return false;
       const style = window.getComputedStyle(el);
       if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0;
     };
     const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+    const textOf = (el) => norm(el.innerText || el.value || el.getAttribute('aria-label') || '');
+    // 绝不点击帮助弹窗、找回/切换方式、第三方社交登录或取消/关闭类按钮（例如「如何找到验证码」「使用 Google 继续」）
+    const EXCLUDE_BTN_RE = /help|how\\s*to|where|find|can.?t|trouble|other\\s*way|try\\s*another|forgot|resend|back|cancel|close|google|apple|microsoft|phone|sso|passkey|github|如何|找不到|帮助|其他方式|换一种|忘记|重发|重新发送|返回|取消|关闭|使用.*继续/i;
+    const isExcludedAction = (el) => {
+      const txt = textOf(el);
+      if (EXCLUDE_BTN_RE.test(txt)) return true;
+      const popup = String(el.getAttribute('aria-haspopup') || '').toLowerCase();
+      if (popup === 'dialog' || popup === 'menu' || popup === 'listbox') return true;
+      return false;
+    };
+    const isDisabled = (el) => Boolean(el.disabled || String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true');
+    const isSubmitType = (el) => String(el.getAttribute('type') || '').toLowerCase() === 'submit';
+
     const setNativeValue = (el, val) => {
       el.focus();
       const proto = Object.getPrototypeOf(el);
@@ -459,30 +473,82 @@ function buildFillInputScript(kind, value, extra = {}) {
         || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
       if (desc && desc.set) desc.set.call(el, val);
       else el.value = val;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: String(val), inputType: 'insertText' }));
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       el.dispatchEvent(new Event('change', { bubbles: true }));
     };
-    const clickSubmit = (preferRegex) => {
-      const buttons = [...document.querySelectorAll('button, a[role="button"], input[type="submit"]')].filter((el) => isVisible(el) && !el.disabled);
-      const textOf = (el) => norm(el.innerText || el.value || el.getAttribute('aria-label') || '');
-      let target = preferRegex ? buttons.find((el) => preferRegex.test(textOf(el))) : null;
-      if (!target) target = buttons.find((el) => String(el.getAttribute('type') || '').toLowerCase() === 'submit');
-      if (!target) target = buttons.find((el) => /continue|next|log\\s*in|sign\\s*in|verify|submit|allow|authorize|继续|下一步|登录|验证|确认|允许/i.test(textOf(el)));
-      if (!target) return false;
+
+    const clickExactButton = (exactRegex) => {
+      const buttons = [...document.querySelectorAll('button, a[role="button"], input[type="submit"]')].filter((el) => isVisible(el) && !isDisabled(el));
+      const target = buttons.find((el) => exactRegex.test(textOf(el)));
+      if (!target) return { clicked: false, buttonText: null };
       target.click();
-      return true;
+      return { clicked: true, buttonText: textOf(target) };
+    };
+
+    // 表单提交专用：优先等待并点击表单内的 button[type="submit"]，绝不因提交按钮短暂 disabled 而误点旁边的辅助按钮（如「如何找到验证码」）。
+    const clickFormSubmit = async (anchorInput, exactFallbackRegex, waitMs = 1500) => {
+      const form = anchorInput?.closest?.('form') || null;
+      const deadline = Date.now() + waitMs;
+      while (Date.now() <= deadline) {
+        if (anchorInput && !anchorInput.isConnected) {
+          return { clicked: false, autoSubmitted: true, buttonText: null };
+        }
+        const scopedAll = form
+          ? [...form.querySelectorAll('button, input[type="submit"]')].filter((el) => isVisible(el) && !isExcludedAction(el))
+          : [];
+        const pageAll = [...document.querySelectorAll('button, a[role="button"], input[type="submit"]')].filter((el) => isVisible(el) && !isExcludedAction(el));
+
+        const formSubmits = scopedAll.filter(isSubmitType);
+        const enabledFormSubmit = formSubmits.find((el) => !isDisabled(el));
+        if (enabledFormSubmit) {
+          enabledFormSubmit.click();
+          return { clicked: true, buttonText: textOf(enabledFormSubmit) };
+        }
+
+        const pageSubmits = pageAll.filter(isSubmitType);
+        const enabledPageSubmit = pageSubmits.find((el) => !isDisabled(el));
+        if (enabledPageSubmit) {
+          enabledPageSubmit.click();
+          return { clicked: true, buttonText: textOf(enabledPageSubmit) };
+        }
+
+        // 如果页面存在 type="submit" 按钮但正处于 disabled（等待 React 校验状态更新），继续等待而不乱点其他普通按钮
+        if (formSubmits.length > 0 || pageSubmits.length > 0) {
+          await sleep(60);
+          continue;
+        }
+
+        // 页面确实没有 type="submit" 按钮时，才用严格整词匹配兜底
+        const exactMatch = exactFallbackRegex
+          ? (scopedAll.find((el) => !isDisabled(el) && exactFallbackRegex.test(textOf(el)))
+            || pageAll.find((el) => !isDisabled(el) && exactFallbackRegex.test(textOf(el))))
+          : null;
+        if (exactMatch) {
+          exactMatch.click();
+          return { clicked: true, buttonText: textOf(exactMatch) };
+        }
+        await sleep(60);
+      }
+      return { clicked: false, buttonText: null };
     };
 
     const inputs = [...document.querySelectorAll('input')].filter((el) => isVisible(el) && !el.disabled && !el.readOnly);
 
     if (cfg.kind === 'landing_login') {
-      return { ok: clickSubmit(/^(log\\s*in|sign\\s*in|登录)$/i) };
+      const r = clickExactButton(/^(log\\s*in|sign\\s*in|登录)$/i);
+      return { ok: r.clicked, ...r };
     }
     if (cfg.kind === 'switch_to_password') {
-      return { ok: clickSubmit(/log\\s*in\\s*with\\s*password|enter\\s*password|continue\\s*with\\s*password|use\\s*password|使用密码|密码登录|改用密码/i) };
+      const r = clickExactButton(/log\\s*in\\s*with\\s*password|enter\\s*password|continue\\s*with\\s*password|use\\s*password|使用密码|密码登录|改用密码/i);
+      return { ok: r.clicked, ...r };
     }
     if (cfg.kind === 'oauth_consent') {
-      return { ok: clickSubmit(/^(continue|allow|authorize|accept|继续|允许|授权)$/i) };
+      const r = clickExactButton(/^(continue|allow|authorize|accept|继续|允许|授权)$/i);
+      return { ok: r.clicked, ...r };
     }
     if (cfg.kind === 'email_step') {
       const emailInput = inputs.find((el) => {
@@ -492,8 +558,9 @@ function buildFillInputScript(kind, value, extra = {}) {
       });
       if (!emailInput) return { ok: false, reason: 'no_email_input' };
       setNativeValue(emailInput, cfg.value);
-      const clicked = clickSubmit(/continue|next|继续|下一步/i);
-      return { ok: true, clicked };
+      await sleep(80);
+      const r = await clickFormSubmit(emailInput, /^(continue|next|继续|下一步)$/i);
+      return { ok: true, ...r };
     }
     if (cfg.kind === 'password_step') {
       if (cfg.extra && cfg.extra.email) {
@@ -509,8 +576,9 @@ function buildFillInputScript(kind, value, extra = {}) {
       const passwordInput = inputs.find((el) => el.type === 'password');
       if (!passwordInput) return { ok: false, reason: 'no_password_input' };
       setNativeValue(passwordInput, cfg.value);
-      const clicked = clickSubmit(/continue|log\\s*in|sign\\s*in|submit|继续|登录/i);
-      return { ok: true, clicked };
+      await sleep(80);
+      const r = await clickFormSubmit(passwordInput, /^(continue|log\\s*in|sign\\s*in|submit|继续|登录|提交)$/i);
+      return { ok: true, ...r };
     }
     if (cfg.kind === 'totp_step') {
       const digits = String(cfg.value || '');
@@ -522,8 +590,9 @@ function buildFillInputScript(kind, value, extra = {}) {
         for (let i = 0; i < digits.length; i += 1) {
           setNativeValue(digitInputs[i], digits[i]);
         }
-        const clicked = clickSubmit(/continue|verify|submit|继续|验证|确认/i);
-        return { ok: true, clicked, segmented: true };
+        await sleep(120);
+        const r = await clickFormSubmit(digitInputs[0], /^(continue|verify|submit|confirm|继续|验证|确认|提交)$/i);
+        return { ok: true, segmented: true, ...r };
       }
       const singleOtp = inputs.find((el) => {
         if (el.type === 'password' || el.type === 'email' || el.type === 'checkbox' || el.type === 'radio') return false;
@@ -532,8 +601,9 @@ function buildFillInputScript(kind, value, extra = {}) {
       });
       if (!singleOtp) return { ok: false, reason: 'no_totp_input' };
       setNativeValue(singleOtp, digits);
-      const clicked = clickSubmit(/continue|verify|submit|继续|验证|确认/i);
-      return { ok: true, clicked, segmented: false };
+      await sleep(120);
+      const r = await clickFormSubmit(singleOtp, /^(continue|verify|submit|confirm|继续|验证|确认|提交)$/i);
+      return { ok: true, segmented: false, ...r };
     }
     return { ok: false, reason: 'unsupported_kind' };
   })()`;
