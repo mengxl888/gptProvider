@@ -10,7 +10,7 @@ import { parseExpectedOAuthCallback, startLocalCallbackServer } from '../tools/l
 import { createClientServer } from '../tools/login-client/index.js';
 import { parseAccountsInput } from '../tools/login-client/parser.js';
 import { LoginPipelineManager } from '../tools/login-client/pipeline.js';
-import { maskProxyUrl, normalizeProxyUrl, startLocalProxyBridge } from '../tools/login-client/proxyBridge.js';
+import { maskProxyUrl, normalizeProxyUrl, probeProxy, startLocalProxyBridge } from '../tools/login-client/proxyBridge.js';
 import { generateTotp, parseTotpInput, validateTotpSecret } from '../tools/login-client/totp.js';
 
 test('RFC 6238 TOTP generator matches standard test vectors and otpauth URI parsing', () => {
@@ -209,6 +209,60 @@ test('local HTTP CONNECT proxy bridge tunnels traffic through an authenticated S
   assert.equal(authedUser, 's5u');
   assert.equal(authedPass, 's5p');
   assert.match(responseText, /hello-via-socks5:\/ping/);
+});
+
+test('probeProxy auto-detects gost-style HTTP CONNECT proxy when configured as socks5 and reports 407 clearly', async (t) => {
+  // 1. 模拟 trace 探测目标
+  const traceServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('ip=204.1.88.140\nloc=US\ncolo=SJC\n');
+  });
+  await new Promise((resolve) => traceServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => traceServer.close(resolve)));
+  const tracePort = traceServer.address().port;
+
+  // 2. 模拟 gost HTTP CONNECT 代理：收到 4 字节 SOCKS5 握手包时不回复（等 \r\n\r\n），收到 HTTP CONNECT 时校验 Basic 认证
+  const expectedAuth = `Basic ${Buffer.from('gostUser:gostPass').toString('base64')}`;
+  const gostProxy = http.createServer((_req, res) => { res.writeHead(400); res.end(); });
+  gostProxy.on('connect', (req, clientSocket, head) => {
+    if (req.headers['proxy-authorization'] !== expectedAuth) {
+      clientSocket.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="gost"\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const [host, portStr] = String(req.url).split(':');
+    const upstream = net.connect(Number(portStr), host, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+  });
+  await new Promise((resolve) => gostProxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => gostProxy.close(resolve)));
+  const gostPort = gostProxy.address().port;
+
+  // 以 socks5:// 误配该端口，probeProxy 应在短超时后自动识别并切换为 http:// 成功返回出口 IP
+  const okProbe = await probeProxy(`socks5://gostUser:gostPass@127.0.0.1:${gostPort}`, {
+    probeUrl: `http://127.0.0.1:${tracePort}/cdn-cgi/trace`,
+    timeoutMs: 2500,
+    autoDetectProtocol: true,
+  });
+  assert.equal(okProbe.ok, true);
+  assert.equal(okProbe.detectedProtocol, 'http');
+  assert.equal(okProbe.autoSwitchedFrom, 'socks5');
+  assert.equal(okProbe.resolvedProxyUrl, `http://gostUser:gostPass@127.0.0.1:${gostPort}`);
+  assert.equal(okProbe.ip, '204.1.88.140');
+  assert.equal(okProbe.loc, 'US');
+
+  // 密码错误时返回明确 HTTP 407 诊断信息
+  const badAuthProbe = await probeProxy(`socks5://gostUser:wrong@127.0.0.1:${gostPort}`, {
+    probeUrl: `http://127.0.0.1:${tracePort}/cdn-cgi/trace`,
+    timeoutMs: 2500,
+    autoDetectProtocol: true,
+  });
+  assert.equal(badAuthProbe.ok, false);
+  assert.match(badAuthProbe.error, /HTTP 代理.*407/);
 });
 
 test('login client UI inline JS compiles cleanly and server protects loopback host & masks secrets', async (t) => {

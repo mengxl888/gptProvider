@@ -437,13 +437,20 @@ export class LoginPipelineManager {
     timeoutTimer.unref?.();
 
     try {
-      // 1. 代理测活（可选）
+      // 1. 代理测活（可选，支持自动识别端口实际是 SOCKS5 还是 HTTP 代理并无缝切换）
       if (task.proxy && this.config.probeProxyBeforeLogin) {
-        this.#setTaskState(task, 'checking_proxy', '正在测试 SOCKS5 代理连通性…', { error: null });
-        this.log('info', `[${task.email}] 测试本地 SOCKS5 代理 ${task.proxyMasked}`);
-        const probe = await probeProxy(task.proxy, { timeoutMs: 15_000 });
+        this.#setTaskState(task, 'checking_proxy', '正在测试代理连通性…', { error: null });
+        this.log('info', `[${task.email}] 测试本地代理 ${task.proxyMasked}`);
+        const probe = await probeProxy(task.proxy, { timeoutMs: 15_000, autoDetectProtocol: true });
         if (!probe.ok) {
-          throw new Error(`本地 SOCKS5 代理不可用：${probe.error}`);
+          throw new Error(`本地代理不可用：${probe.error}`);
+        }
+        if (probe.resolvedProxyUrl && probe.resolvedProxyUrl !== task.proxy) {
+          const fromProto = (probe.autoSwitchedFrom || task.proxy.split('://')[0]).toUpperCase();
+          const toProto = (probe.detectedProtocol || probe.resolvedProxyUrl.split('://')[0]).toUpperCase();
+          task.proxy = probe.resolvedProxyUrl;
+          task.proxyMasked = maskProxyUrl(probe.resolvedProxyUrl);
+          this.log('warn', `[${task.email}] 检测到该代理端口实际为 ${toProto} 代理（原按 ${fromProto} 解析），已自动切换为 ${task.proxyMasked}`);
         }
         task.exitIp = probe.ip;
         task.exitLoc = probe.loc;

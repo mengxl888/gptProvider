@@ -269,13 +269,27 @@ const SOCKS5_ERRORS = {
   0x08: '不支持的地址类型',
 };
 
-async function handshakeSocks5(socket, proxy, targetHost, targetPort) {
+async function handshakeSocks5(socket, proxy, targetHost, targetPort, { greetTimeoutMs = 0 } = {}) {
   const reader = createSocketReader(socket);
+  let greetTimer = null;
   try {
     const methods = proxy.hasAuth ? [0x00, 0x02] : [0x00];
     socket.write(Buffer.from([0x05, methods.length, ...methods]));
+    if (greetTimeoutMs > 0) {
+      greetTimer = setTimeout(() => {
+        const err = new Error(`SOCKS5 握手首包超时（${greetTimeoutMs}ms）`);
+        err.code = 'socks5_greet_timeout';
+        try { socket.destroy(err); } catch {}
+      }, greetTimeoutMs);
+      greetTimer.unref?.();
+    }
     const greet = await reader.readExact(2);
-    if (greet[0] !== 0x05) throw new Error(`代理返回非 SOCKS5 协议版本（0x${greet[0].toString(16)}）`);
+    if (greetTimer) { clearTimeout(greetTimer); greetTimer = null; }
+    if (greet[0] !== 0x05) {
+      const err = new Error(`代理返回非 SOCKS5 协议版本（0x${greet[0].toString(16)}）`);
+      err.code = 'socks5_protocol_mismatch';
+      throw err;
+    }
     const chosen = greet[1];
     if (chosen === 0xff) throw new Error('SOCKS5 代理拒绝认证方式（请检查是否需要用户名/密码）');
     if (chosen === 0x02) {
@@ -315,6 +329,7 @@ async function handshakeSocks5(socket, proxy, targetHost, targetPort) {
     reader.detach();
     return socket;
   } catch (err) {
+    if (greetTimer) clearTimeout(greetTimer);
     reader.detach();
     try { socket.destroy(); } catch {}
     throw err;
@@ -358,7 +373,10 @@ async function handshakeHttpConnect(socket, proxy, targetHost, targetPort) {
     const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(statusLine);
     const status = match ? Number(match[1]) : 0;
     if (status < 200 || status >= 300) {
-      throw new Error(`HTTP 代理 CONNECT 失败：${statusLine || '响应无效'}`);
+      const err = new Error(`HTTP 代理 CONNECT 失败：${statusLine || '响应无效'}`);
+      if (status === 407) err.code = 'http_proxy_auth_required';
+      else if (status === 0) err.code = 'http_protocol_mismatch';
+      throw err;
     }
     reader.detach();
     return socket;
@@ -369,7 +387,7 @@ async function handshakeHttpConnect(socket, proxy, targetHost, targetPort) {
   }
 }
 
-export async function connectThroughProxy(proxyUrl, targetHost, targetPort, { timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, signal } = {}) {
+export async function connectThroughProxy(proxyUrl, targetHost, targetPort, { timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, greetTimeoutMs = 0, signal } = {}) {
   const proxy = parseProxyUrl(proxyUrl);
   const useTls = proxy.protocol === 'https';
   const socket = await connectRawSocket(proxy.host, proxy.port, { useTls, timeoutMs, signal });
@@ -381,7 +399,7 @@ export async function connectThroughProxy(proxyUrl, targetHost, targetPort, { ti
   handshakeTimer.unref?.();
   try {
     if (proxy.protocol === 'socks5' || proxy.protocol === 'socks5h') {
-      return await handshakeSocks5(socket, proxy, targetHost, targetPort);
+      return await handshakeSocks5(socket, proxy, targetHost, targetPort, { greetTimeoutMs });
     }
     if (proxy.protocol === 'socks4' || proxy.protocol === 'socks4a') {
       return await handshakeSocks4(socket, proxy, targetHost, targetPort);
@@ -405,12 +423,12 @@ function makeTunnelAgent(tunnel, isSecure, servername) {
   return agent;
 }
 
-export async function proxiedRequest(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, signal } = {}, proxyUrl) {
+export async function proxiedRequest(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, greetTimeoutMs = 0, signal } = {}, proxyUrl) {
   const url = typeof targetUrl === 'string' ? new URL(targetUrl) : targetUrl;
   const isSecure = url.protocol === 'https:';
   const targetPort = Number(url.port) || (isSecure ? 443 : 80);
   const host = url.hostname.startsWith('[') && url.hostname.endsWith(']') ? url.hostname.slice(1, -1) : url.hostname;
-  const tunnel = await connectThroughProxy(proxyUrl, host, targetPort, { timeoutMs, signal });
+  const tunnel = await connectThroughProxy(proxyUrl, host, targetPort, { timeoutMs, greetTimeoutMs, signal });
 
   return new Promise((resolve, reject) => {
     const mod = isSecure ? https : http;
@@ -446,45 +464,93 @@ export async function proxiedRequest(targetUrl, { method = 'GET', headers = {}, 
   });
 }
 
-export async function probeProxy(proxyUrl, { probeUrl = 'https://chatgpt.com/cdn-cgi/trace', timeoutMs = 12_000 } = {}) {
-  const canonical = normalizeProxyUrl(proxyUrl);
+async function probeSingleProtocol(canonicalUrl, { probeUrl, timeoutMs, greetTimeoutMs = 0 }) {
   const startedAt = Date.now();
+  const res = await proxiedRequest(probeUrl, {
+    method: 'GET',
+    headers: { 'user-agent': 'curl/8.7.1', accept: 'text/plain' },
+    timeoutMs,
+    greetTimeoutMs,
+  }, canonicalUrl);
+  const latencyMs = Date.now() - startedAt;
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`探测站点返回 HTTP ${res.status}`);
+  }
+  const text = res.body.toString('utf8');
+  const fields = Object.fromEntries(
+    text.split(/\r?\n/)
+      .map((line) => {
+        const eq = line.indexOf('=');
+        return eq > 0 ? [line.slice(0, eq).trim(), line.slice(eq + 1).trim()] : null;
+      })
+      .filter(Boolean),
+  );
+  return {
+    ok: true,
+    proxy: maskProxyUrl(canonicalUrl),
+    resolvedProxyUrl: canonicalUrl,
+    detectedProtocol: parseProxyUrl(canonicalUrl).protocol,
+    ip: fields.ip || null,
+    loc: fields.loc || null,
+    colo: fields.colo || null,
+    latencyMs,
+  };
+}
+
+export async function probeProxy(proxyUrl, {
+  probeUrl = 'https://chatgpt.com/cdn-cgi/trace',
+  timeoutMs = 12_000,
+  autoDetectProtocol = true,
+} = {}) {
+  const canonical = normalizeProxyUrl(proxyUrl);
+  const originalProto = parseProxyUrl(canonical).protocol;
+  const startedAt = Date.now();
+  const isSocks5 = originalProto === 'socks5' || originalProto === 'socks5h';
+  const greetTimeoutMs = autoDetectProtocol && isSocks5 ? Math.min(timeoutMs, 4500) : 0;
+
   try {
-    const res = await proxiedRequest(probeUrl, {
-      method: 'GET',
-      headers: { 'user-agent': 'curl/8.7.1', accept: 'text/plain' },
-      timeoutMs,
-    }, canonical);
-    const latencyMs = Date.now() - startedAt;
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`探测站点返回 HTTP ${res.status}`);
-    }
-    const text = res.body.toString('utf8');
-    const fields = Object.fromEntries(
-      text.split(/\r?\n/)
-        .map((line) => {
-          const eq = line.indexOf('=');
-          return eq > 0 ? [line.slice(0, eq).trim(), line.slice(eq + 1).trim()] : null;
-        })
-        .filter(Boolean),
-    );
-    return {
-      ok: true,
-      proxy: maskProxyUrl(canonical),
-      ip: fields.ip || null,
-      loc: fields.loc || null,
-      colo: fields.colo || null,
-      latencyMs,
-    };
+    return await probeSingleProtocol(canonical, { probeUrl, timeoutMs, greetTimeoutMs });
   } catch (err) {
+    let errorMsg = err?.message || String(err);
+
+    // 若 SOCKS5 握手首包超时或协议不匹配，很多代理商端口实际是 HTTP CONNECT（如 gost / squid）在等待 \r\n\r\n；
+    // 自动尝试以 http:// 协议完成连接，成功则直接无缝切换，407 则给出明确提示。
+    if (autoDetectProtocol && isSocks5 && (
+      err?.code === 'socks5_greet_timeout'
+      || err?.code === 'socks5_protocol_mismatch'
+      || /超时|非 SOCKS5/.test(errorMsg)
+    )) {
+      const altHttp = canonical.replace(/^socks5h?:\/\//i, 'http://');
+      try {
+        const altRes = await probeSingleProtocol(altHttp, { probeUrl, timeoutMs });
+        return { ...altRes, autoSwitchedFrom: originalProto };
+      } catch (altErr) {
+        const altMsg = altErr?.message || String(altErr);
+        if (altErr?.code === 'http_proxy_auth_required' || /HTTP\/[\d.]+\s+407|HTTP 407/i.test(altMsg)) {
+          errorMsg = 'SOCKS5 握手超时：检测到该端口实际是 HTTP 代理（返回 HTTP 407 认证失败），请核对代理用户名/密码并将协议改为 HTTP / HTTPS';
+        }
+      }
+    } else if (autoDetectProtocol && originalProto === 'http' && (
+      err?.code === 'http_protocol_mismatch'
+      || /意外关闭|响应无效|超时/.test(errorMsg)
+    )) {
+      const altSocks = canonical.replace(/^http:\/\//i, 'socks5://');
+      try {
+        const altRes = await probeSingleProtocol(altSocks, { probeUrl, timeoutMs, greetTimeoutMs: Math.min(timeoutMs, 4500) });
+        return { ...altRes, autoSwitchedFrom: originalProto };
+      } catch {}
+    }
+
     return {
       ok: false,
       proxy: maskProxyUrl(canonical),
+      resolvedProxyUrl: canonical,
+      detectedProtocol: originalProto,
       ip: null,
       loc: null,
       colo: null,
       latencyMs: Date.now() - startedAt,
-      error: err?.message || String(err),
+      error: errorMsg,
     };
   }
 }
