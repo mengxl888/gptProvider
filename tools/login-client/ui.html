@@ -180,6 +180,8 @@
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
   }
   dialog.sm-dlg { width: min(520px, 94vw); }
+  dialog.wide-dlg { width: min(1360px, 96vw); }
+  #import-text { min-height: 280px; white-space: pre; overflow-x: auto; word-wrap: normal; font-size: 12.5px; line-height: 1.6; }
   dialog::backdrop { background: rgba(2, 6, 23, 0.72); }
   .dlg-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); }
   .dlg-head h3 { margin: 0; font-size: 16px; }
@@ -371,7 +373,7 @@
 </dialog>
 
 <!-- 批量导入账号弹窗 -->
-<dialog id="import-dialog">
+<dialog id="import-dialog" class="wide-dlg">
   <div class="dlg-head">
     <h3>批量导入待登录账号</h3>
     <button class="btn sm" id="dlg-close">关闭</button>
@@ -401,7 +403,7 @@
       <button id="btn-upload-txt" class="btn sm">从本地文件读取 (.txt / .csv / .json)</button>
       <input id="account-file-input" type="file" accept=".txt,.csv,.tsv,.json,text/plain" hidden>
     </div>
-    <textarea id="import-text" placeholder="示例：
+    <textarea id="import-text" wrap="off" spellcheck="false" placeholder="示例：
 alice@example.com----MyPass123----JBSWY3DPEHPK3PXP----1.2.3.4:1080:u1:p1----美区01----节点A
 bob@example.com----MyPass456----5.6.7.8:1080:u2:p2"></textarea>
     <div id="import-errors" class="small" style="color:var(--err)" hidden></div>
