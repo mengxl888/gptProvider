@@ -10,6 +10,7 @@ import { KeyBindings } from '../src/codex/accountPicker.js';
 import { AccountManager } from '../src/codex/accounts.js';
 import { CodexResponsesProxy } from '../src/codex/responsesProxy.js';
 import { handleResponses } from '../src/openai/responses.js';
+import { MAX_ACCOUNT_ATTEMPTS } from '../src/failover.js';
 import { MAX_POOL_ATTEMPTS, MAX_RESPONSE_OWNERS, RESPONSE_OWNER_TTL_MS, PoolRouter } from '../src/poolRouter.js';
 
 const NOW = Date.parse('2026-11-27T08:00:00Z');
@@ -221,22 +222,73 @@ test('pool HTTP and SSE overloads use the original account twice without stackin
   assert.equal(manager.queue.snapshot('b').active, 0);
 });
 
-test('pool in-place overload retries count toward the global attempt cap', async () => {
-  const { router } = fixture({ accounts: Array.from({ length: 8 }, (_, index) => account(`a${index}`)),
-    settings: { routingMode: 'accounts_first', accountRetry: true } });
+test('pool in-place overload retries count toward the global attempt cap while capping distinct accounts', async () => {
+  const { router } = fixture({
+    accounts: Array.from({ length: 8 }, (_, index) => account(`a${index}`)),
+    upstreams: Array.from({ length: 5 }, (_, index) => upstream(`u${index}`)),
+    settings: { routingMode: 'accounts_first', accountRetry: true },
+  });
+  const state = request();
+  const seenAccounts = [];
+  const seenUpstreams = [];
+  await assert.rejects(router.run({ ...state,
+    handleAccount: async (node) => {
+      state.req.accountRetry.current = node.id;
+      seenAccounts.push(node.id);
+      throw Object.assign(error(503, 'server_is_overloaded'), { retryAfter: '0' });
+    },
+    handleUpstream: async (node) => {
+      seenUpstreams.push(node.id);
+      throw error(503, 'upstream_overloaded');
+    },
+  }), { code: 'upstream_overloaded' });
+  assert.equal(new Set(seenAccounts).size, MAX_ACCOUNT_ATTEMPTS);
+  assert.equal(seenAccounts.length, MAX_ACCOUNT_ATTEMPTS * 3);
+  assert.equal(seenAccounts.length + seenUpstreams.length, MAX_POOL_ATTEMPTS);
+  assert.equal(state.fallbacks.length, MAX_POOL_ATTEMPTS - 1);
+});
+
+test('pool respects accountRetry=false and never switches to another Codex account on failure', async () => {
+  for (const routingMode of ['accounts_first', 'round_robin', 'weighted']) {
+    const { router } = fixture({
+      accounts: Array.from({ length: 7 }, (_, index) => account(`a${index}`)),
+      upstreams: [],
+      settings: { routingMode, accountRetry: false },
+    });
+    const state = request();
+    const seen = [];
+    await assert.rejects(router.run({ ...state,
+      handleAccount: async (node) => {
+        state.req.accountRetry.current = node.id;
+        seen.push(node.id);
+        throw error(502, 'websocket_upstream_error');
+      },
+      handleUpstream: async () => assert.fail('no upstreams configured'),
+    }), { status: 502, code: 'websocket_upstream_error' });
+    assert.equal(seen.length, 1, `${routingMode} must stop after 1 account when accountRetry is off`);
+    assert.equal(state.fallbacks.length, 0);
+  }
+});
+
+test('pool caps Codex account switching at MAX_ACCOUNT_ATTEMPTS when accountRetry is enabled', async () => {
+  const { router } = fixture({
+    accounts: Array.from({ length: 7 }, (_, index) => account(`a${index}`)),
+    upstreams: [],
+    settings: { routingMode: 'accounts_first', accountRetry: true },
+  });
   const state = request();
   const seen = [];
   await assert.rejects(router.run({ ...state,
     handleAccount: async (node) => {
       state.req.accountRetry.current = node.id;
       seen.push(node.id);
-      throw Object.assign(error(503, 'server_is_overloaded'), { retryAfter: '0' });
+      throw error(502, 'websocket_upstream_error');
     },
-    handleUpstream: async () => assert.fail('account attempts should exhaust the cap'),
-  }), { code: 'server_is_overloaded' });
-  assert.equal(seen.length, MAX_POOL_ATTEMPTS);
-  assert.equal(new Set(seen).size, 4);
-  assert.equal(state.fallbacks.length, seen.length - 1);
+    handleUpstream: async () => assert.fail('no upstreams configured'),
+  }), { status: 502, code: 'websocket_upstream_error' });
+  assert.equal(seen.length, MAX_ACCOUNT_ATTEMPTS);
+  assert.equal(new Set(seen).size, MAX_ACCOUNT_ATTEMPTS);
+  assert.equal(state.fallbacks.length, MAX_ACCOUNT_ATTEMPTS - 1);
 });
 
 test('malformed requests before account allocation, policy errors and started streams are not retried', async () => {

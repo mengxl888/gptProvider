@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 
 import { accountUsable, accountWeight, affinityKey } from './codex/accountPicker.js';
 import { httpError } from './codex/accounts.js';
-import { backupModelsFor, clearHeaders, DEFAULT_MODEL, isOverloadError, retryable, sameAccountRetryDelay, waitForAccountRetry } from './failover.js';
+import { backupModelsFor, clearHeaders, DEFAULT_MODEL, isOverloadError, MAX_ACCOUNT_ATTEMPTS, retryable, sameAccountRetryDelay, waitForAccountRetry } from './failover.js';
 import { subagentLimitExempt } from './codex/responsesProxy.js';
 import { isImageModel } from './openai/images.js';
 
@@ -159,7 +159,11 @@ export class PoolRouter {
     }
     const owner = previousResponseId ? this.responseOwner(previousResponseId) : null;
     const retry = (req.accountRetry = { tried: new Set(), current: null, needsImage: false, release: null });
-    retry.overloadInPlace = Boolean(this.store.data.settings.accountRetry)
+    const accountRetryEnabled = Boolean(this.store.data.settings.accountRetry);
+    // 统一混合池同样遵守「失败时换账号重试」开关和单请求最多尝试 3 个账号的上限：
+    // 关闭时最多尝试 1 个账号（不横向切号）；开启时最多尝试 MAX_ACCOUNT_ATTEMPTS（3）个不同账号。
+    const maxAccountAttempts = accountRetryEnabled ? MAX_ACCOUNT_ATTEMPTS : 1;
+    retry.overloadInPlace = accountRetryEnabled
       && (endpoint === 'responses' || endpoint === 'chat.completions');
     let attempts = 0, lastError = null, pendingFallback = null;
     const previousAccountId = req.routeAccountId;
@@ -175,7 +179,12 @@ export class PoolRouter {
     try {
       while (attempts < MAX_POOL_ATTEMPTS) {
         if (res.destroyed) throw Object.assign(new Error('客户端已断开'), { status: 499, aborted: true });
-        const available = this.candidates({ body, endpoint }).filter((node) => !tried.has(`${node.type}:${node.id}`));
+        const accountsExhausted = retry.tried.size >= maxAccountAttempts;
+        const available = this.candidates({ body, endpoint }).filter((node) => {
+          if (tried.has(`${node.type}:${node.id}`)) return false;
+          if (node.type === 'account' && accountsExhausted) return false;
+          return true;
+        });
         const target = owner ? available.find((node) => node.type === owner.type && node.id === owner.id)
           : this.select(available, { mode, key, apiKeyId: req.apiKeyId ?? null, model: requestModel, room });
         if (!target) {
@@ -231,6 +240,7 @@ export class PoolRouter {
             // do not send malformed requests to more accounts or paid APIs.
             if (target.type === 'account' && !retry.current && !err.coolingShield) throw err;
             const otherAccount = retry.overloadInPlace
+              && (retry.tried.size + 1) < maxAccountAttempts
               && available.some((node) => node.type === 'account' && node.id !== target.id);
             if (target.type === 'account' && !otherAccount && isOverloadError(err) && attempts < MAX_POOL_ATTEMPTS) {
               backups ??= [...backupModels()].filter((id) => this.supportsModel(target.record, id));
