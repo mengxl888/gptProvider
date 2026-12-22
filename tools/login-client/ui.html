@@ -302,6 +302,7 @@
         <button id="btn-push-bundles" class="btn sm">批量推送已有授权 JSON</button>
         <button id="btn-retry-failed" class="btn sm">重试失败</button>
         <button id="btn-clear-done" class="btn sm">清理已完成</button>
+        <button id="btn-clear-all" class="btn sm danger">清空全部</button>
       </div>
     </div>
     <div class="table-wrap">
@@ -328,7 +329,7 @@
   <section class="card">
     <div class="card-head">
       <h2>3. 实时执行日志</h2>
-      <span class="small muted">密码与 2FA 密钥仅保存在本机当前会话内存，日志绝不输出明文</span>
+      <span class="small muted">账号列表已自动加密持久化保存在本机（重启不丢失），日志绝不输出密码与 2FA 明文</span>
     </div>
     <div id="log-box" class="logs"></div>
   </section>
@@ -342,8 +343,12 @@
   </div>
   <div class="dlg-body">
     <div class="field">
-      <label for="srv-name">服务器名称（方便上号时区分与选择）</label>
-      <input id="srv-name" class="input" placeholder="例如：美西节点-01、新加坡主服">
+      <label for="srv-name">服务器名称</label>
+      <input id="srv-name" class="input" placeholder="例如：美西节点-01、216.167.117.168:8787">
+    </div>
+    <div class="field">
+      <label for="srv-remark">备注标识（可选，用于卡片标签与下拉框快速识别，也支持导入第 6 列匹配）</label>
+      <input id="srv-remark" class="input" placeholder="例如：生产主服、Plus专用、香港中转、测试环境">
     </div>
     <div class="field">
       <label for="srv-url">远端 gptProvider 地址（远端需在 ALLOWED_HOSTS 中放行该域名或 IP）</label>
@@ -389,8 +394,8 @@
     </div>
     <p class="small muted" style="margin:0">
       支持每行一个账号（自动识别 <code class="mono">----</code>、CSV、Tab、<code class="mono">|</code>）或 JSON 数组，支持上传 <code class="mono">.txt / .csv / .json</code>。<br>
-      格式：<code class="mono">邮箱----密码----谷歌2FA(可选)----代理(可选)----备注(可选)----目标服务器名(可选)</code><br>
-      若某行第 6 列或 JSON <code class="mono">server</code> 字段匹配已配置的服务器名/ID，将优先使用该行指定的服务器。
+      格式：<code class="mono">邮箱----密码----谷歌2FA(可选)----代理(可选)----备注(可选)----目标服务器名或备注标识(可选)</code><br>
+      若某行第 6 列或 JSON <code class="mono">server</code> 字段匹配已配置的服务器名、备注标识或 ID，将优先使用该行指定的服务器。
     </p>
     <div class="actions">
       <button id="btn-upload-txt" class="btn sm">从本地文件读取 (.txt / .csv / .json)</button>
@@ -497,8 +502,13 @@ async function api(method, url, body) {
   return data;
 }
 
+function serverDisplayName(srv) {
+  if (!srv) return '';
+  return srv.remark ? `${srv.name} [${srv.remark}]` : srv.name;
+}
+
 function serverOptionLabel(srv) {
-  const parts = [srv.name];
+  const parts = [serverDisplayName(srv)];
   if (srv.totalAccounts != null) parts.push(`${srv.totalAccounts}号`);
   if (!srv.enabled) parts.push('已停用');
   return parts.join(' · ');
@@ -600,6 +610,7 @@ function renderServers(servers) {
       <div class="srv-top">
         <div class="srv-name">
           <span>${esc(s.name)}</span>
+          ${s.remark ? `<span class="pill ok" title="备注标识">${esc(s.remark)}</span>` : ''}
           ${s.isDefault ? '<span class="pill accent">默认</span>' : ''}
           ${s.enabled ? '' : '<span class="pill warn">已停用</span>'}
         </div>
@@ -621,14 +632,16 @@ function renderServers(servers) {
 function renderTaskServerCell(task, servers, isActive) {
   const locked = isActive || ['success', 'skipped'].includes(task.status);
   if (locked) {
-    const name = task.resolvedServerName || task.targetServerName || '未指定';
-    return `<span class="pill accent">${esc(name)}</span>`;
+    const matched = (servers || []).find((x) => x.id === (task.resolvedServerId || task.targetServerId));
+    const label = matched ? serverDisplayName(matched) : (task.resolvedServerName || task.targetServerName || '未指定');
+    return `<span class="pill accent">${esc(label)}</span>`;
   }
+  const defSrv = state?.servers?.find((x) => x.isDefault);
   const autoHint = state?.config?.dispatchStrategy === 'least_accounts'
     ? '自动（账号最少均衡）'
     : state?.config?.dispatchStrategy === 'round_robin'
       ? '自动（轮询分配）'
-      : `自动（默认：${state?.servers?.find((x) => x.isDefault)?.name || '未设'}）`;
+      : `自动（默认：${defSrv ? serverDisplayName(defSrv) : '未设'}）`;
   const opts = [`<option value="auto">${esc(autoHint)}</option>`];
   for (const s of servers || []) {
     opts.push(`<option value="${esc(s.id)}" ${task.serverId === s.id ? 'selected' : ''}>${esc(serverOptionLabel(s))}</option>`);
@@ -763,8 +776,9 @@ $('btn-save-cfg').onclick = async () => {
 const srvDlg = $('server-dialog');
 function openServerDialog(server = null) {
   editingServerId = server ? server.id : null;
-  $('srv-dlg-title').textContent = server ? `编辑服务器「${server.name}」` : '添加远端 gptProvider 服务器';
+  $('srv-dlg-title').textContent = server ? `编辑服务器「${serverDisplayName(server)}」` : '添加远端 gptProvider 服务器';
   $('srv-name').value = server ? server.name : '';
+  $('srv-remark').value = server ? (server.remark || '') : '';
   $('srv-url').value = server ? server.baseUrl : '';
   $('srv-token').value = '';
   $('srv-token').placeholder = server?.hasAdminToken
@@ -781,6 +795,7 @@ $('srv-dlg-close').onclick = $('srv-dlg-cancel').onclick = () => srvDlg.close();
 async function saveServerFromDialog(andTest) {
   const payload = {
     name: $('srv-name').value.trim(),
+    remark: $('srv-remark').value.trim(),
     baseUrl: $('srv-url').value.trim(),
     enabled: $('srv-enabled').checked,
     setDefault: $('srv-default').checked,
@@ -892,6 +907,14 @@ $('btn-clear-done').onclick = async () => {
   try {
     await api('POST', '/api/tasks/clear-completed');
     showToast('已清理完成/跳过任务');
+  } catch (err) { showToast(err.message, 'err'); }
+};
+$('btn-clear-all').onclick = async () => {
+  if (!state?.tasks?.length) return showToast('当前队列已经是空的');
+  if (!confirm(`确定清空全部 ${state.tasks.length} 条账号任务吗？清空后本地持久化的队列记录也会同步删除。`)) return;
+  try {
+    const r = await api('POST', '/api/tasks/clear-all');
+    showToast(`已清空全部队列（共 ${r.removed || 0} 条）`);
   } catch (err) { showToast(err.message, 'err'); }
 };
 

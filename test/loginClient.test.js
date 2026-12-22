@@ -591,3 +591,66 @@ test('multi-server pool migrates legacy config, balances least_accounts/round_ro
   assert.equal(bundleRes.status, 200);
   assert.equal(importedOnB.length, 1);
 });
+
+test('server remark and encrypted task queue persist across client restarts and reset interrupted tasks', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-persist-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+
+  // 1. 首次启动：添加带备注标识的服务器，并通过第 6 列备注标识匹配导入账号
+  const p1 = new LoginPipelineManager({ configFile: cfgPath });
+  const srv = p1.addServer({
+    name: '216.167.117.168:8787',
+    remark: '美西主服',
+    baseUrl: 'http://216.167.117.168:8787',
+    adminToken: 'adm-secret-1',
+  });
+  assert.equal(srv.remark, '美西主服');
+
+  p1.addTasksFromText([
+    'persist1@example.test----MyTopSecretPass----JBSWY3DPEHPK3PXP----http://proxyu:proxyp@1.2.3.4:7690----账号1----美西主服',
+    'persist2@example.test----AnotherPass22----JBSWY3DPEHPK3PXP',
+  ].join('\n'));
+  assert.equal(p1.tasks.length, 2);
+  assert.equal(p1.tasks[0].serverId, srv.id);
+
+  // 模拟第一条正在登录中、第二条已完成，落盘前检查磁盘密文不含明文密码/2FA/代理密码
+  p1.tasks[0].status = 'logging_in';
+  p1.tasks[1].status = 'success';
+  p1.tasks[1].planType = 'plus';
+  // 触发落盘（改派第二条以外的字段或通过 setTaskServer 触发）
+  p1.setTaskServer(p1.tasks[0].id, srv.id);
+
+  const rawTasksDisk = fs.readFileSync(path.join(tmpDir, '.client-tasks.json'), 'utf8');
+  assert.equal(rawTasksDisk.includes('MyTopSecretPass'), false);
+  assert.equal(rawTasksDisk.includes('JBSWY3DPEHPK3PXP'), false);
+  assert.equal(rawTasksDisk.includes('proxyp'), false);
+  assert.match(rawTasksDisk, /enc:v1:/);
+
+  // 2. 模拟重启客户端：新建 LoginPipelineManager 实例读取同一目录
+  const p2 = new LoginPipelineManager({ configFile: cfgPath });
+  assert.equal(p2.config.servers.length, 1);
+  assert.equal(p2.config.servers[0].remark, '美西主服');
+  assert.equal(p2.tasks.length, 2);
+
+  const restored1 = p2.tasks.find((x) => x.email === 'persist1@example.test');
+  assert.equal(restored1.password, 'MyTopSecretPass');
+  assert.equal(restored1.totp, 'JBSWY3DPEHPK3PXP');
+  assert.equal(restored1.proxy, 'http://proxyu:proxyp@1.2.3.4:7690');
+  assert.equal(restored1.serverId, srv.id);
+  // 运行中断的任务重启后自动恢复为 pending
+  assert.equal(restored1.status, 'pending');
+
+  const restored2 = p2.tasks.find((x) => x.email === 'persist2@example.test');
+  assert.equal(restored2.status, 'success');
+  assert.equal(restored2.planType, 'plus');
+
+  // 3. 验证 /api/tasks/clear-all 同步清空内存与持久化文件
+  const { server } = createClientServer({ pipeline: p2 });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const clearRes = await fetch(`http://127.0.0.1:${server.address().port}/api/tasks/clear-all`, { method: 'POST' });
+  assert.equal(clearRes.status, 200);
+  const p3 = new LoginPipelineManager({ configFile: cfgPath });
+  assert.equal(p3.tasks.length, 0);
+});

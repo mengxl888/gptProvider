@@ -17,6 +17,7 @@ const CLIENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CONFIG_FILE = path.join(CLIENT_DIR, '.client-config.json');
 const DEFAULT_BACKUP_DIR = path.join(CLIENT_DIR, 'exports');
 const MAX_LOGS = 400;
+const IN_FLIGHT_STATUSES = new Set(['checking_proxy', 'starting_oauth', 'logging_in', 'manual_required', 'submitting_callback']);
 export const DISPATCH_STRATEGIES = ['default', 'least_accounts', 'round_robin'];
 
 const DEFAULT_CONFIG = {
@@ -53,13 +54,42 @@ function maskToken(token) {
   return `${t.slice(0, 6)}…${t.slice(-4)}`;
 }
 
+function encryptSecret(plaintext, key) {
+  if (!plaintext) return '';
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+}
+
+function decryptSecret(encoded, key) {
+  if (!encoded || typeof encoded !== 'string') return '';
+  if (!encoded.startsWith('enc:v1:')) return encoded;
+  const parts = encoded.split(':');
+  if (parts.length !== 5) return '';
+  try {
+    const iv = Buffer.from(parts[2], 'hex');
+    const tag = Buffer.from(parts[3], 'hex');
+    const data = Buffer.from(parts[4], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 export class LoginPipelineManager {
-  constructor({ configFile = DEFAULT_CONFIG_FILE } = {}) {
+  constructor({ configFile = DEFAULT_CONFIG_FILE, tasksFile = null, keyFile = null } = {}) {
     this.configFile = configFile;
+    const baseDir = path.dirname(configFile);
+    this.tasksFile = tasksFile || path.join(baseDir, '.client-tasks.json');
+    this.keyFile = keyFile || path.join(baseDir, '.client-key');
     this.serverStates = new Map(); // serverId -> { connected, appVersion, codexVersion, totalAccounts, readyAccounts, syncedAt, error, emails: Map }
     this.rrCursor = 0;
     this.config = this.#loadConfig();
-    this.tasks = [];
+    this.tasks = this.#loadTasks();
     this.logs = [];
     this.running = false;
     this.paused = false;
@@ -67,6 +97,107 @@ export class LoginPipelineManager {
     this.currentAbort = null;
     this.manualPrompt = null; // { taskId, email, serverName, reason, since }
     this.sseClients = new Set();
+  }
+
+  #ensureStorageKey() {
+    if (this._storageKey) return this._storageKey;
+    try {
+      if (fs.existsSync(this.keyFile)) {
+        const raw = fs.readFileSync(this.keyFile, 'utf8').trim();
+        const buf = Buffer.from(raw, 'hex');
+        if (buf.length === 32) {
+          this._storageKey = buf;
+          return buf;
+        }
+      }
+    } catch {}
+    const generated = crypto.randomBytes(32);
+    try {
+      fs.mkdirSync(path.dirname(this.keyFile), { recursive: true });
+      fs.writeFileSync(this.keyFile, `${generated.toString('hex')}\n`, { mode: 0o600 });
+    } catch {}
+    this._storageKey = generated;
+    return generated;
+  }
+
+  #loadTasks() {
+    try {
+      if (!fs.existsSync(this.tasksFile)) return [];
+      const parsed = JSON.parse(fs.readFileSync(this.tasksFile, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.tasks) ? parsed.tasks : []);
+      const key = this.#ensureStorageKey();
+      const loaded = [];
+      for (const row of list) {
+        if (!row || typeof row !== 'object' || typeof row.email !== 'string' || !row.email.trim()) continue;
+        const email = row.email.trim();
+        const password = row.passwordEnc ? decryptSecret(row.passwordEnc, key) : String(row.password || '');
+        const totp = row.totpEnc ? decryptSecret(row.totpEnc, key) : String(row.totp || '');
+        const proxy = row.proxyEnc ? decryptSecret(row.proxyEnc, key) : (row.proxy ? String(row.proxy) : null);
+        const wasInFlight = IN_FLIGHT_STATUSES.has(row.status);
+        const validServerId = row.serverId && this.#findServer(row.serverId) ? row.serverId : null;
+        loaded.push({
+          id: typeof row.id === 'string' && row.id.trim() ? row.id.trim() : crypto.randomUUID().slice(0, 8),
+          email,
+          normalizedEmail: email.toLowerCase(),
+          password,
+          totp,
+          proxy: proxy || null,
+          proxyMasked: proxy ? maskProxyUrl(proxy) : '',
+          label: typeof row.label === 'string' && row.label.trim() ? row.label.trim() : email,
+          serverHint: typeof row.serverHint === 'string' ? row.serverHint : '',
+          serverId: validServerId,
+          resolvedServerId: row.resolvedServerId || null,
+          resolvedServerName: row.resolvedServerName || null,
+          status: wasInFlight ? 'pending' : (row.status || 'pending'),
+          stepMessage: wasInFlight ? '上次运行中断，等待重新执行' : (row.stepMessage || '等待执行'),
+          error: wasInFlight ? null : (row.error || null),
+          action: row.action || null,
+          deduplicated: Boolean(row.deduplicated),
+          remoteAccountId: row.remoteAccountId || null,
+          planType: row.planType || null,
+          exitIp: row.exitIp || null,
+          exitLoc: row.exitLoc || null,
+          backupPath: row.backupPath || null,
+          updatedAt: row.updatedAt || new Date().toISOString(),
+        });
+      }
+      return loaded;
+    } catch {
+      return [];
+    }
+  }
+
+  #saveTasks() {
+    try {
+      const key = this.#ensureStorageKey();
+      const serialized = this.tasks.map((t) => ({
+        id: t.id,
+        email: t.email,
+        label: t.label,
+        passwordEnc: t.password ? encryptSecret(t.password, key) : '',
+        totpEnc: t.totp ? encryptSecret(t.totp, key) : '',
+        proxyEnc: t.proxy ? encryptSecret(t.proxy, key) : '',
+        serverHint: t.serverHint || '',
+        serverId: t.serverId || null,
+        resolvedServerId: t.resolvedServerId || null,
+        resolvedServerName: t.resolvedServerName || null,
+        status: t.status,
+        stepMessage: t.stepMessage,
+        error: t.error,
+        action: t.action,
+        deduplicated: Boolean(t.deduplicated),
+        remoteAccountId: t.remoteAccountId,
+        planType: t.planType,
+        exitIp: t.exitIp,
+        exitLoc: t.exitLoc,
+        backupPath: t.backupPath,
+        updatedAt: t.updatedAt,
+      }));
+      fs.mkdirSync(path.dirname(this.tasksFile), { recursive: true });
+      const tmp = `${this.tasksFile}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, tasks: serialized }, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmp, this.tasksFile);
+    } catch {}
   }
 
   #loadConfig() {
@@ -87,6 +218,7 @@ export class LoginPipelineManager {
       servers = [{
         id: migratedId,
         name: defaultServerName(parsed.baseUrl, 1),
+        remark: '',
         baseUrl: normalizeBaseUrl(parsed.baseUrl || ''),
         adminToken: String(parsed.adminToken || '').trim(),
         enabled: true,
@@ -101,6 +233,7 @@ export class LoginPipelineManager {
         name: typeof s.name === 'string' && s.name.trim()
           ? s.name.trim().slice(0, 80)
           : defaultServerName(s.baseUrl, idx + 1),
+        remark: typeof s.remark === 'string' ? s.remark.trim().slice(0, 120) : '',
         baseUrl: normalizeBaseUrl(s.baseUrl || ''),
         adminToken: String(s.adminToken || '').trim(),
         enabled: s.enabled !== false,
@@ -153,6 +286,7 @@ export class LoginPipelineManager {
     return {
       id: server.id,
       name: server.name,
+      remark: server.remark || '',
       baseUrl: server.baseUrl,
       enabled: server.enabled !== false,
       isDefault: this.config.defaultServerId === server.id,
@@ -330,6 +464,7 @@ export class LoginPipelineManager {
       serverId: explicitServer ? explicitServer.id : null,
       targetServerId: targetServer?.id || null,
       targetServerName: targetServer?.name || null,
+      targetServerRemark: targetServer?.remark || '',
       targetServerConnected: Boolean(targetState?.connected),
       resolvedServerId: task.resolvedServerId || null,
       resolvedServerName: task.resolvedServerName || null,
@@ -351,7 +486,7 @@ export class LoginPipelineManager {
 
   // ---- 服务器池管理 ----
 
-  addServer({ name = '', baseUrl = '', adminToken = '', enabled = true, setDefault = false } = {}) {
+  addServer({ name = '', remark = '', baseUrl = '', adminToken = '', enabled = true, setDefault = false } = {}) {
     const normalizedUrl = normalizeBaseUrl(baseUrl);
     if (!normalizedUrl) throw new Error('请填写远端 gptProvider 服务地址');
     const tok = String(adminToken || '').trim();
@@ -360,6 +495,7 @@ export class LoginPipelineManager {
     const server = {
       id,
       name: String(name || '').trim().slice(0, 80) || defaultServerName(normalizedUrl, this.config.servers.length + 1),
+      remark: String(remark || '').trim().slice(0, 120),
       baseUrl: normalizedUrl,
       adminToken: tok,
       enabled: enabled !== false,
@@ -369,7 +505,8 @@ export class LoginPipelineManager {
       this.config.defaultServerId = id;
     }
     this.#saveConfig();
-    this.log('info', `已添加远端服务器「${server.name}」（${server.baseUrl}）`);
+    const remarkLabel = server.remark ? ` [${server.remark}]` : '';
+    this.log('info', `已添加远端服务器「${server.name}${remarkLabel}」（${server.baseUrl}）`);
     this.#emitState();
     return this.#publicServer(server);
   }
@@ -381,6 +518,9 @@ export class LoginPipelineManager {
     if ('name' in patch) {
       const nextName = String(patch.name || '').trim().slice(0, 80);
       if (nextName) server.name = nextName;
+    }
+    if ('remark' in patch) {
+      server.remark = String(patch.remark || '').trim().slice(0, 120);
     }
     if ('baseUrl' in patch) {
       const nextUrl = normalizeBaseUrl(patch.baseUrl);
@@ -425,6 +565,7 @@ export class LoginPipelineManager {
       this.config.defaultServerId = this.config.servers.find((s) => s.enabled !== false)?.id || this.config.servers[0]?.id || null;
     }
     this.#saveConfig();
+    this.#saveTasks();
     this.log('warn', `已删除远端服务器「${server.name}」`);
     this.#emitState();
   }
@@ -435,6 +576,8 @@ export class LoginPipelineManager {
     const lower = raw.toLowerCase();
     return this.config.servers.find((s) => s.id === raw || s.id.toLowerCase() === lower)
       || this.config.servers.find((s) => s.name.toLowerCase() === lower)
+      || this.config.servers.find((s) => s.remark && s.remark.toLowerCase() === lower)
+      || this.config.servers.find((s) => s.remark && s.remark.toLowerCase().includes(lower))
       || this.config.servers.find((s) => s.baseUrl.toLowerCase().includes(lower))
       || null;
   }
@@ -698,6 +841,7 @@ export class LoginPipelineManager {
         : assignMode === 'round_robin'
           ? '，已按轮询分配服务器'
           : '';
+    this.#saveTasks();
     this.log('info', `解析导入：新增队列 ${added} 条${updatedInQueue ? `，覆盖队列同邮箱 ${updatedInQueue} 条` : ''}${parsed.duplicatesInBatch ? `，批内去重 ${parsed.duplicatesInBatch} 条` : ''}${assignDesc}${parsed.errors.length ? `，格式错误 ${parsed.errors.length} 条` : ''}`);
     this.#emitState();
     return {
@@ -725,6 +869,7 @@ export class LoginPipelineManager {
       task.serverId = srv.id;
     }
     task.updatedAt = new Date().toISOString();
+    this.#saveTasks();
     this.#emitState();
     return this.#publicTask(task);
   }
@@ -742,6 +887,7 @@ export class LoginPipelineManager {
         t.serverId = null;
         t.updatedAt = new Date().toISOString();
       }
+      this.#saveTasks();
       this.log('info', `已将 ${targets.length} 条任务设为「跟随全局分配策略」`);
       this.#emitState();
       return { updated: targets.length };
@@ -754,6 +900,7 @@ export class LoginPipelineManager {
         t.serverId = srv.id;
         t.updatedAt = new Date().toISOString();
       }
+      this.#saveTasks();
       this.log('info', `已将 ${targets.length} 条任务批量分配至服务器「${srv.name}」`);
       this.#emitState();
       return { updated: targets.length, serverName: srv.name };
@@ -773,6 +920,7 @@ export class LoginPipelineManager {
         t.updatedAt = new Date().toISOString();
         distribution.set(picked.name, (distribution.get(picked.name) || 0) + 1);
       }
+      this.#saveTasks();
       const summaryText = [...distribution.entries()].map(([n, c]) => `${n}×${c}`).join('，');
       this.log('info', `已按「${mode === 'least_accounts' ? '账号最少均衡' : '轮询'}」重新分配 ${targets.length} 条任务：${summaryText}`);
       this.#emitState();
@@ -787,12 +935,26 @@ export class LoginPipelineManager {
       throw new Error('该任务正在运行中，请先跳过或中止后再删除');
     }
     this.tasks = this.tasks.filter((t) => t.id !== id);
+    this.#saveTasks();
     this.#emitState();
   }
 
   clearCompleted() {
     this.tasks = this.tasks.filter((t) => !['success', 'skipped'].includes(t.status));
+    this.#saveTasks();
     this.#emitState();
+  }
+
+  clearAllTasks() {
+    if (this.running || this.currentTaskId) {
+      throw new Error('当前有任务正在运行中，请先暂停或跳过后再清空列表');
+    }
+    const removed = this.tasks.length;
+    this.tasks = [];
+    this.#saveTasks();
+    if (removed > 0) this.log('warn', `已清空全部队列任务（共 ${removed} 条）`);
+    this.#emitState();
+    return { removed };
   }
 
   retryFailed() {
@@ -808,7 +970,10 @@ export class LoginPipelineManager {
         count += 1;
       }
     }
-    if (count > 0) this.log('info', `已重置 ${count} 条失败/取消任务为待执行`);
+    if (count > 0) {
+      this.#saveTasks();
+      this.log('info', `已重置 ${count} 条失败/取消任务为待执行`);
+    }
     this.#emitState();
     return { reset: count };
   }
@@ -912,6 +1077,7 @@ export class LoginPipelineManager {
     task.stepMessage = stepMessage;
     Object.assign(task, extra);
     task.updatedAt = new Date().toISOString();
+    this.#saveTasks();
     this.#emitState();
   }
 

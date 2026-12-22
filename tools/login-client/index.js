@@ -168,6 +168,11 @@ async function handleRequest(req, res, pipeline) {
     return sendJson(res, 200, { ok: true });
   }
 
+  if (method === 'POST' && pathname === '/api/tasks/clear-all') {
+    const result = pipeline.clearAllTasks();
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
   if (method === 'POST' && pathname === '/api/tasks/retry-failed') {
     const result = pipeline.retryFailed();
     return sendJson(res, 200, { ok: true, ...result });
@@ -266,16 +271,20 @@ const isEval = process.execArgv.some((a) => a === '-e' || a === '--eval' || a ==
 const isDirectRun = !isEval && Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isDirectRun) {
   const { port, open } = parseCliArgs(process.argv.slice(2));
-  const { server } = createClientServer();
+  const { server, pipeline } = createClientServer();
   server.listen(port, '127.0.0.1', () => {
     const url = `http://127.0.0.1:${port}`;
     console.log('');
     console.log('===============================================================');
-    console.log('  gptProvider 远端 OAuth 流水线自动登录客户端已启动');
+    console.log('  gptProvider 多节点远端 OAuth 流水线自动登录客户端已启动');
     console.log(`  本机控制台地址：${url}`);
-    console.log('  说明：仅绑定 127.0.0.1，账号密码与 2FA 仅存于当前会话内存');
+    console.log(`  已恢复持久化队列：${pipeline.tasks.length} 条任务，已配置服务器：${pipeline.config.servers.length} 台`);
+    console.log('  说明：仅绑定 127.0.0.1，队列凭据已 AES-256-GCM 加密保存在本机');
     console.log('===============================================================');
     console.log('');
+    if (pipeline.config.servers.length > 0) {
+      pipeline.syncAllServers().catch(() => {});
+    }
     if (open) openBrowserUrl(url);
   });
 }
