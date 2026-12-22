@@ -454,3 +454,140 @@ test('GatewayApiClient seamlessly falls back to legacy v1.7.12 routes with email
   assert.ok(calls.includes('POST /admin/api/accounts/pipeline/start'));
   assert.ok(calls.includes(`POST /admin/api/accounts/${toAbort.account.id}/cancel-login`));
 });
+
+test('multi-server pool migrates legacy config, balances least_accounts/round_robin, supports row/batch assignment and cross-server duplicate hints', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-multi-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+
+  // 1. 模拟两台远端 gptProvider：节点 A（已有 3 个账号，含 shared@example.test），节点 B（已有 1 个账号）
+  const importedOnB = [];
+  const makeRemote = (name, accounts, onImport = null) => http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/admin/api/state') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ app: { version: '1.7.13' }, codex: { version: '0.178.0' }, accounts }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/admin/api/accounts/import-batch') {
+      onImport?.(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, summary: { total: body.items.length, created: body.items.length, updated: 0, skipped: 0, failed: 0 }, results: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const srvA = makeRemote('Node-A', [
+    { id: 'a1', email: 'shared@example.test', status: 'ready', label: 'A1' },
+    { id: 'a2', email: 'a2@example.test', status: 'ready', label: 'A2' },
+    { id: 'a3', email: 'a3@example.test', status: 'ready', label: 'A3' },
+  ]);
+  const srvB = makeRemote('Node-B', [
+    { id: 'b1', email: 'b1@example.test', status: 'ready', label: 'B1' },
+  ], (body) => importedOnB.push(body));
+
+  await Promise.all([
+    new Promise((r) => srvA.listen(0, '127.0.0.1', r)),
+    new Promise((r) => srvB.listen(0, '127.0.0.1', r)),
+  ]);
+  t.after(() => Promise.all([
+    new Promise((r) => srvA.close(r)),
+    new Promise((r) => srvB.close(r)),
+  ]));
+
+  // 2. 验证旧版单服务器配置自动迁移为第一台服务器
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    baseUrl: `http://127.0.0.1:${srvA.address().port}`,
+    adminToken: 'adm-a',
+  }));
+  const pipeline = new LoginPipelineManager({ configFile: cfgPath });
+  assert.equal(pipeline.config.servers.length, 1);
+  const idA = pipeline.config.servers[0].id;
+  pipeline.updateServer(idA, { name: '节点A' });
+
+  const { server } = createClientServer({ pipeline });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const clientBase = `http://127.0.0.1:${server.address().port}`;
+
+  // 3. 通过 API 添加第二台服务器并同步全部服务器
+  const addRes = await fetch(`${clientBase}/api/servers`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: '节点B',
+      baseUrl: `http://127.0.0.1:${srvB.address().port}`,
+      adminToken: 'adm-b',
+    }),
+  });
+  assert.equal(addRes.status, 200);
+  const { server: addedB } = await addRes.json();
+  const idB = addedB.id;
+
+  const syncRes = await fetch(`${clientBase}/api/servers/sync-all`, { method: 'POST' });
+  const syncJson = await syncRes.json();
+  assert.equal(syncJson.connected, 2);
+
+  // 4. 批量导入：第 1 行第 6 列显式指定「节点A」，其余 3 行按账号最少均衡分配（节点B 仅 1 号、节点A 已有 3 号 + 1 待上）
+  const impRes = await fetch(`${clientBase}/api/tasks/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      assignMode: 'least_accounts',
+      text: [
+        'shared@example.test----P1----JBSWY3DPEHPK3PXP----1.1.1.1:1080:u:p----备注1----节点A',
+        'u2@example.test----P2',
+        'u3@example.test----P3',
+        'u4@example.test----P4',
+      ].join('\n'),
+    }),
+  });
+  assert.equal(impRes.status, 200);
+
+  let st = await (await fetch(`${clientBase}/api/state`)).json();
+  const tShared = st.tasks.find((x) => x.email === 'shared@example.test');
+  assert.equal(tShared.serverId, idA);
+  assert.equal(tShared.remoteMatch?.id, 'a1');
+  // 节点A 已有 3+1=4，节点B 仅 1，因此 u2/u3/u4 均应优先分配到 节点B 达到 4 vs 4 均衡！
+  assert.equal(st.tasks.find((x) => x.email === 'u2@example.test').serverId, idB);
+  assert.equal(st.tasks.find((x) => x.email === 'u3@example.test').serverId, idB);
+  assert.equal(st.tasks.find((x) => x.email === 'u4@example.test').serverId, idB);
+
+  // 5. 将 shared@example.test 行内改派到 节点B：目标服查重变为新邮箱，同时提示「另存在于 节点A」
+  const patchRes = await fetch(`${clientBase}/api/tasks/${tShared.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: idB }),
+  });
+  assert.equal(patchRes.status, 200);
+  st = await (await fetch(`${clientBase}/api/state`)).json();
+  const moved = st.tasks.find((x) => x.email === 'shared@example.test');
+  assert.equal(moved.serverId, idB);
+  assert.equal(moved.remoteMatch, null);
+  assert.equal(moved.otherServerMatches.length, 1);
+  assert.equal(moved.otherServerMatches[0].serverName, '节点A');
+
+  // 6. 一键批量轮询分配 + 指定目标服务器推送已有授权 JSON
+  const assignRes = await fetch(`${clientBase}/api/tasks/assign-server`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'round_robin', scope: 'pending' }),
+  });
+  assert.equal(assignRes.status, 200);
+  const assignJson = await assignRes.json();
+  assert.equal(assignJson.updated, 4);
+  assert.equal(assignJson.distribution['节点A'], 2);
+  assert.equal(assignJson.distribution['节点B'], 2);
+
+  const bundleRes = await fetch(`${clientBase}/api/bundles/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: idB, items: [{ auth_mode: 'chatgpt', tokens: { access_token: 'x' } }] }),
+  });
+  assert.equal(bundleRes.status, 200);
+  assert.equal(importedOnB.length, 1);
+});

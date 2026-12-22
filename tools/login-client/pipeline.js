@@ -1,5 +1,5 @@
-// OAuth 流水线调度引擎：队列管理、远端邮箱去重、SOCKS5 代理桥生命周期、本地回调捕获、
-// 可选本地授权 JSON 备份、SSE 状态推送与安全日志（不输出密码和 2FA 明文）。
+// OAuth 流水线调度引擎：支持多台远端 gptProvider 服务器池、按任务/按批分配目标服务器、
+// 均衡/轮询自动分配、每台服务器独立邮箱去重预检、SOCKS5/HTTP 代理桥自动探测、本地回调捕获与安全日志。
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -17,10 +17,12 @@ const CLIENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CONFIG_FILE = path.join(CLIENT_DIR, '.client-config.json');
 const DEFAULT_BACKUP_DIR = path.join(CLIENT_DIR, 'exports');
 const MAX_LOGS = 400;
+export const DISPATCH_STRATEGIES = ['default', 'least_accounts', 'round_robin'];
 
 const DEFAULT_CONFIG = {
-  baseUrl: '',
-  adminToken: '',
+  servers: [],
+  defaultServerId: null,
+  dispatchStrategy: 'default',
   onDuplicate: 'update',
   proxyProtocol: 'socks5',
   probeProxyBeforeLogin: true,
@@ -35,31 +37,82 @@ function safeFilename(value) {
   return clean || 'account';
 }
 
+function defaultServerName(baseUrl, index = 1) {
+  try {
+    const u = new URL(normalizeBaseUrl(baseUrl));
+    return u.host || `服务器 ${index}`;
+  } catch {
+    return `服务器 ${index}`;
+  }
+}
+
+function maskToken(token) {
+  const t = String(token || '');
+  if (!t) return '';
+  if (t.length <= 10) return `${t.slice(0, 2)}…${t.slice(-2)}`;
+  return `${t.slice(0, 6)}…${t.slice(-4)}`;
+}
+
 export class LoginPipelineManager {
   constructor({ configFile = DEFAULT_CONFIG_FILE } = {}) {
     this.configFile = configFile;
+    this.serverStates = new Map(); // serverId -> { connected, appVersion, codexVersion, totalAccounts, readyAccounts, syncedAt, error, emails: Map }
+    this.rrCursor = 0;
     this.config = this.#loadConfig();
     this.tasks = [];
     this.logs = [];
-    this.remoteAccounts = [];
-    this.remoteEmails = new Map(); // normalizedEmail -> { id, status, label, planType }
-    this.remoteInfo = null;
     this.running = false;
     this.paused = false;
     this.currentTaskId = null;
     this.currentAbort = null;
-    this.manualPrompt = null; // { taskId, email, reason, since }
+    this.manualPrompt = null; // { taskId, email, serverName, reason, since }
     this.sseClients = new Set();
   }
 
   #loadConfig() {
+    let parsed = null;
     try {
       if (fs.existsSync(this.configFile)) {
-        const parsed = JSON.parse(fs.readFileSync(this.configFile, 'utf8'));
-        return { ...DEFAULT_CONFIG, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+        const raw = JSON.parse(fs.readFileSync(this.configFile, 'utf8'));
+        if (raw && typeof raw === 'object') parsed = raw;
       }
     } catch {}
-    return { ...DEFAULT_CONFIG };
+
+    const cfg = { ...DEFAULT_CONFIG, ...(parsed || {}) };
+    let servers = Array.isArray(cfg.servers) ? cfg.servers : [];
+
+    // 兼容旧版单服务器配置（顶层 baseUrl / adminToken），自动迁移为第一台服务器
+    if (servers.length === 0 && (parsed?.baseUrl || parsed?.adminToken)) {
+      const migratedId = `srv_${crypto.randomBytes(3).toString('hex')}`;
+      servers = [{
+        id: migratedId,
+        name: defaultServerName(parsed.baseUrl, 1),
+        baseUrl: normalizeBaseUrl(parsed.baseUrl || ''),
+        adminToken: String(parsed.adminToken || '').trim(),
+        enabled: true,
+      }];
+      cfg.defaultServerId = migratedId;
+    }
+
+    cfg.servers = servers
+      .filter((s) => s && typeof s === 'object')
+      .map((s, idx) => ({
+        id: typeof s.id === 'string' && s.id.trim() ? s.id.trim() : `srv_${crypto.randomBytes(3).toString('hex')}`,
+        name: typeof s.name === 'string' && s.name.trim()
+          ? s.name.trim().slice(0, 80)
+          : defaultServerName(s.baseUrl, idx + 1),
+        baseUrl: normalizeBaseUrl(s.baseUrl || ''),
+        adminToken: String(s.adminToken || '').trim(),
+        enabled: s.enabled !== false,
+      }));
+
+    if (!DISPATCH_STRATEGIES.includes(cfg.dispatchStrategy)) cfg.dispatchStrategy = 'default';
+    if (!cfg.servers.some((s) => s.id === cfg.defaultServerId)) {
+      cfg.defaultServerId = cfg.servers.find((s) => s.enabled)?.id || cfg.servers[0]?.id || null;
+    }
+    delete cfg.baseUrl;
+    delete cfg.adminToken;
+    return cfg;
   }
 
   #saveConfig() {
@@ -68,11 +121,52 @@ export class LoginPipelineManager {
     } catch {}
   }
 
-  #gateway() {
+  #findServer(id) {
+    if (!id) return null;
+    return this.config.servers.find((s) => s.id === id) || null;
+  }
+
+  #defaultServer() {
+    return this.#findServer(this.config.defaultServerId)
+      || this.config.servers.find((s) => s.enabled !== false)
+      || this.config.servers[0]
+      || null;
+  }
+
+  #enabledServers() {
+    return this.config.servers.filter((s) => s.enabled !== false && s.baseUrl && s.adminToken);
+  }
+
+  #gatewayFor(server) {
+    if (!server) throw new Error('请先添加至少一台远端 gptProvider 服务器');
     return new GatewayApiClient({
-      baseUrl: this.config.baseUrl,
-      adminToken: this.config.adminToken,
+      baseUrl: server.baseUrl,
+      adminToken: server.adminToken,
     });
+  }
+
+  #publicServer(server) {
+    const st = this.serverStates.get(server.id) || null;
+    const assignedPending = this.tasks.filter(
+      (t) => t.serverId === server.id && !['success', 'skipped'].includes(t.status),
+    ).length;
+    return {
+      id: server.id,
+      name: server.name,
+      baseUrl: server.baseUrl,
+      enabled: server.enabled !== false,
+      isDefault: this.config.defaultServerId === server.id,
+      hasAdminToken: Boolean(server.adminToken),
+      adminTokenMasked: maskToken(server.adminToken),
+      connected: Boolean(st?.connected),
+      appVersion: st?.appVersion || null,
+      codexVersion: st?.codexVersion || null,
+      totalAccounts: st?.totalAccounts ?? null,
+      readyAccounts: st?.readyAccounts ?? null,
+      syncedAt: st?.syncedAt || null,
+      error: st?.error || null,
+      assignedPending,
+    };
   }
 
   log(level, message, meta = null) {
@@ -112,16 +206,54 @@ export class LoginPipelineManager {
 
   snapshot() {
     const now = Date.now();
+    const servers = this.config.servers.map((s) => this.#publicServer(s));
+    const def = this.#defaultServer();
+    const defState = def ? this.serverStates.get(def.id) : null;
+    const connectedServers = servers.filter((s) => s.connected);
+    const totalRemoteAccounts = connectedServers.reduce((acc, s) => acc + (s.totalAccounts || 0), 0);
+
     return {
       config: {
-        ...this.config,
-        hasAdminToken: Boolean(this.config.adminToken),
-        adminTokenMasked: this.config.adminToken
-          ? `${this.config.adminToken.slice(0, 6)}…${this.config.adminToken.slice(-4)}`
-          : '',
+        defaultServerId: this.config.defaultServerId,
+        dispatchStrategy: this.config.dispatchStrategy,
+        onDuplicate: this.config.onDuplicate,
+        proxyProtocol: this.config.proxyProtocol,
+        probeProxyBeforeLogin: this.config.probeProxyBeforeLogin,
+        saveLocalBackup: this.config.saveLocalBackup,
+        backupDir: this.config.backupDir,
+        browserPath: this.config.browserPath,
+        loginTimeoutSec: this.config.loginTimeoutSec,
+        // 保留顶层兼容字段，方便旧调用方读取默认服务器信息
+        baseUrl: def?.baseUrl || '',
+        hasAdminToken: Boolean(def?.adminToken),
+        adminTokenMasked: maskToken(def?.adminToken || ''),
       },
+      servers,
       detectedBrowsers: detectBrowserCandidates(),
-      remoteInfo: this.remoteInfo,
+      remoteInfo: defState?.connected
+        ? {
+            connected: true,
+            serverId: def.id,
+            serverName: def.name,
+            appVersion: defState.appVersion,
+            codexVersion: defState.codexVersion,
+            totalAccounts: defState.totalAccounts,
+            readyAccounts: defState.readyAccounts,
+            syncedAt: defState.syncedAt,
+            connectedCount: connectedServers.length,
+            serverCount: servers.length,
+            totalClusterAccounts: totalRemoteAccounts,
+          }
+        : (connectedServers.length > 0
+            ? {
+                connected: true,
+                connectedCount: connectedServers.length,
+                serverCount: servers.length,
+                totalAccounts: totalRemoteAccounts,
+                totalClusterAccounts: totalRemoteAccounts,
+                appVersion: connectedServers[0].appVersion,
+              }
+            : null),
       running: this.running,
       paused: this.paused,
       currentTaskId: this.currentTaskId,
@@ -144,6 +276,16 @@ export class LoginPipelineManager {
     return s;
   }
 
+  #previewTargetServer(task) {
+    if (task.resolvedServerId) {
+      const resolved = this.#findServer(task.resolvedServerId);
+      if (resolved) return resolved;
+    }
+    if (task.serverId) return this.#findServer(task.serverId);
+    if (this.config.dispatchStrategy === 'default') return this.#defaultServer();
+    return null;
+  }
+
   #publicTask(task, nowMs = Date.now()) {
     let totpPreview = null;
     if (task.totp) {
@@ -152,7 +294,30 @@ export class LoginPipelineManager {
         totpPreview = { code: g.code, remainingSeconds: g.remainingSeconds, period: g.period };
       } catch {}
     }
-    const remoteMatch = this.remoteEmails.get(task.normalizedEmail) || null;
+
+    const explicitServer = task.serverId ? this.#findServer(task.serverId) : null;
+    const targetServer = this.#previewTargetServer(task);
+    const targetState = targetServer ? this.serverStates.get(targetServer.id) : null;
+    const remoteMatch = targetState?.connected
+      ? (targetState.emails.get(task.normalizedEmail) || null)
+      : null;
+
+    const otherServerMatches = [];
+    for (const srv of this.config.servers) {
+      if (targetServer && srv.id === targetServer.id) continue;
+      const st = this.serverStates.get(srv.id);
+      if (!st?.connected) continue;
+      const hit = st.emails.get(task.normalizedEmail);
+      if (hit) {
+        otherServerMatches.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          accountId: hit.id,
+          status: hit.status,
+        });
+      }
+    }
+
     return {
       id: task.id,
       email: task.email,
@@ -162,6 +327,12 @@ export class LoginPipelineManager {
       totpPreview,
       proxyMasked: task.proxyMasked,
       hasProxy: Boolean(task.proxy),
+      serverId: explicitServer ? explicitServer.id : null,
+      targetServerId: targetServer?.id || null,
+      targetServerName: targetServer?.name || null,
+      targetServerConnected: Boolean(targetState?.connected),
+      resolvedServerId: task.resolvedServerId || null,
+      resolvedServerName: task.resolvedServerName || null,
       status: task.status,
       stepMessage: task.stepMessage,
       error: task.error,
@@ -173,18 +344,139 @@ export class LoginPipelineManager {
       exitLoc: task.exitLoc,
       backupPath: task.backupPath,
       remoteMatch,
+      otherServerMatches,
       updatedAt: task.updatedAt,
     };
   }
 
-  updateConfig(patch = {}) {
-    const next = { ...this.config };
-    if ('baseUrl' in patch) next.baseUrl = normalizeBaseUrl(patch.baseUrl);
+  // ---- 服务器池管理 ----
+
+  addServer({ name = '', baseUrl = '', adminToken = '', enabled = true, setDefault = false } = {}) {
+    const normalizedUrl = normalizeBaseUrl(baseUrl);
+    if (!normalizedUrl) throw new Error('请填写远端 gptProvider 服务地址');
+    const tok = String(adminToken || '').trim();
+    if (!tok) throw new Error('请填写远端 gptProvider 管理口令');
+    const id = `srv_${crypto.randomBytes(3).toString('hex')}`;
+    const server = {
+      id,
+      name: String(name || '').trim().slice(0, 80) || defaultServerName(normalizedUrl, this.config.servers.length + 1),
+      baseUrl: normalizedUrl,
+      adminToken: tok,
+      enabled: enabled !== false,
+    };
+    this.config.servers.push(server);
+    if (setDefault || !this.config.defaultServerId) {
+      this.config.defaultServerId = id;
+    }
+    this.#saveConfig();
+    this.log('info', `已添加远端服务器「${server.name}」（${server.baseUrl}）`);
+    this.#emitState();
+    return this.#publicServer(server);
+  }
+
+  updateServer(id, patch = {}) {
+    const server = this.#findServer(id);
+    if (!server) throw new Error('目标服务器不存在');
+    let urlChanged = false;
+    if ('name' in patch) {
+      const nextName = String(patch.name || '').trim().slice(0, 80);
+      if (nextName) server.name = nextName;
+    }
+    if ('baseUrl' in patch) {
+      const nextUrl = normalizeBaseUrl(patch.baseUrl);
+      if (!nextUrl) throw new Error('服务地址不能为空');
+      if (nextUrl !== server.baseUrl) {
+        server.baseUrl = nextUrl;
+        urlChanged = true;
+      }
+    }
     if ('adminToken' in patch) {
       const tok = String(patch.adminToken || '').trim();
-      // 允许前端在未修改口令时传空字符串保留原值；传 null 显式清空
-      if (patch.adminToken === null) next.adminToken = '';
-      else if (tok) next.adminToken = tok;
+      if (patch.adminToken === null) server.adminToken = '';
+      else if (tok) server.adminToken = tok;
+    }
+    if ('enabled' in patch) {
+      server.enabled = Boolean(patch.enabled);
+    }
+    if (patch.setDefault) {
+      this.config.defaultServerId = server.id;
+    }
+    if (urlChanged) this.serverStates.delete(server.id);
+    this.#saveConfig();
+    this.#emitState();
+    return this.#publicServer(server);
+  }
+
+  removeServer(id) {
+    const server = this.#findServer(id);
+    if (!server) throw new Error('目标服务器不存在');
+    const activeTask = this.currentTaskId ? this.tasks.find((t) => t.id === this.currentTaskId) : null;
+    if (activeTask && (activeTask.resolvedServerId === id || activeTask.serverId === id)) {
+      throw new Error(`服务器「${server.name}」正在执行任务，请先等待完成或跳过当前任务后再删除`);
+    }
+    this.config.servers = this.config.servers.filter((s) => s.id !== id);
+    this.serverStates.delete(id);
+    for (const t of this.tasks) {
+      if (t.serverId === id && !['success', 'skipped'].includes(t.status)) {
+        t.serverId = null;
+      }
+    }
+    if (this.config.defaultServerId === id) {
+      this.config.defaultServerId = this.config.servers.find((s) => s.enabled !== false)?.id || this.config.servers[0]?.id || null;
+    }
+    this.#saveConfig();
+    this.log('warn', `已删除远端服务器「${server.name}」`);
+    this.#emitState();
+  }
+
+  matchServerByHint(hint) {
+    const raw = String(hint || '').trim();
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+    return this.config.servers.find((s) => s.id === raw || s.id.toLowerCase() === lower)
+      || this.config.servers.find((s) => s.name.toLowerCase() === lower)
+      || this.config.servers.find((s) => s.baseUrl.toLowerCase().includes(lower))
+      || null;
+  }
+
+  // ---- 运行配置 ----
+
+  updateConfig(patch = {}) {
+    const next = { ...this.config };
+    // 兼容旧接口：如果传入顶层 baseUrl / adminToken，自动更新或创建默认服务器
+    if ('baseUrl' in patch || 'adminToken' in patch) {
+      const def = this.#defaultServer();
+      const normalizedUrl = 'baseUrl' in patch ? normalizeBaseUrl(patch.baseUrl) : (def?.baseUrl || '');
+      const tok = 'adminToken' in patch && patch.adminToken !== null ? String(patch.adminToken || '').trim() : '';
+      if (def) {
+        if ('baseUrl' in patch && normalizedUrl) {
+          if (def.baseUrl !== normalizedUrl) this.serverStates.delete(def.id);
+          def.baseUrl = normalizedUrl;
+        }
+        if ('adminToken' in patch) {
+          if (patch.adminToken === null) def.adminToken = '';
+          else if (tok) def.adminToken = tok;
+        }
+      } else if (normalizedUrl && tok) {
+        const id = `srv_${crypto.randomBytes(3).toString('hex')}`;
+        next.servers = [...next.servers, {
+          id,
+          name: defaultServerName(normalizedUrl, 1),
+          baseUrl: normalizedUrl,
+          adminToken: tok,
+          enabled: true,
+        }];
+        next.defaultServerId = id;
+      }
+    }
+
+    if ('defaultServerId' in patch) {
+      if (patch.defaultServerId && this.#findServer(patch.defaultServerId)) {
+        next.defaultServerId = patch.defaultServerId;
+      }
+    }
+    if ('dispatchStrategy' in patch && DISPATCH_STRATEGIES.includes(patch.dispatchStrategy)) {
+      next.dispatchStrategy = patch.dispatchStrategy;
     }
     if ('onDuplicate' in patch && ['update', 'skip', 'create'].includes(patch.onDuplicate)) {
       next.onDuplicate = patch.onDuplicate;
@@ -206,42 +498,159 @@ export class LoginPipelineManager {
     return this.snapshot().config;
   }
 
-  async syncRemoteGateway() {
-    const state = await this.#gateway().getState();
-    const accounts = Array.isArray(state?.accounts) ? state.accounts : [];
-    this.remoteAccounts = accounts;
-    this.remoteEmails.clear();
-    for (const acc of accounts) {
-      if (typeof acc?.email === 'string' && acc.email.trim()) {
-        const key = acc.email.trim().toLowerCase();
-        if (!this.remoteEmails.has(key) || acc.status === 'ready') {
-          this.remoteEmails.set(key, {
-            id: acc.id,
-            status: acc.status,
-            label: acc.label,
-            planType: acc.planType || null,
-          });
+  async syncServer(serverId) {
+    const server = this.#findServer(serverId);
+    if (!server) throw new Error('目标服务器不存在');
+    try {
+      const state = await this.#gatewayFor(server).getState();
+      const accounts = Array.isArray(state?.accounts) ? state.accounts : [];
+      const emails = new Map();
+      for (const acc of accounts) {
+        if (typeof acc?.email === 'string' && acc.email.trim()) {
+          const key = acc.email.trim().toLowerCase();
+          if (!emails.has(key) || acc.status === 'ready') {
+            emails.set(key, {
+              id: acc.id,
+              status: acc.status,
+              label: acc.label,
+              planType: acc.planType || null,
+            });
+          }
         }
       }
+      const info = {
+        connected: true,
+        appVersion: state?.app?.version || null,
+        codexVersion: state?.codex?.version || null,
+        totalAccounts: accounts.length,
+        readyAccounts: accounts.filter((a) => a.status === 'ready').length,
+        syncedAt: new Date().toISOString(),
+        error: null,
+        emails,
+      };
+      this.serverStates.set(server.id, info);
+      this.log('info', `[${server.name}] 已连接 gptProvider（v${info.appVersion || '?'}），当前共 ${info.totalAccounts} 个账号（就绪 ${info.readyAccounts} 个）`);
+      this.#emitState();
+      return this.#publicServer(server);
+    } catch (err) {
+      const prev = this.serverStates.get(server.id);
+      this.serverStates.set(server.id, {
+        connected: false,
+        appVersion: prev?.appVersion || null,
+        codexVersion: prev?.codexVersion || null,
+        totalAccounts: prev?.totalAccounts ?? null,
+        readyAccounts: prev?.readyAccounts ?? null,
+        syncedAt: new Date().toISOString(),
+        error: err?.message || String(err),
+        emails: prev?.emails || new Map(),
+      });
+      this.#emitState();
+      throw err;
     }
-    this.remoteInfo = {
-      connected: true,
-      appVersion: state?.app?.version || null,
-      codexVersion: state?.codex?.version || null,
-      totalAccounts: accounts.length,
-      readyAccounts: accounts.filter((a) => a.status === 'ready').length,
-      syncedAt: new Date().toISOString(),
-    };
-    this.log('info', `已连接远端 gptProvider（v${this.remoteInfo.appVersion || '?'}），当前共 ${accounts.length} 个账号（就绪 ${this.remoteInfo.readyAccounts} 个）`);
-    this.#emitState();
-    return this.remoteInfo;
   }
 
-  addTasksFromText(rawText) {
+  async syncRemoteGateway(serverId = null) {
+    const target = serverId ? this.#findServer(serverId) : this.#defaultServer();
+    if (!target) throw new Error('请先添加至少一台远端 gptProvider 服务器');
+    const info = await this.syncServer(target.id);
+    return {
+      connected: true,
+      serverId: info.id,
+      serverName: info.name,
+      appVersion: info.appVersion,
+      codexVersion: info.codexVersion,
+      totalAccounts: info.totalAccounts,
+      readyAccounts: info.readyAccounts,
+      syncedAt: info.syncedAt,
+    };
+  }
+
+  async syncAllServers() {
+    if (this.config.servers.length === 0) {
+      throw new Error('请先添加至少一台远端 gptProvider 服务器');
+    }
+    const results = await Promise.all(this.config.servers.map(async (srv) => {
+      try {
+        const info = await this.syncServer(srv.id);
+        return { id: srv.id, name: srv.name, ok: true, server: info };
+      } catch (err) {
+        this.log('error', `[${srv.name}] 连接失败：${err?.message || err}`);
+        return { id: srv.id, name: srv.name, ok: false, error: err?.message || String(err) };
+      }
+    }));
+    const okCount = results.filter((r) => r.ok).length;
+    return { total: results.length, connected: okCount, failed: results.length - okCount, results };
+  }
+
+  // ---- 服务器分配策略 ----
+
+  #projectedLoadMap(extraCounts = new Map()) {
+    const counts = new Map();
+    for (const srv of this.config.servers) {
+      const remoteCount = this.serverStates.get(srv.id)?.totalAccounts ?? 0;
+      const queuedCount = this.tasks.filter(
+        (t) => t.serverId === srv.id && !['success', 'skipped'].includes(t.status),
+      ).length;
+      counts.set(srv.id, remoteCount + queuedCount + (extraCounts.get(srv.id) || 0));
+    }
+    return counts;
+  }
+
+  #pickServerByStrategy(strategy, extraCounts = new Map()) {
+    const enabled = this.#enabledServers();
+    if (enabled.length === 0) return null;
+    if (strategy === 'default') {
+      const def = this.#findServer(this.config.defaultServerId);
+      if (def && def.enabled !== false && def.baseUrl && def.adminToken) return def;
+      return enabled[0];
+    }
+    if (strategy === 'round_robin') {
+      const chosen = enabled[this.rrCursor % enabled.length];
+      this.rrCursor = (this.rrCursor + 1) % 1_000_000;
+      return chosen;
+    }
+    // least_accounts：按（远端已有账号数 + 队列已分配数）最少优先
+    const loads = this.#projectedLoadMap(extraCounts);
+    let best = enabled[0];
+    let bestLoad = loads.get(best.id) ?? 0;
+    for (let i = 1; i < enabled.length; i += 1) {
+      const cand = enabled[i];
+      const candLoad = loads.get(cand.id) ?? 0;
+      if (candLoad < bestLoad) {
+        best = cand;
+        bestLoad = candLoad;
+      }
+    }
+    return best;
+  }
+
+  // ---- 队列与分配管理 ----
+
+  addTasksFromText(rawText, { assignMode = 'auto', serverId = null } = {}) {
     const parsed = parseAccountsInput(rawText, { defaultProxyProtocol: this.config.proxyProtocol });
+    const explicitBatchServer = assignMode === 'server' && serverId ? this.#findServer(serverId) : null;
+    if (assignMode === 'server' && serverId && !explicitBatchServer) {
+      throw new Error('所选目标服务器不存在');
+    }
+
     let added = 0;
     let updatedInQueue = 0;
+
+    const pickBatchTargetId = (item) => {
+      if (item.serverHint) {
+        const matched = this.matchServerByHint(item.serverHint);
+        if (matched) return matched.id;
+      }
+      if (explicitBatchServer) return explicitBatchServer.id;
+      if (assignMode === 'least_accounts' || assignMode === 'round_robin') {
+        const picked = this.#pickServerByStrategy(assignMode);
+        if (picked) return picked.id;
+      }
+      return null; // 跟随全局默认分配策略
+    };
+
     for (const item of parsed.items) {
+      const targetServerId = pickBatchTargetId(item);
       const existing = this.tasks.find((t) => t.normalizedEmail === item.normalizedEmail);
       if (existing && existing.id !== this.currentTaskId) {
         existing.password = item.password;
@@ -249,6 +658,9 @@ export class LoginPipelineManager {
         existing.proxy = item.proxy;
         existing.proxyMasked = item.proxyMasked;
         existing.label = item.label;
+        if (targetServerId !== null || assignMode === 'server') {
+          existing.serverId = targetServerId;
+        }
         if (existing.status === 'failed' || existing.status === 'cancelled') {
           existing.status = 'pending';
           existing.error = null;
@@ -260,6 +672,9 @@ export class LoginPipelineManager {
         this.tasks.push({
           id: crypto.randomUUID().slice(0, 8),
           ...item,
+          serverId: targetServerId,
+          resolvedServerId: null,
+          resolvedServerName: null,
           status: 'pending',
           stepMessage: '等待执行',
           error: null,
@@ -275,7 +690,15 @@ export class LoginPipelineManager {
         added += 1;
       }
     }
-    this.log('info', `解析导入：新增队列 ${added} 条${updatedInQueue ? `，覆盖队列同邮箱 ${updatedInQueue} 条` : ''}${parsed.duplicatesInBatch ? `，批内去重 ${parsed.duplicatesInBatch} 条` : ''}${parsed.errors.length ? `，格式错误 ${parsed.errors.length} 条` : ''}`);
+
+    const assignDesc = explicitBatchServer
+      ? `，目标服务器：${explicitBatchServer.name}`
+      : assignMode === 'least_accounts'
+        ? '，已按账号最少均衡分配服务器'
+        : assignMode === 'round_robin'
+          ? '，已按轮询分配服务器'
+          : '';
+    this.log('info', `解析导入：新增队列 ${added} 条${updatedInQueue ? `，覆盖队列同邮箱 ${updatedInQueue} 条` : ''}${parsed.duplicatesInBatch ? `，批内去重 ${parsed.duplicatesInBatch} 条` : ''}${assignDesc}${parsed.errors.length ? `，格式错误 ${parsed.errors.length} 条` : ''}`);
     this.#emitState();
     return {
       added,
@@ -283,6 +706,80 @@ export class LoginPipelineManager {
       duplicatesInBatch: parsed.duplicatesInBatch,
       errors: parsed.errors,
     };
+  }
+
+  setTaskServer(taskId, serverId) {
+    if (this.currentTaskId === taskId) {
+      throw new Error('该任务正在运行中，无法修改目标服务器');
+    }
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error('任务不存在');
+    if (['success', 'skipped'].includes(task.status)) {
+      throw new Error('该任务已完成，无需更改目标服务器');
+    }
+    if (!serverId || serverId === 'auto') {
+      task.serverId = null;
+    } else {
+      const srv = this.#findServer(serverId);
+      if (!srv) throw new Error('目标服务器不存在');
+      task.serverId = srv.id;
+    }
+    task.updatedAt = new Date().toISOString();
+    this.#emitState();
+    return this.#publicTask(task);
+  }
+
+  assignTasksToServers({ mode = 'server', serverId = null, scope = 'pending' } = {}) {
+    const targets = this.tasks.filter((t) => {
+      if (t.id === this.currentTaskId) return false;
+      if (scope === 'not_done') return !['success', 'skipped'].includes(t.status);
+      return t.status === 'pending';
+    });
+    if (targets.length === 0) return { updated: 0 };
+
+    if (mode === 'auto') {
+      for (const t of targets) {
+        t.serverId = null;
+        t.updatedAt = new Date().toISOString();
+      }
+      this.log('info', `已将 ${targets.length} 条任务设为「跟随全局分配策略」`);
+      this.#emitState();
+      return { updated: targets.length };
+    }
+
+    if (mode === 'server') {
+      const srv = this.#findServer(serverId);
+      if (!srv) throw new Error('请选择有效的目标服务器');
+      for (const t of targets) {
+        t.serverId = srv.id;
+        t.updatedAt = new Date().toISOString();
+      }
+      this.log('info', `已将 ${targets.length} 条任务批量分配至服务器「${srv.name}」`);
+      this.#emitState();
+      return { updated: targets.length, serverName: srv.name };
+    }
+
+    if (mode === 'least_accounts' || mode === 'round_robin') {
+      if (this.#enabledServers().length === 0) {
+        throw new Error('没有已启用的远端服务器，请先添加并启用服务器');
+      }
+      // 先清空这些待分配任务原有的 serverId，使均衡计数从干净基准重新计算
+      for (const t of targets) t.serverId = null;
+      const distribution = new Map();
+      for (const t of targets) {
+        const picked = this.#pickServerByStrategy(mode);
+        if (!picked) break;
+        t.serverId = picked.id;
+        t.updatedAt = new Date().toISOString();
+        distribution.set(picked.name, (distribution.get(picked.name) || 0) + 1);
+      }
+      const summaryText = [...distribution.entries()].map(([n, c]) => `${n}×${c}`).join('，');
+      this.log('info', `已按「${mode === 'least_accounts' ? '账号最少均衡' : '轮询'}」重新分配 ${targets.length} 条任务：${summaryText}`);
+      this.#emitState();
+      return { updated: targets.length, distribution: Object.fromEntries(distribution) };
+    }
+
+    throw new Error(`不支持的分配模式：${mode}`);
   }
 
   removeTask(id) {
@@ -304,6 +801,8 @@ export class LoginPipelineManager {
       if (t.status === 'failed' || t.status === 'cancelled') {
         t.status = 'pending';
         t.error = null;
+        t.resolvedServerId = null;
+        t.resolvedServerName = null;
         t.stepMessage = '等待重试';
         t.updatedAt = new Date().toISOString();
         count += 1;
@@ -315,8 +814,8 @@ export class LoginPipelineManager {
   }
 
   startQueue() {
-    if (!this.config.baseUrl || !this.config.adminToken) {
-      throw new Error('请先配置远端 gptProvider 地址与管理口令并保存');
+    if (this.#enabledServers().length === 0 && !this.tasks.some((t) => t.serverId && this.#findServer(t.serverId))) {
+      throw new Error('请先添加并启用至少一台远端 gptProvider 服务器');
     }
     this.paused = false;
     if (!this.running) {
@@ -343,18 +842,20 @@ export class LoginPipelineManager {
 
   async runSingleTask(id) {
     if (this.running) throw new Error('已有任务正在执行，请等待完成或先暂停队列');
-    if (!this.config.baseUrl || !this.config.adminToken) {
-      throw new Error('请先配置远端 gptProvider 地址与管理口令并保存');
-    }
     const task = this.tasks.find((t) => t.id === id);
     if (!task) throw new Error('任务不存在');
+    const previewServer = task.serverId ? this.#findServer(task.serverId) : this.#pickServerByStrategy(this.config.dispatchStrategy);
+    if (!previewServer || !previewServer.baseUrl || !previewServer.adminToken) {
+      throw new Error('请先配置远端 gptProvider 服务器地址与管理口令并保存');
+    }
     task.status = 'pending';
     task.error = null;
-    this.paused = true; // 单条运行完后不自动续跑整队
+    task.resolvedServerId = null;
+    task.resolvedServerName = null;
+    this.paused = true;
     this.running = true;
     this.#emitState();
     try {
-      await this.#syncRemoteQuietly();
       await this.#executeTask(task);
     } finally {
       this.running = false;
@@ -366,33 +867,31 @@ export class LoginPipelineManager {
     }
   }
 
-  async importBundlesToRemote(items) {
+  async importBundlesToRemote(items, { serverId = null } = {}) {
     if (!Array.isArray(items) || items.length === 0) {
       throw new Error('没有可导入的账号 JSON 数据');
     }
-    const res = await this.#gateway().importBatch(items, {
+    const server = serverId ? this.#findServer(serverId) : this.#defaultServer();
+    if (!server) throw new Error('请先选择目标远端 gptProvider 服务器');
+    const res = await this.#gatewayFor(server).importBatch(items, {
       onDuplicate: this.config.onDuplicate || 'update',
       proxyProtocol: this.config.proxyProtocol || 'socks5',
     });
     const s = res?.summary || {};
-    this.log('info', `批量导入授权文件完成：新增 ${s.created || 0}，更新 ${s.updated || 0}，跳过 ${s.skipped || 0}，失败 ${s.failed || 0}`);
-    await this.#syncRemoteQuietly();
-    return res;
-  }
-
-  async #syncRemoteQuietly() {
-    try {
-      await this.syncRemoteGateway();
-    } catch (err) {
-      this.log('warn', `刷新远端账号列表失败（继续执行）：${err?.message || err}`);
-    }
+    this.log('info', `[${server.name}] 批量导入授权文件完成：新增 ${s.created || 0}，更新 ${s.updated || 0}，跳过 ${s.skipped || 0}，失败 ${s.failed || 0}`);
+    await this.syncServer(server.id).catch(() => {});
+    return { ...res, serverId: server.id, serverName: server.name };
   }
 
   async #runLoop() {
     this.running = true;
     this.#emitState();
     try {
-      await this.#syncRemoteQuietly();
+      // 队列启动前同步一下所有已启用且尚未同步的服务器，便于均衡分配和去重预检准确
+      const unsynced = this.#enabledServers().filter((s) => !this.serverStates.get(s.id)?.connected);
+      if (unsynced.length > 0) {
+        await Promise.all(unsynced.map((s) => this.syncServer(s.id).catch(() => {})));
+      }
       while (!this.paused) {
         const next = this.tasks.find((t) => t.status === 'pending');
         if (!next) break;
@@ -416,12 +915,27 @@ export class LoginPipelineManager {
     this.#emitState();
   }
 
+  #resolveExecutionServer(task) {
+    if (task.serverId) {
+      const explicit = this.#findServer(task.serverId);
+      if (!explicit) throw new Error('该任务指定的远端服务器已被删除，请重新分配服务器');
+      if (!explicit.baseUrl || !explicit.adminToken) {
+        throw new Error(`服务器「${explicit.name}」缺少服务地址或管理口令`);
+      }
+      return explicit;
+    }
+    const picked = this.#pickServerByStrategy(this.config.dispatchStrategy);
+    if (!picked) throw new Error('没有可用的远端 gptProvider 服务器，请先添加并启用至少一台服务器');
+    return picked;
+  }
+
   async #executeTask(task) {
     this.currentTaskId = task.id;
     const ctrl = new AbortController();
     this.currentAbort = ctrl;
-    const gateway = this.#gateway();
 
+    let server = null;
+    let gateway = null;
     let remoteAccountId = null;
     let isNewRemoteAccount = false;
     let loginCompleted = false;
@@ -437,10 +951,16 @@ export class LoginPipelineManager {
     timeoutTimer.unref?.();
 
     try {
-      // 1. 代理测活（可选，支持自动识别端口实际是 SOCKS5 还是 HTTP 代理并无缝切换）
+      server = this.#resolveExecutionServer(task);
+      task.resolvedServerId = server.id;
+      task.resolvedServerName = server.name;
+      gateway = this.#gatewayFor(server);
+      const tag = `[${server.name}][${task.email}]`;
+
+      // 1. 代理测活（可选，自动识别 SOCKS5 / HTTP 协议并无缝切换）
       if (task.proxy && this.config.probeProxyBeforeLogin) {
-        this.#setTaskState(task, 'checking_proxy', '正在测试代理连通性…', { error: null });
-        this.log('info', `[${task.email}] 测试本地代理 ${task.proxyMasked}`);
+        this.#setTaskState(task, 'checking_proxy', `正在测试代理连通性（目标：${server.name}）…`, { error: null });
+        this.log('info', `${tag} 测试本地代理 ${task.proxyMasked}`);
         const probe = await probeProxy(task.proxy, { timeoutMs: 15_000, autoDetectProtocol: true });
         if (!probe.ok) {
           throw new Error(`本地代理不可用：${probe.error}`);
@@ -450,17 +970,17 @@ export class LoginPipelineManager {
           const toProto = (probe.detectedProtocol || probe.resolvedProxyUrl.split('://')[0]).toUpperCase();
           task.proxy = probe.resolvedProxyUrl;
           task.proxyMasked = maskProxyUrl(probe.resolvedProxyUrl);
-          this.log('warn', `[${task.email}] 检测到该代理端口实际为 ${toProto} 代理（原按 ${fromProto} 解析），已自动切换为 ${task.proxyMasked}`);
+          this.log('warn', `${tag} 检测到该代理端口实际为 ${toProto} 代理（原按 ${fromProto} 解析），已自动切换为 ${task.proxyMasked}`);
         }
         task.exitIp = probe.ip;
         task.exitLoc = probe.loc;
-        this.log('info', `[${task.email}] 代理连通：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs}ms`);
+        this.log('info', `${tag} 代理连通：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs}ms`);
       }
 
       if (ctrl.signal.aborted) throw ctrl.signal.reason;
 
-      // 2. 向远端 gptProvider 发起 OAuth 流水线启动（自动按邮箱预去重）
-      this.#setTaskState(task, 'starting_oauth', '正在向远端 gptProvider 申请 OAuth 登录链接…');
+      // 2. 向目标远端 gptProvider 发起 OAuth 流水线启动（自动按邮箱预去重）
+      this.#setTaskState(task, 'starting_oauth', `正在向「${server.name}」申请 OAuth 登录链接…`);
       const started = await gateway.startPipelineLogin({
         email: task.email,
         label: task.label,
@@ -471,13 +991,13 @@ export class LoginPipelineManager {
 
       if (started.action === 'skipped') {
         loginCompleted = true;
-        this.#setTaskState(task, 'skipped', '远端已存在同邮箱账号，按去重策略跳过', {
+        this.#setTaskState(task, 'skipped', `「${server.name}」已存在同邮箱账号，按去重策略跳过`, {
           action: 'skipped',
           deduplicated: true,
           remoteAccountId: started.account?.id || null,
           planType: started.account?.planType || null,
         });
-        this.log('info', `[${task.email}] 远端已存在同邮箱账号（ID: ${started.account?.id}），已跳过`);
+        this.log('info', `${tag} 目标服务器已存在同邮箱账号（ID: ${started.account?.id}），已跳过`);
         return;
       }
 
@@ -485,9 +1005,9 @@ export class LoginPipelineManager {
       isNewRemoteAccount = Boolean(started.isNew);
       const authUrl = started.login?.authUrl;
       if (!remoteAccountId || !authUrl) {
-        throw new Error('远端 gptProvider 未返回有效的 OAuth 登录链接');
+        throw new Error(`服务器「${server.name}」未返回有效的 OAuth 登录链接`);
       }
-      this.log('info', `[${task.email}] 远端已启动 OAuth（${isNewRemoteAccount ? '新建账号' : '更新已有账号'} ${remoteAccountId}${started.legacyFallback ? '，兼容模式' : ''}）`);
+      this.log('info', `${tag} 远端已启动 OAuth（${isNewRemoteAccount ? '新建账号' : '更新已有账号'} ${remoteAccountId}${started.legacyFallback ? '，兼容模式' : ''}）`);
 
       if (ctrl.signal.aborted) throw ctrl.signal.reason;
 
@@ -498,23 +1018,23 @@ export class LoginPipelineManager {
         pathname: expected.pathname,
         expectedState: expected.state,
       });
-      this.log('info', `[${task.email}] 本机已监听回调 127.0.0.1:${expected.port}${expected.pathname}`);
+      this.log('info', `${tag} 本机已监听回调 127.0.0.1:${expected.port}${expected.pathname}`);
 
-      // 4. 启动本机 SOCKS5 -> HTTP CONNECT 代理桥供本地浏览器使用
+      // 4. 启动本机代理桥供本地浏览器使用
       if (task.proxy) {
         proxyBridge = await startLocalProxyBridge(task.proxy);
-        this.log('info', `[${task.email}] 本地代理桥已就绪 ${proxyBridge.url} → ${task.proxyMasked}`);
+        this.log('info', `${tag} 本地代理桥已就绪 ${proxyBridge.url} → ${task.proxyMasked}`);
       }
 
       // 5. 启动独立隔离的可见本地浏览器打开 ChatGPT OAuth 授权页
-      this.#setTaskState(task, 'logging_in', '正在打开本地浏览器并自动执行登录…');
+      this.#setTaskState(task, 'logging_in', `正在打开本地浏览器登录（目标：${server.name}）…`);
       browser = await launchIsolatedBrowser({
         executablePath: this.config.browserPath,
         proxyBridgeUrl: proxyBridge?.url || null,
         startUrl: authUrl,
         signal: ctrl.signal,
       });
-      this.log('info', `[${task.email}] 本地可见浏览器已启动，开始自动登录流程`);
+      this.log('info', `${tag} 本地可见浏览器已启动，开始自动登录流程`);
 
       // 6. 并发运行：自动填表辅助 + 等待本地回调捕获 + 监听浏览器意外关闭
       const assistCtrl = new AbortController();
@@ -526,7 +1046,7 @@ export class LoginPipelineManager {
         account: task,
         signal: assistCtrl.signal,
         onLog: (msg) => {
-          this.log('info', `[${task.email}] ${msg}`);
+          this.log('info', `${tag} ${msg}`);
           if (task.status === 'logging_in') {
             this.#setTaskState(task, 'logging_in', msg);
           }
@@ -535,16 +1055,17 @@ export class LoginPipelineManager {
           this.manualPrompt = {
             taskId: task.id,
             email: task.email,
+            serverName: server.name,
             reason,
             since: new Date().toISOString(),
           };
           this.#setTaskState(task, 'manual_required', reason);
-          this.log('warn', `[${task.email}] 需要人工协助：${reason}`);
+          this.log('warn', `${tag} 需要人工协助：${reason}`);
         },
         onManualCleared: () => {
           if (this.manualPrompt?.taskId === task.id) this.manualPrompt = null;
           this.#setTaskState(task, 'logging_in', '人工验证已完成，继续自动登录…');
-          this.log('info', `[${task.email}] 已恢复自动流程`);
+          this.log('info', `${tag} 已恢复自动流程`);
         },
       }).catch(() => {});
 
@@ -575,9 +1096,9 @@ export class LoginPipelineManager {
         throw new Error(`OpenAI OAuth 返回错误：${callbackResult.errorDescription || callbackResult.error}`);
       }
 
-      // 7. 将本机捕获的回调提交到远端 gptProvider（按实际登录邮箱二次去重合并）
-      this.#setTaskState(task, 'submitting_callback', '已捕获回调，正在提交远端 gptProvider 并按邮箱去重入库…');
-      this.log('info', `[${task.email}] 已捕获回调 URL，提交至远端 gptProvider 验证`);
+      // 7. 将本机捕获的回调提交到目标服务器（按实际登录邮箱二次去重合并）
+      this.#setTaskState(task, 'submitting_callback', `已捕获回调，正在提交至「${server.name}」并按邮箱去重入库…`);
+      this.log('info', `${tag} 已捕获回调 URL，提交至目标服务器验证`);
       const done = await gateway.submitLoginCallback(remoteAccountId, {
         callbackUrl: callbackResult.callbackUrl,
         dedupeByEmail: true,
@@ -590,37 +1111,47 @@ export class LoginPipelineManager {
       const finalEmail = finalAccount.email || task.email;
       const finalAction = done.action || (isNewRemoteAccount ? 'created' : 'updated');
 
-      // 更新远端邮箱缓存，供后续任务实时去重参考
-      if (finalEmail) {
-        this.remoteEmails.set(finalEmail.toLowerCase(), {
+      // 更新该服务器的本地邮箱缓存与计数
+      const st = this.serverStates.get(server.id);
+      if (st && finalEmail) {
+        const key = finalEmail.toLowerCase();
+        const hadEmail = st.emails.has(key);
+        st.emails.set(key, {
           id: finalAccount.id || remoteAccountId,
           status: finalAccount.status || 'ready',
           label: finalAccount.label || task.label,
           planType: finalAccount.planType || null,
         });
+        if (!hadEmail && finalAction === 'created') {
+          st.totalAccounts = (st.totalAccounts || 0) + 1;
+          st.readyAccounts = (st.readyAccounts || 0) + 1;
+        }
       }
 
-      // 8. 可选：同步导出一份 gptprovider 授权 JSON 到本地备份目录
+      // 8. 可选：导出授权 JSON 备份到本地（多服务器时按服务器名分目录保存）
       let backupPath = null;
       if (this.config.saveLocalBackup && finalAccount.id) {
         try {
           const exported = await gateway.exportAccount(finalAccount.id);
-          const dir = path.resolve(this.config.backupDir || DEFAULT_BACKUP_DIR);
+          const baseDir = path.resolve(this.config.backupDir || DEFAULT_BACKUP_DIR);
+          const dir = this.config.servers.length > 1
+            ? path.join(baseDir, safeFilename(server.name))
+            : baseDir;
           fs.mkdirSync(dir, { recursive: true });
           const file = path.join(dir, `codex-account-${safeFilename(finalEmail)}.json`);
           fs.writeFileSync(file, `${JSON.stringify(exported, null, 2)}\n`, { mode: 0o600 });
           backupPath = file;
-          this.log('info', `[${task.email}] 已保存本地授权文件备份：${file}`);
+          this.log('info', `${tag} 已保存本地授权文件备份：${file}`);
         } catch (exportErr) {
-          this.log('warn', `[${task.email}] 导入成功，但保存本地备份失败：${exportErr?.message || exportErr}`);
+          this.log('warn', `${tag} 导入成功，但保存本地备份失败：${exportErr?.message || exportErr}`);
         }
       }
 
       const actionText = finalAction === 'updated'
-        ? '已按邮箱去重并更新凭据'
+        ? `已按邮箱去重并更新至「${server.name}」`
         : finalAction === 'skipped'
-          ? '按邮箱去重跳过'
-          : '已新增导入远端账号列表';
+          ? `在「${server.name}」按邮箱去重跳过`
+          : `已新增导入「${server.name}」`;
 
       this.#setTaskState(task, finalAction === 'skipped' ? 'skipped' : 'success', actionText, {
         action: finalAction,
@@ -630,15 +1161,16 @@ export class LoginPipelineManager {
         backupPath,
         error: null,
       });
-      this.log('info', `[${finalEmail}] 完成：${actionText}（套餐：${finalAccount.planType || '未知'}）`);
+      this.log('info', `[${server.name}][${finalEmail}] 完成：${actionText}（套餐：${finalAccount.planType || '未知'}）`);
     } catch (err) {
       const msg = err?.message || String(err);
       const isCancelled = /手动跳过|取消/.test(msg);
       this.#setTaskState(task, isCancelled ? 'cancelled' : 'failed', isCancelled ? '已跳过' : '失败', {
         error: msg,
       });
-      this.log(isCancelled ? 'warn' : 'error', `[${task.email}] ${msg}`);
-      if (remoteAccountId && !loginCompleted) {
+      const prefix = server ? `[${server.name}][${task.email}]` : `[${task.email}]`;
+      this.log(isCancelled ? 'warn' : 'error', `${prefix} ${msg}`);
+      if (gateway && remoteAccountId && !loginCompleted) {
         await gateway.abortPipelineLogin(remoteAccountId, { cleanupIfNew: isNewRemoteAccount }).catch(() => {});
       }
     } finally {

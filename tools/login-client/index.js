@@ -110,13 +110,56 @@ async function handleRequest(req, res, pipeline) {
     if (body && typeof body === 'object' && Object.keys(body).length > 0) {
       pipeline.updateConfig(body);
     }
-    const remoteInfo = await pipeline.syncRemoteGateway();
+    const remoteInfo = await pipeline.syncRemoteGateway(body?.serverId || null);
     return sendJson(res, 200, { ok: true, remoteInfo });
+  }
+
+  if (method === 'POST' && pathname === '/api/servers') {
+    const body = await readJsonBody(req);
+    const server = pipeline.addServer(body);
+    return sendJson(res, 200, { ok: true, server });
+  }
+
+  if (method === 'POST' && pathname === '/api/servers/sync-all') {
+    const result = await pipeline.syncAllServers();
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
+  const serverMatch = /^\/api\/servers\/([^/]+?)(?:\/(test))?$/.exec(pathname);
+  if (serverMatch) {
+    const serverId = decodeURIComponent(serverMatch[1]);
+    const action = serverMatch[2];
+    if (method === 'PUT' && !action) {
+      const body = await readJsonBody(req);
+      const server = pipeline.updateServer(serverId, body);
+      return sendJson(res, 200, { ok: true, server });
+    }
+    if (method === 'DELETE' && !action) {
+      pipeline.removeServer(serverId);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && action === 'test') {
+      const server = await pipeline.syncServer(serverId);
+      return sendJson(res, 200, { ok: true, server });
+    }
   }
 
   if (method === 'POST' && pathname === '/api/tasks/import') {
     const body = await readJsonBody(req);
-    const result = pipeline.addTasksFromText(body?.text || '');
+    const result = pipeline.addTasksFromText(body?.text || '', {
+      assignMode: body?.assignMode || 'auto',
+      serverId: body?.serverId || null,
+    });
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
+  if (method === 'POST' && pathname === '/api/tasks/assign-server') {
+    const body = await readJsonBody(req);
+    const result = pipeline.assignTasksToServers({
+      mode: body?.mode || 'server',
+      serverId: body?.serverId || null,
+      scope: body?.scope || 'pending',
+    });
     return sendJson(res, 200, { ok: true, ...result });
   }
 
@@ -134,6 +177,11 @@ async function handleRequest(req, res, pipeline) {
   if (taskMatch) {
     const taskId = decodeURIComponent(taskMatch[1]);
     const action = taskMatch[2];
+    if (method === 'PATCH' && !action) {
+      const body = await readJsonBody(req);
+      const task = pipeline.setTaskServer(taskId, body?.serverId ?? null);
+      return sendJson(res, 200, { ok: true, task });
+    }
     if (method === 'DELETE' && !action) {
       pipeline.removeTask(taskId);
       return sendJson(res, 200, { ok: true });
@@ -168,7 +216,9 @@ async function handleRequest(req, res, pipeline) {
   if (method === 'POST' && pathname === '/api/bundles/import') {
     const body = await readJsonBody(req);
     const items = Array.isArray(body) ? body : body?.items;
-    const result = await pipeline.importBundlesToRemote(items);
+    const result = await pipeline.importBundlesToRemote(items, {
+      serverId: body?.serverId || null,
+    });
     return sendJson(res, 200, { ok: true, ...result });
   }
 

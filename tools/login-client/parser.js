@@ -76,6 +76,7 @@ function normalizeEntry(raw, { lineNo, defaultProxyProtocol = 'socks5' }) {
   const totp = String(raw.totp || '').trim();
   const proxyRaw = String(raw.proxy || '').trim();
   const label = String(raw.label || '').trim();
+  const server = String(raw.server || '').trim();
 
   if (!email || !EMAIL_RE.test(email)) {
     return { error: `第 ${lineNo} 行：邮箱格式无效（${email || '空'}）` };
@@ -111,6 +112,7 @@ function normalizeEntry(raw, { lineNo, defaultProxyProtocol = 'socks5' }) {
       proxy,
       proxyMasked: proxy ? maskProxyUrl(proxy) : '',
       label: label || email,
+      serverHint: server,
     },
   };
 }
@@ -141,6 +143,7 @@ export function parseAccountsInput(rawText, { defaultProxyProtocol = 'socks5' } 
           totp: pickField(row, ['totp', 'totpSecret', '2fa', 'twoFactor', 'mfa', 'secret', 'otp', 'otpauth', '谷歌2fa', '2FA']),
           proxy: pickField(row, ['proxy', 'socks5', 'proxyUrl', 'ip', '代理']),
           label: pickField(row, ['label', 'name', 'remark', '备注']),
+          server: pickField(row, ['server', 'serverId', 'serverName', 'targetServer', 'node', 'gateway', '服务器', '节点']),
         }, { lineNo: i + 1, defaultProxyProtocol });
         if (normalized.error) errors.push(normalized.error);
         else entries.push(normalized.item);
@@ -174,12 +177,14 @@ export function parseAccountsInput(rawText, { defaultProxyProtocol = 'socks5' } 
         totp: headerMap.totp >= 0 ? cols[headerMap.totp] : '',
         proxy: headerMap.proxy >= 0 ? cols[headerMap.proxy] : '',
         label: headerMap.label >= 0 ? cols[headerMap.label] : '',
+        server: headerMap.server >= 0 ? cols[headerMap.server] : '',
       };
     } else {
-      const [email, password, col3 = '', col4 = '', col5 = ''] = cols;
+      const [email, password, col3 = '', col4 = '', col5 = '', col6 = ''] = cols;
       let totp = col3;
       let proxy = col4;
       let label = col5;
+      let server = col6;
       // 智能纠偏：若第 3 列其实是代理（未填 2FA），自动归入 proxy
       if (looksLikeProxy(col3) && !looksLikeProxy(col4)) {
         proxy = col3;
@@ -188,9 +193,10 @@ export function parseAccountsInput(rawText, { defaultProxyProtocol = 'socks5' } 
         } else {
           totp = '';
           label = col4 || col5;
+          server = col5 && col4 ? col5 : col6;
         }
       }
-      rawObj = { email, password, totp, proxy, label };
+      rawObj = { email, password, totp, proxy, label, server };
     }
 
     const normalized = normalizeEntry(rawObj, { lineNo: idx + 1, defaultProxyProtocol });
@@ -209,6 +215,7 @@ function mapHeaderColumns(cols) {
     totp: find(/^(totp|totpsecret|2fa|twofactor|mfa|secret|otp|otpauth|谷歌2fa|验证码密钥)$/),
     proxy: find(/^(proxy|socks5|proxyurl|s5|ip|代理|代理ip)$/),
     label: find(/^(label|name|remark|备注|备注名)$/),
+    server: find(/^(server|serverid|servername|targetserver|node|gateway|服务器|节点|目标服务器)$/),
   };
 }
 
