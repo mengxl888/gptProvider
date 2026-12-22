@@ -2,6 +2,9 @@
 data/
 # Exported Codex account credentials are local transfer files, never source.
 codex-account-*.json
+# 远端自动登录客户端的本机配置与本地授权导出备份
+tools/login-client/.client-config.json
+tools/login-client/exports/
 # docker compose 的本机设置（BIND_IP、ALLOWED_HOSTS 等），每台服务器各写各的
 .env
 node_modules/

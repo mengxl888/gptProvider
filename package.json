@@ -14,6 +14,7 @@
   "scripts": {
     "start": "node launcher.js",
     "dev": "node src/server.js",
+    "login-client": "node tools/login-client/index.js",
     "test": "node --test",
     "release:tag": "node scripts/tag-release.js"
   },

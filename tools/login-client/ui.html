@@ -1,0 +1,686 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gptProvider 远端 OAuth 自动登录客户端</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #121a2f;
+    --panel-2: #18233f;
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-bg: rgba(56, 189, 248, 0.14);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.15);
+    --err: #f87171;
+    --err-bg: rgba(248, 113, 113, 0.15);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 1440px; margin: 0 auto; padding: 20px 24px 48px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 14px; margin-bottom: 18px;
+  }
+  .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    margin-bottom: 12px;
+  }
+  .card-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+
+  .manual-banner {
+    background: linear-gradient(90deg, rgba(251, 191, 36, 0.18), rgba(245, 158, 11, 0.10));
+    border: 1px solid rgba(251, 191, 36, 0.55);
+    border-radius: 12px;
+    padding: 14px 18px;
+    margin-bottom: 16px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .manual-banner strong { color: var(--warn); font-size: 15px; }
+  .manual-banner p { margin: 4px 0 0; color: #fef3c7; font-size: 13px; }
+
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  .input, .select, textarea {
+    width: 100%;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 8px 10px;
+    font: inherit;
+    outline: none;
+  }
+  .input:focus, .select:focus, textarea:focus { border-color: var(--accent); }
+  textarea { min-height: 180px; resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; }
+  .mono { font-family: var(--mono); }
+  .small { font-size: 12px; }
+  .muted { color: var(--muted); }
+
+  .checks { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 12px; align-items: center; }
+  .checks label { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; }
+
+  .btn {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 7px 13px;
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: background .15s, border-color .15s, opacity .15s;
+  }
+  .btn:hover:not(:disabled) { border-color: rgba(148, 163, 184, 0.45); background: #203052; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.primary { background: #0284c7; border-color: #0ea5e9; color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: #0369a1; }
+  .btn.ok { background: #059669; border-color: #10b981; color: #fff; }
+  .btn.ok:hover:not(:disabled) { background: #047857; }
+  .btn.warn { background: #b45309; border-color: #f59e0b; color: #fff; }
+  .btn.danger { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.4); color: #fecaca; }
+  .btn.sm { padding: 4px 9px; font-size: 12px; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    background: rgba(148, 163, 184, 0.14); color: var(--text);
+  }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); }
+  .pill.accent { background: var(--accent-bg); color: var(--accent); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); }
+  .pill.err { background: var(--err-bg); color: var(--err); }
+
+  .stats { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  tr.active-row { background: rgba(56, 189, 248, 0.08); }
+  .empty { text-align: center; padding: 36px 16px; color: var(--muted); }
+
+  .totp-box { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); }
+  .totp-code { font-weight: 700; letter-spacing: 0.08em; color: var(--accent); font-size: 13.5px; }
+  .totp-sec { font-size: 11px; color: var(--muted); }
+
+  .logs {
+    background: #070b15;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    height: 220px;
+    overflow-y: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .log-line { white-space: pre-wrap; word-break: break-word; }
+  .log-ts { color: #64748b; margin-right: 8px; }
+  .log-info { color: #cbd5e1; }
+  .log-warn { color: #fbbf24; }
+  .log-error { color: #f87171; }
+
+  dialog {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    width: min(760px, 94vw);
+    padding: 0;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  }
+  dialog::backdrop { background: rgba(2, 6, 23, 0.72); }
+  .dlg-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+  .dlg-head h3 { margin: 0; font-size: 16px; }
+  .dlg-body { padding: 16px 18px; }
+  .dlg-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--border); }
+
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 9999;
+    background: #1e293b; border: 1px solid var(--border); color: var(--text);
+    padding: 10px 16px; border-radius: 10px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    max-width: 440px; font-size: 13px;
+  }
+  .toast.ok { border-color: rgba(52, 211, 153, 0.6); }
+  .toast.err { border-color: rgba(248, 113, 113, 0.6); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <h1>gptProvider 远端 OAuth 流水线登录客户端</h1>
+      <p>本地浏览器经专属 SOCKS5 代理完成 ChatGPT 密码 + 谷歌 2FA 登录，捕获 OAuth 回调后自动按邮箱去重同步至远端 gptProvider</p>
+    </div>
+    <div class="actions">
+      <span id="remote-badge" class="pill">未连接远端网关</span>
+      <span id="run-badge" class="pill">空闲</span>
+      <button id="btn-start" class="btn ok">开始流水线</button>
+      <button id="btn-pause" class="btn warn" hidden>暂停队列</button>
+      <button id="btn-skip" class="btn danger" hidden>跳过当前</button>
+    </div>
+  </div>
+
+  <div id="manual-banner" class="manual-banner" hidden>
+    <div>
+      <strong>需要人工在已打开的浏览器窗口中协助</strong>
+      <p id="manual-text"></p>
+    </div>
+    <div class="actions">
+      <button id="btn-manual-skip" class="btn danger sm">跳过当前账号</button>
+    </div>
+  </div>
+
+  <!-- 远端网关与本机运行配置 -->
+  <section class="card">
+    <div class="card-head">
+      <h2>1. 远端 gptProvider 与本机运行配置</h2>
+      <div class="actions">
+        <button id="btn-save-cfg" class="btn sm">保存配置</button>
+        <button id="btn-test-gw" class="btn primary sm">测试连接并同步远端邮箱</button>
+      </div>
+    </div>
+    <div class="grid">
+      <div class="field">
+        <label for="cfg-url">远端 gptProvider 地址（跨电脑访问需在远端设置 ALLOWED_HOSTS）</label>
+        <input id="cfg-url" class="input mono" placeholder="例如 http://192.168.1.50:8787 或 https://gpt.example.com">
+      </div>
+      <div class="field">
+        <label for="cfg-token">远端管理口令（Authorization Bearer）</label>
+        <input id="cfg-token" class="input mono" type="password" autocomplete="off" placeholder="adm-…（留空保持已保存口令）">
+      </div>
+      <div class="field">
+        <label for="cfg-dedupe">同邮箱去重策略</label>
+        <select id="cfg-dedupe" class="select">
+          <option value="update">按邮箱去重：更新已有账号凭据与代理（推荐）</option>
+          <option value="skip">按邮箱去重：已存在则直接跳过</option>
+          <option value="create">不去重：每次始终新建账号</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cfg-proto">代理默认协议（四段式 ip:port:user:pass 时生效）</label>
+        <select id="cfg-proto" class="select">
+          <option value="socks5">SOCKS5（推荐）</option>
+          <option value="socks5h">SOCKS5h</option>
+          <option value="http">HTTP / HTTPS</option>
+          <option value="socks4">SOCKS4</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cfg-browser">本地浏览器路径（留空自动探测 Chrome / Edge）</label>
+        <input id="cfg-browser" class="input mono" list="browser-candidates" placeholder="留空自动探测本机 Chrome / Edge">
+        <datalist id="browser-candidates"></datalist>
+      </div>
+      <div class="field">
+        <label for="cfg-timeout">单账号最长等待时间（秒）</label>
+        <input id="cfg-timeout" class="input" type="number" min="30" max="1800" value="240">
+      </div>
+    </div>
+    <div class="checks">
+      <label><input id="cfg-probe" type="checkbox" checked> 登录前先在本机测试 SOCKS5 代理连通性与出口 IP</label>
+      <label><input id="cfg-backup" type="checkbox"> 远端入库成功后同时导出授权 JSON 备份到本地目录</label>
+      <input id="cfg-backup-dir" class="input mono small" style="max-width:340px" placeholder="本地授权 JSON 备份目录">
+    </div>
+  </section>
+
+  <!-- 任务队列 -->
+  <section class="card">
+    <div class="card-head">
+      <div class="stats">
+        <h2>2. 待登录账号队列</h2>
+        <span id="stat-total" class="pill">总计 0</span>
+        <span id="stat-pending" class="pill accent">待执行 0</span>
+        <span id="stat-ok" class="pill ok">成功 0</span>
+        <span id="stat-skip" class="pill warn">去重跳过 0</span>
+        <span id="stat-fail" class="pill err">失败 0</span>
+      </div>
+      <div class="actions">
+        <button id="btn-open-import" class="btn primary sm">批量导入账号列表</button>
+        <button id="btn-push-bundles" class="btn sm" title="把已有的账号 JSON / auth.json 直接批量推送至远端 gptProvider 并按邮箱去重">批量推送已有授权 JSON</button>
+        <button id="btn-retry-failed" class="btn sm">重试失败</button>
+        <button id="btn-clear-done" class="btn sm">清理已完成</button>
+      </div>
+    </div>
+    <input id="bundle-file-input" type="file" accept=".json,application/json" multiple hidden>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>账号邮箱 / 备注</th>
+            <th>远端去重预检</th>
+            <th>谷歌 2FA（实时）</th>
+            <th>SOCKS5 代理 / 出口 IP</th>
+            <th>当前状态与结果</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="task-tbody">
+          <tr><td colspan="6" class="empty">队列为空，请点击右上角「批量导入账号列表」添加 GPT 账号、密码、谷歌 2FA 和 SOCKS5 代理。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 实时日志 -->
+  <section class="card">
+    <div class="card-head">
+      <h2>3. 实时执行日志</h2>
+      <span class="small muted">密码与 2FA 密钥仅保存在本机当前会话内存，日志绝不输出明文</span>
+    </div>
+    <div id="log-box" class="logs"></div>
+  </section>
+</div>
+
+<!-- 批量导入弹窗 -->
+<dialog id="import-dialog">
+  <div class="dlg-head">
+    <h3>批量导入待登录账号</h3>
+    <button class="btn sm" id="dlg-close">关闭</button>
+  </div>
+  <div class="dlg-body">
+    <p class="small muted" style="margin-top:0">
+      支持每行一个账号（自动识别 <code class="mono">----</code>、逗号 CSV、Tab、竖线 <code class="mono">|</code>），也支持直接粘贴 JSON 数组或上传 <code class="mono">.txt / .csv / .json</code> 文件。<br>
+      推荐格式：<code class="mono">邮箱----密码----谷歌2FA密钥(可选)----SOCKS5代理(可选)----备注(可选)</code><br>
+      代理支持：<code class="mono">ip:port:user:pass</code> 或 <code class="mono">socks5://user:pass@ip:port</code>；2FA 支持 Base32 密钥或 <code class="mono">otpauth://totp/...</code>。
+    </p>
+    <div class="actions" style="margin-bottom:10px">
+      <button id="btn-upload-txt" class="btn sm">从本地文件读取 (.txt / .csv / .json)</button>
+      <input id="account-file-input" type="file" accept=".txt,.csv,.tsv,.json,text/plain" hidden>
+    </div>
+    <textarea id="import-text" placeholder="示例：
+alice@example.com----MyPass123----JBSWY3DPEHPK3PXP----1.2.3.4:1080:user1:pass1----美区01
+bob@example.com----MyPass456----socks5://user2:pass2@5.6.7.8:1080"></textarea>
+    <div id="import-errors" class="small" style="color:var(--err);margin-top:8px" hidden></div>
+  </div>
+  <div class="dlg-foot">
+    <button class="btn" id="dlg-cancel">取消</button>
+    <button class="btn primary" id="dlg-submit">解析并加入队列</button>
+  </div>
+</dialog>
+
+<div id="toast" class="toast" hidden></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+let configDirty = false;
+let toastTimer = null;
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function showToast(msg, kind = 'ok') {
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = `toast ${kind}`;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
+}
+
+async function api(method, url, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers['content-type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+function collectConfigForm() {
+  const tokenVal = $('cfg-token').value.trim();
+  const payload = {
+    baseUrl: $('cfg-url').value.trim(),
+    onDuplicate: $('cfg-dedupe').value,
+    proxyProtocol: $('cfg-proto').value,
+    browserPath: $('cfg-browser').value.trim(),
+    loginTimeoutSec: Number($('cfg-timeout').value) || 240,
+    probeProxyBeforeLogin: $('cfg-probe').checked,
+    saveLocalBackup: $('cfg-backup').checked,
+    backupDir: $('cfg-backup-dir').value.trim(),
+  };
+  if (tokenVal) payload.adminToken = tokenVal;
+  return payload;
+}
+
+function fillConfigForm(cfg, browsers) {
+  if (!cfg || configDirty) return;
+  $('cfg-url').value = cfg.baseUrl || '';
+  $('cfg-token').value = '';
+  $('cfg-token').placeholder = cfg.hasAdminToken
+    ? `已保存口令（${cfg.adminTokenMasked}），留空保持不变`
+    : 'adm-…';
+  $('cfg-dedupe').value = cfg.onDuplicate || 'update';
+  $('cfg-proto').value = cfg.proxyProtocol || 'socks5';
+  $('cfg-browser').value = cfg.browserPath || '';
+  $('cfg-timeout').value = cfg.loginTimeoutSec || 240;
+  $('cfg-probe').checked = cfg.probeProxyBeforeLogin !== false;
+  $('cfg-backup').checked = Boolean(cfg.saveLocalBackup);
+  $('cfg-backup-dir').value = cfg.backupDir || '';
+  $('browser-candidates').innerHTML = (browsers || []).map((p) => `<option value="${esc(p)}"></option>`).join('');
+}
+
+function statusPill(task) {
+  const map = {
+    pending: ['待执行', ''],
+    checking_proxy: ['测代理中', 'accent'],
+    starting_oauth: ['申请 OAuth', 'accent'],
+    logging_in: ['自动登录中', 'accent'],
+    manual_required: ['等待人工验证', 'warn'],
+    submitting_callback: ['提交远端入库', 'accent'],
+    success: [task.action === 'updated' ? '已去重更新' : '导入成功', 'ok'],
+    skipped: ['去重跳过', 'warn'],
+    failed: ['失败', 'err'],
+    cancelled: ['已跳过', 'warn'],
+  };
+  const [label, cls] = map[task.status] || [task.status, ''];
+  return `<span class="pill ${cls}">${esc(label)}</span>`;
+}
+
+function remoteMatchBadge(task) {
+  if (!state?.remoteInfo?.connected) return '<span class="muted small">未同步</span>';
+  if (!task.remoteMatch) return '<span class="pill ok">新邮箱</span>';
+  const st = task.remoteMatch.status === 'ready' ? '已就绪' : task.remoteMatch.status;
+  return `<span class="pill warn" title="远端账号 ID: ${esc(task.remoteMatch.id)}">远端已存在 · ${esc(st)}</span>`;
+}
+
+function renderLogs(logs) {
+  const box = $('log-box');
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.innerHTML = (logs || []).map((l) => {
+    const time = l.ts ? l.ts.slice(11, 19) : '';
+    return `<div class="log-line log-${esc(l.level || 'info')}"><span class="log-ts">[${esc(time)}]</span>${esc(l.message)}</div>`;
+  }).join('');
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function render(s) {
+  state = s;
+  fillConfigForm(s.config, s.detectedBrowsers);
+
+  const remoteBadge = $('remote-badge');
+  if (s.remoteInfo?.connected) {
+    remoteBadge.className = 'pill ok';
+    remoteBadge.textContent = `远端已连接 v${s.remoteInfo.appVersion || '?'} · ${s.remoteInfo.totalAccounts} 账号`;
+  } else {
+    remoteBadge.className = 'pill';
+    remoteBadge.textContent = '未连接远端网关';
+  }
+
+  const runBadge = $('run-badge');
+  if (s.manualPrompt) {
+    runBadge.className = 'pill warn';
+    runBadge.textContent = '等待人工验证';
+  } else if (s.running) {
+    runBadge.className = 'pill accent';
+    runBadge.textContent = s.paused ? '当前完成后暂停' : '流水线运行中';
+  } else {
+    runBadge.className = 'pill';
+    runBadge.textContent = '空闲';
+  }
+
+  $('btn-start').hidden = s.running && !s.paused;
+  $('btn-start').textContent = s.running && s.paused ? '恢复队列' : '开始流水线';
+  $('btn-pause').hidden = !s.running || s.paused;
+  $('btn-skip').hidden = !s.currentTaskId;
+
+  const manualBanner = $('manual-banner');
+  if (s.manualPrompt) {
+    manualBanner.hidden = false;
+    $('manual-text').textContent = `[${s.manualPrompt.email}] ${s.manualPrompt.reason}`;
+  } else {
+    manualBanner.hidden = true;
+  }
+
+  const sum = s.summary || {};
+  $('stat-total').textContent = `总计 ${sum.total || 0}`;
+  $('stat-pending').textContent = `待执行 ${sum.pending || 0}`;
+  $('stat-ok').textContent = `成功 ${sum.success || 0}`;
+  $('stat-skip').textContent = `去重跳过 ${sum.skipped || 0}`;
+  $('stat-fail').textContent = `失败 ${sum.failed || 0}`;
+
+  const tbody = $('task-tbody');
+  if (!s.tasks || !s.tasks.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty">队列为空，请点击右上角「批量导入账号列表」添加 GPT 账号、密码、谷歌 2FA 和 SOCKS5 代理。</td></tr>';
+  } else {
+    tbody.innerHTML = s.tasks.map((t) => {
+      const isActive = t.id === s.currentTaskId;
+      const totpHtml = t.totpPreview
+        ? `<span class="totp-box"><span class="totp-code">${esc(t.totpPreview.code)}</span><span class="totp-sec">${esc(t.totpPreview.remainingSeconds)}s</span></span>`
+        : '<span class="muted small">未配置</span>';
+      const proxyHtml = t.hasProxy
+        ? `<div class="mono small">${esc(t.proxyMasked)}</div>${t.exitIp ? `<div class="small muted">出口 ${esc(t.exitIp)}${t.exitLoc ? ` (${esc(t.exitLoc)})` : ''}</div>` : ''}`
+        : '<span class="muted small">本机直连</span>';
+      const detailParts = [];
+      if (t.stepMessage) detailParts.push(esc(t.stepMessage));
+      if (t.planType) detailParts.push(`套餐：${esc(t.planType)}`);
+      if (t.error) detailParts.push(`<span style="color:var(--err)">${esc(t.error)}</span>`);
+      if (t.backupPath) detailParts.push(`<span class="muted">备份：${esc(t.backupPath)}</span>`);
+
+      return `<tr class="${isActive ? 'active-row' : ''}">
+        <td>
+          <div class="mono" style="font-weight:600">${esc(t.email)}</div>
+          <div class="small muted">${esc(t.label !== t.email ? t.label : '')}</div>
+        </td>
+        <td>${remoteMatchBadge(t)}</td>
+        <td>${totpHtml}</td>
+        <td>${proxyHtml}</td>
+        <td>
+          <div>${statusPill(t)}</div>
+          <div class="small muted" style="margin-top:4px;max-width:360px">${detailParts.join(' · ')}</div>
+        </td>
+        <td style="white-space:nowrap">
+          <button class="btn sm" data-run="${esc(t.id)}" ${s.running ? 'disabled' : ''}>单独运行</button>
+          <button class="btn sm danger" data-del="${esc(t.id)}" ${isActive ? 'disabled' : ''}>删除</button>
+        </td>
+      </tr>`;
+    }).join('');
+  }
+
+  renderLogs(s.logs);
+}
+
+for (const id of ['cfg-url', 'cfg-token', 'cfg-dedupe', 'cfg-proto', 'cfg-browser', 'cfg-timeout', 'cfg-probe', 'cfg-backup', 'cfg-backup-dir']) {
+  $(id).addEventListener('input', () => { configDirty = true; });
+  $(id).addEventListener('change', () => { configDirty = true; });
+}
+
+$('btn-save-cfg').onclick = async () => {
+  try {
+    await api('PUT', '/api/config', collectConfigForm());
+    configDirty = false;
+    showToast('配置已保存');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+};
+
+$('btn-test-gw').onclick = async () => {
+  const btn = $('btn-test-gw');
+  btn.disabled = true;
+  try {
+    const res = await api('POST', '/api/gateway/test', collectConfigForm());
+    configDirty = false;
+    showToast(`远端连接成功（v${res.remoteInfo.appVersion || '?'}，同步 ${res.remoteInfo.totalAccounts} 个账号）`);
+  } catch (err) {
+    showToast(err.message, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('btn-start').onclick = async () => {
+  try {
+    if (configDirty) {
+      await api('PUT', '/api/config', collectConfigForm());
+      configDirty = false;
+    }
+    await api('POST', '/api/pipeline/start');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+};
+
+$('btn-pause').onclick = async () => {
+  try { await api('POST', '/api/pipeline/pause'); } catch (err) { showToast(err.message, 'err'); }
+};
+
+$('btn-skip').onclick = $('btn-manual-skip').onclick = async () => {
+  try { await api('POST', '/api/pipeline/skip', { reason: '用户手动跳过' }); } catch (err) { showToast(err.message, 'err'); }
+};
+
+$('btn-retry-failed').onclick = async () => {
+  try {
+    const r = await api('POST', '/api/tasks/retry-failed');
+    showToast(r.reset ? `已重置 ${r.reset} 条任务` : '没有可重试的失败任务');
+  } catch (err) { showToast(err.message, 'err'); }
+};
+
+$('btn-clear-done').onclick = async () => {
+  try {
+    await api('POST', '/api/tasks/clear-completed');
+    showToast('已清理完成/跳过任务');
+  } catch (err) { showToast(err.message, 'err'); }
+};
+
+$('task-tbody').addEventListener('click', async (e) => {
+  const runBtn = e.target.closest('[data-run]');
+  if (runBtn) {
+    try {
+      if (configDirty) {
+        await api('PUT', '/api/config', collectConfigForm());
+        configDirty = false;
+      }
+      await api('POST', `/api/tasks/${encodeURIComponent(runBtn.dataset.run)}/run`);
+    } catch (err) { showToast(err.message, 'err'); }
+    return;
+  }
+  const delBtn = e.target.closest('[data-del]');
+  if (delBtn) {
+    try {
+      await api('DELETE', `/api/tasks/${encodeURIComponent(delBtn.dataset.del)}`);
+    } catch (err) { showToast(err.message, 'err'); }
+  }
+});
+
+// 批量导入账号列表弹窗
+const dlg = $('import-dialog');
+$('btn-open-import').onclick = () => {
+  $('import-errors').hidden = true;
+  dlg.showModal();
+};
+$('dlg-close').onclick = $('dlg-cancel').onclick = () => dlg.close();
+$('btn-upload-txt').onclick = () => $('account-file-input').click();
+$('account-file-input').onchange = async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  $('import-text').value = await file.text();
+  e.target.value = '';
+};
+$('dlg-submit').onclick = async () => {
+  const text = $('import-text').value.trim();
+  if (!text) return showToast('请先粘贴或上传账号列表', 'err');
+  try {
+    const res = await api('POST', '/api/tasks/import', { text });
+    if (res.errors?.length) {
+      $('import-errors').hidden = false;
+      $('import-errors').textContent = res.errors.slice(0, 8).join('；');
+    } else {
+      $('import-errors').hidden = true;
+      $('import-text').value = '';
+      dlg.close();
+    }
+    showToast(`已导入 ${res.added} 条${res.updatedInQueue ? `，覆盖队列重复 ${res.updatedInQueue} 条` : ''}${res.errors?.length ? `，忽略错误 ${res.errors.length} 条` : ''}`, res.errors?.length ? 'err' : 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+};
+
+// 直接批量推送已有授权 JSON 到远端 gptProvider
+$('btn-push-bundles').onclick = () => $('bundle-file-input').click();
+$('bundle-file-input').onchange = async (e) => {
+  const files = [...(e.target.files || [])];
+  e.target.value = '';
+  if (!files.length) return;
+  try {
+    if (configDirty) {
+      await api('PUT', '/api/config', collectConfigForm());
+      configDirty = false;
+    }
+    const items = [];
+    for (const f of files) {
+      const parsed = JSON.parse(await f.text());
+      if (Array.isArray(parsed)) items.push(...parsed);
+      else items.push(parsed);
+    }
+    const res = await api('POST', '/api/bundles/import', { items });
+    const s = res.summary || {};
+    showToast(`远端批量导入完成：新增 ${s.created || 0} · 更新 ${s.updated || 0} · 跳过 ${s.skipped || 0} · 失败 ${s.failed || 0}`, s.failed ? 'err' : 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+};
+
+// SSE 实时同步 + 周期刷新 TOTP 倒计时
+function connectSse() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('state', (ev) => {
+    try { render(JSON.parse(ev.data)); } catch {}
+  });
+  es.addEventListener('log', (ev) => {
+    try {
+      const entry = JSON.parse(ev.data);
+      if (state) {
+        state.logs = [...(state.logs || []).slice(-119), entry];
+        renderLogs(state.logs);
+      }
+    } catch {}
+  });
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectSse, 2000);
+  };
+}
+
+setInterval(() => {
+  if (state?.tasks?.some((t) => t.hasTotp)) {
+    fetch('/api/state').then((r) => r.json()).then((s) => render(s)).catch(() => {});
+  }
+}, 5000);
+
+connectSse();
+</script>
+</body>
+</html>

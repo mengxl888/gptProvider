@@ -145,17 +145,79 @@ export async function handleAdmin(req, res, url, body, ctx) {
     if (method === 'POST' && id === 'proxy-test' && !action) {
       return ok({ check: await accounts.testProxy(null, { proxy: body?.proxy, defaultProtocol: body?.proxyProtocol || 'socks5' }) });
     }
-    // POST /admin/api/accounts/import  导入一个账号 JSON（包含 Codex 官方登录凭据）
-    if (method === 'POST' && id === 'import') {
+    // POST /admin/api/accounts/import  导入一个账号 JSON（支持可选 ?onDuplicate=update|skip|create 或 body.onDuplicate 按邮箱去重）
+    if (method === 'POST' && id === 'import' && !action) {
+      const hasEnhancedOpts = url.searchParams.has('onDuplicate')
+        || url.searchParams.has('allowRawAuth')
+        || (body && typeof body === 'object' && !Array.isArray(body) && ('onDuplicate' in body || 'allowRawAuth' in body || 'bundle' in body));
+      if (hasEnhancedOpts && typeof accounts.importAccountWithResult === 'function') {
+        const payload = body && typeof body === 'object' && !Array.isArray(body) && 'bundle' in body
+          ? body.bundle
+          : body;
+        const onDuplicate = url.searchParams.get('onDuplicate') ?? body?.onDuplicate ?? 'update';
+        const allowRawAuth = url.searchParams.has('allowRawAuth')
+          ? url.searchParams.get('allowRawAuth') !== 'false'
+          : (body?.allowRawAuth !== false);
+        const defaultProxyProtocol = url.searchParams.get('proxyProtocol') ?? body?.proxyProtocol ?? 'socks5';
+        const result = await accounts.importAccountWithResult(payload, { onDuplicate, allowRawAuth, defaultProxyProtocol });
+        if (result.proxyChanged && result.account?.id) ctx.accountResponses?.resetAccountTransport?.(result.account.id);
+        return ok({
+          account: publicAccount(result.account.id) || result.account,
+          action: result.action,
+          deduplicated: result.deduplicated,
+        });
+      }
       const imported = await accounts.importAccount(body);
       return ok({ account: publicAccount(imported.id) || imported });
+    }
+    // POST /admin/api/accounts/import-batch  批量导入多个账号 JSON（支持原生 auth.json，默认按邮箱去重更新）
+    if (method === 'POST' && id === 'import-batch' && !action) {
+      const items = Array.isArray(body) ? body : body?.items;
+      const onDuplicate = url.searchParams.get('onDuplicate') ?? body?.onDuplicate ?? 'update';
+      const defaultProxyProtocol = url.searchParams.get('proxyProtocol') ?? body?.proxyProtocol ?? 'socks5';
+      const batch = await accounts.importAccountsBatch(items, { onDuplicate, defaultProxyProtocol });
+      for (const accountId of batch.proxyChangedIds || []) {
+        ctx.accountResponses?.resetAccountTransport?.(accountId);
+      }
+      return ok({ ok: true, summary: batch.summary, results: batch.results });
+    }
+    // POST /admin/api/accounts/pipeline/start  {email?, label?, proxy?, proxyProtocol?, onDuplicate?}  远端 OAuth 流水线启动
+    if (method === 'POST' && id === 'pipeline' && action === 'start') {
+      const started = await accounts.startPipelineLogin({
+        email: body?.email,
+        label: body?.label,
+        proxy: body?.proxy,
+        proxyProtocol: body?.proxyProtocol || 'socks5',
+        onDuplicate: body?.onDuplicate ?? 'update',
+      });
+      if (started.proxyChanged && started.account?.id) ctx.accountResponses?.resetAccountTransport?.(started.account.id);
+      return ok({
+        ok: true,
+        action: started.action,
+        targetAction: started.targetAction,
+        deduplicated: started.deduplicated,
+        isNew: started.isNew,
+        account: publicAccount(started.account?.id) || started.account,
+        login: started.login,
+      });
     }
     if (!id) throw httpError(404, '未知接口');
 
     if (method === 'POST' && action === 'login') return ok({ login: await accounts.startLogin(id, body.method) });
     if (method === 'POST' && action === 'login-callback') {
-      const done = await accounts.completeBrowserLogin(id, body?.callbackUrl);
-      return ok({ ...done, account: publicAccount(id) || done.account });
+      const opts = body?.dedupeByEmail
+        ? { dedupeByEmail: true, onDuplicate: body?.onDuplicate ?? 'update' }
+        : undefined;
+      const done = opts
+        ? await accounts.completeBrowserLogin(id, body?.callbackUrl, opts)
+        : await accounts.completeBrowserLogin(id, body?.callbackUrl);
+      if (done.proxyChanged && done.account?.id) ctx.accountResponses?.resetAccountTransport?.(done.account.id);
+      const targetId = done.account?.id || id;
+      const { proxyChanged: _ignored, ...rest } = done;
+      return ok({ ...rest, account: publicAccount(targetId) || done.account });
+    }
+    if (method === 'POST' && action === 'pipeline-abort') {
+      return ok(await accounts.abortPipelineLogin(id, { cleanupIfNew: Boolean(body?.cleanupIfNew) }));
     }
     if (method === 'POST' && action === 'cancel-login') {
       await accounts.cancelLogin(id);

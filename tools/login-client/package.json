@@ -1,0 +1,13 @@
+{
+  "name": "gptprovider-login-client",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone remote OAuth pipeline login client for gptProvider (zero external dependencies)",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node index.js"
+  }
+}

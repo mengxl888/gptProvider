@@ -644,11 +644,11 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
         <div><h1>账号</h1><p>点击任意账号即可配置专属代理 IP（一账号一 IP，支持 SOCKS5 / HTTP / HTTPS）。大规模账号池建议开启「精简模式」与「按 Key 分配」</p></div>
         <div class="actions">
           <div class="window-filter"><div class="segmented window-switch"></div><div class="window-caption"></div></div>
-          <button class="btn" data-action="import-account" title="导入包含登录凭据的账号 JSON"><svg class="i" data-icon="upload"></svg>导入 JSON</button>
+          <button class="btn" data-action="import-account" title="批量导入账号 JSON 或原生 Codex auth.json（自动按邮箱去重更新）"><svg class="i" data-icon="upload"></svg>导入 JSON</button>
           <button class="btn primary" data-action="add-account"><svg class="i" data-icon="plus"></svg>添加账号</button>
         </div>
       </div>
-      <input id="account-import-file" type="file" accept=".json,application/json" hidden>
+      <input id="account-import-file" type="file" accept=".json,application/json" multiple hidden>
       <div class="card acc-policy-card" id="acc-policy-card">
         <div class="acc-policy-bar" id="acc-policy-bar" role="button" tabindex="0" aria-expanded="false" aria-controls="acc-policy-body">
           <div class="acc-policy-left">
@@ -2883,14 +2883,35 @@ document.addEventListener('click', (e) => {
   if (e.target.closest('[data-action="import-account"]')) $('account-import-file').click();
 });
 $('account-import-file').addEventListener('change', run(async (e) => {
-  const input = e.currentTarget, file = input.files?.[0];
-  if (!file) return;
+  const input = e.currentTarget, files = [...(input.files || [])];
+  if (!files.length) return;
   try {
-    let bundle;
-    try { bundle = JSON.parse(await file.text()); } catch { throw new Error('账号 JSON 解析失败'); }
-    if (!confirm('导入文件包含账号登录凭据，将写入当前网关并创建一个新账号。确定继续吗？')) return;
-    const result = await api('POST', '/accounts/import', bundle);
-    toast(`账号已导入：${result.account.email || result.account.label}`);
+    const items = [];
+    for (const file of files) {
+      let parsed;
+      try { parsed = JSON.parse(await file.text()); } catch { throw new Error(`账号 JSON 解析失败：${file.name}`); }
+      if (Array.isArray(parsed)) items.push(...parsed);
+      else items.push(parsed);
+    }
+    if (!items.length) throw new Error('所选 JSON 文件不包含可导入的账号数据');
+    const prompt = items.length === 1
+      ? '导入文件包含账号登录凭据，将写入当前网关（同邮箱账号会自动更新凭据）。确定继续吗？'
+      : `即将导入 ${items.length} 个账号凭据（同邮箱账号会自动去重并更新凭据）。确定继续吗？`;
+    if (!confirm(prompt)) return;
+    if (items.length === 1) {
+      const result = await api('POST', '/accounts/import?onDuplicate=update&allowRawAuth=true', items[0]);
+      const tag = result.action === 'updated' ? '已更新' : result.action === 'skipped' ? '已跳过（重复）' : '已导入';
+      toast(`账号${tag}：${result.account.email || result.account.label}`);
+    } else {
+      const result = await api('POST', '/accounts/import-batch', { items, onDuplicate: 'update' });
+      const s = result.summary || {};
+      const parts = [];
+      if (s.created) parts.push(`新增 ${s.created}`);
+      if (s.updated) parts.push(`更新 ${s.updated}`);
+      if (s.skipped) parts.push(`跳过 ${s.skipped}`);
+      if (s.failed) parts.push(`失败 ${s.failed}`);
+      toast(`批量导入完成：${parts.join(' · ') || '无变更'}`, s.failed ? 'error' : 'ok');
+    }
     await refreshState();
   } finally {
     input.value = '';

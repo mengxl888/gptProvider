@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { parseExpectedOAuthCallback, startLocalCallbackServer } from '../tools/login-client/callbackServer.js';
+import { createClientServer } from '../tools/login-client/index.js';
+import { parseAccountsInput } from '../tools/login-client/parser.js';
+import { LoginPipelineManager } from '../tools/login-client/pipeline.js';
+import { maskProxyUrl, normalizeProxyUrl, startLocalProxyBridge } from '../tools/login-client/proxyBridge.js';
+import { generateTotp, parseTotpInput, validateTotpSecret } from '../tools/login-client/totp.js';
+
+test('RFC 6238 TOTP generator matches standard test vectors and otpauth URI parsing', () => {
+  // RFC 6238 SHA-1 secret = "12345678901234567890" -> Base32: GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
+  const secret = 'GEZD GNBV-GY3T QOJQ GEZD GNBV GY3T QOJQ';
+  assert.equal(generateTotp(secret, { nowMs: 59 * 1000 }).code, '287082');
+  assert.equal(generateTotp(secret, { nowMs: 1111111109 * 1000 }).code, '081804');
+  assert.equal(generateTotp(secret, { nowMs: 1234567890 * 1000 }).code, '005924');
+
+  const uri = 'otpauth://totp/OpenAI:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30&algorithm=SHA1';
+  const parsed = parseTotpInput(uri);
+  assert.equal(parsed.digits, 8);
+  assert.equal(parsed.period, 30);
+  assert.equal(generateTotp(uri, { nowMs: 59 * 1000 }).code, '94287082');
+
+  assert.equal(validateTotpSecret('invalid-char-1890!').ok, false);
+  assert.equal(validateTotpSecret('JBSWY3DPEHPK3PXP').ok, true);
+});
+
+test('parseAccountsInput parses ----, CSV with header, JSON, smart proxy fallback, and dedupes emails', () => {
+  const text = [
+    '# 注释行会被跳过',
+    'alice@example.com----Pass123----JBSWY3DPEHPK3PXP----1.2.3.4:1080:u1:p1----美区01',
+    // 跳过 2FA 直接在第 3 列写 SOCKS5 代理，自动识别为 proxy
+    'bob@example.com----Pass456----5.6.7.8:1080:u2:p2',
+    // 批次内同邮箱去重（保留后一条）
+    'ALICE@example.com----PassNew----JBSWY3DPEHPK3PXP----socks5://u3:p3@9.9.9.9:1080----美区01更新',
+    'bad-line-without-at----pass',
+  ].join('\n');
+
+  const res = parseAccountsInput(text);
+  assert.equal(res.duplicatesInBatch, 1);
+  assert.equal(res.errors.length, 1);
+  assert.equal(res.items.length, 2);
+
+  const alice = res.items.find((x) => x.normalizedEmail === 'alice@example.com');
+  assert.equal(alice.password, 'PassNew');
+  assert.equal(alice.proxy, 'socks5://u3:p3@9.9.9.9:1080');
+  assert.equal(alice.label, '美区01更新');
+
+  const bob = res.items.find((x) => x.normalizedEmail === 'bob@example.com');
+  assert.equal(bob.totp, '');
+  assert.equal(bob.proxy, 'socks5://u2:p2@5.6.7.8:1080');
+
+  const csv = [
+    'email,password,2fa,proxy,label',
+    'carol@example.com,Secret9,JBSWY3DPEHPK3PXP,socks5://u:p@10.0.0.1:1080,节点C',
+  ].join('\n');
+  const csvRes = parseAccountsInput(csv);
+  assert.equal(csvRes.errors.length, 0);
+  assert.equal(csvRes.items.length, 1);
+  assert.equal(csvRes.items[0].email, 'carol@example.com');
+  assert.equal(csvRes.items[0].totp, 'JBSWY3DPEHPK3PXP');
+
+  const jsonRes = parseAccountsInput(JSON.stringify([
+    { email: 'dave@example.com', pass: 'P@ss', '2fa': 'JBSWY3DPEHPK3PXP', socks5: '10.0.0.2:1080:du:dp' },
+  ]));
+  assert.equal(jsonRes.errors.length, 0);
+  assert.equal(jsonRes.items[0].proxy, 'socks5://du:dp@10.0.0.2:1080');
+  assert.equal(maskProxyUrl(jsonRes.items[0].proxy), 'socks5://du:***@10.0.0.2:1080');
+});
+
+test('local callback server rejects wrong state and captures matching OAuth callback URL', async (t) => {
+  const freePort = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+
+  const authUrl = `https://auth.openai.com/oauth/authorize?redirect_uri=${encodeURIComponent(`http://localhost:${freePort}/auth/callback`)}&state=state_ok_42`;
+  const expected = parseExpectedOAuthCallback(authUrl);
+  assert.deepEqual(expected, { port: freePort, pathname: '/auth/callback', state: 'state_ok_42' });
+
+  const srv = await startLocalCallbackServer({
+    port: expected.port,
+    pathname: expected.pathname,
+    expectedState: expected.state,
+  });
+  t.after(() => srv.close());
+
+  const waitPromise = srv.waitForCallback();
+  const badRes = await fetch(`http://127.0.0.1:${freePort}/auth/callback?code=abc&state=wrong`);
+  assert.equal(badRes.status, 400);
+
+  const okRes = await fetch(`http://127.0.0.1:${freePort}/auth/callback?code=oauth_code_99&state=state_ok_42`);
+  assert.equal(okRes.status, 200);
+  const captured = await waitPromise;
+  assert.equal(captured.hasError, false);
+  assert.equal(captured.code, 'oauth_code_99');
+  assert.equal(captured.callbackUrl, `http://localhost:${freePort}/auth/callback?code=oauth_code_99&state=state_ok_42`);
+});
+
+test('local HTTP CONNECT proxy bridge tunnels traffic through an authenticated SOCKS5 proxy', async (t) => {
+  // 1. 模拟目标 TCP/HTTP 服务
+  const targetServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end(`hello-via-socks5:${req.url}`);
+  });
+  await new Promise((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => targetServer.close(resolve)));
+  const targetPort = targetServer.address().port;
+
+  // 2. 模拟带用户名密码认证的 SOCKS5 服务器
+  let authedUser = null;
+  let authedPass = null;
+  const socksServer = net.createServer((sock) => {
+    let stage = 'greet';
+    let buf = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 'greet') {
+        if (buf.length < 2) return;
+        const nMethods = buf[1];
+        if (buf.length < 2 + nMethods) return;
+        buf = buf.subarray(2 + nMethods);
+        stage = 'auth';
+        sock.write(Buffer.from([0x05, 0x02])); // 要求用户名/密码认证
+      }
+      if (stage === 'auth') {
+        if (buf.length < 2) return;
+        const uLen = buf[1];
+        if (buf.length < 2 + uLen + 1) return;
+        const pLen = buf[2 + uLen];
+        if (buf.length < 3 + uLen + pLen) return;
+        authedUser = buf.subarray(2, 2 + uLen).toString('utf8');
+        authedPass = buf.subarray(3 + uLen, 3 + uLen + pLen).toString('utf8');
+        buf = buf.subarray(3 + uLen + pLen);
+        stage = 'connect';
+        sock.write(Buffer.from([0x01, authedUser === 's5u' && authedPass === 's5p' ? 0x00 : 0x01]));
+      }
+      if (stage === 'connect') {
+        if (buf.length < 4) return;
+        const atyp = buf[3];
+        let destHost = '';
+        let offset = 4;
+        if (atyp === 0x01) {
+          if (buf.length < 10) return;
+          destHost = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+          offset = 8;
+        } else if (atyp === 0x03) {
+          if (buf.length < 5) return;
+          const len = buf[4];
+          if (buf.length < 5 + len + 2) return;
+          destHost = buf.subarray(5, 5 + len).toString('utf8');
+          offset = 5 + len;
+        } else {
+          sock.destroy();
+          return;
+        }
+        const destPort = buf.readUInt16BE(offset);
+        const rest = buf.subarray(offset + 2);
+        buf = Buffer.alloc(0);
+        stage = 'piped';
+
+        const upstream = net.connect({ host: destHost === 'localhost' ? '127.0.0.1' : destHost, port: destPort }, () => {
+          sock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          if (rest.length) upstream.write(rest);
+          sock.pipe(upstream);
+          upstream.pipe(sock);
+        });
+        upstream.on('error', () => sock.destroy());
+      }
+    });
+  });
+  await new Promise((resolve) => socksServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => socksServer.close(resolve)));
+  const socksPort = socksServer.address().port;
+
+  // 3. 启动本地 HTTP CONNECT 代理桥并经由它向 targetServer 发起 CONNECT + HTTP 请求
+  const proxyUrl = normalizeProxyUrl(`127.0.0.1:${socksPort}:s5u:s5p`);
+  const bridge = await startLocalProxyBridge(proxyUrl);
+  t.after(() => bridge.close());
+
+  const responseText = await new Promise((resolve, reject) => {
+    const client = net.connect(bridge.port, '127.0.0.1', () => {
+      client.write(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`);
+    });
+    let raw = '';
+    let established = false;
+    client.on('data', (chunk) => {
+      raw += chunk.toString('utf8');
+      if (!established && raw.includes('\r\n\r\n')) {
+        established = true;
+        assert.match(raw, /^HTTP\/1\.1 200 Connection Established/);
+        raw = '';
+        client.write(`GET /ping HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nConnection: close\r\n\r\n`);
+      }
+    });
+    client.on('end', () => resolve(raw));
+    client.on('error', reject);
+  });
+
+  assert.equal(authedUser, 's5u');
+  assert.equal(authedPass, 's5p');
+  assert.match(responseText, /hello-via-socks5:\/ping/);
+});
+
+test('login client UI inline JS compiles cleanly and server protects loopback host & masks secrets', async (t) => {
+  const html = fs.readFileSync(path.resolve('tools/login-client/ui.html'), 'utf8');
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
+  assert.ok(scriptMatch, 'ui.html should contain an inline <script> block');
+  assert.doesNotThrow(() => new Function(scriptMatch[1]));
+
+  // 模拟远端 gptProvider 服务
+  const fakeGateway = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, 'Bearer adm-remote-secret');
+    if (req.url === '/admin/api/state') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        app: { version: '1.7.12' },
+        codex: { version: '0.178.0' },
+        accounts: [{ id: 'acc001', email: 'existing@example.test', status: 'ready', label: '老号', planType: 'plus' }],
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => fakeGateway.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => fakeGateway.close(resolve)));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-test-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const pipeline = new LoginPipelineManager({ configFile: path.join(tmpDir, 'cfg.json') });
+  const { server } = createClientServer({ pipeline });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // 校验非回环 Host 头被 403 拒绝（防 DNS Rebinding）
+  const evilStatus = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: server.address().port, path: '/api/state', headers: { Host: 'evil.example:8790' } }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(evilStatus, 403);
+
+  // 测试连接远端 gptProvider 并同步远端邮箱
+  const testRes = await fetch(`${baseUrl}/api/gateway/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      baseUrl: `http://127.0.0.1:${fakeGateway.address().port}`,
+      adminToken: 'adm-remote-secret',
+    }),
+  });
+  assert.equal(testRes.status, 200);
+  const testJson = await testRes.json();
+  assert.equal(testJson.remoteInfo.totalAccounts, 1);
+
+  // 导入待登录任务，校验 /api/state 不泄露明文密码或明文 2FA 密钥，但显示实时 6 位验证码与远端去重预检
+  const impRes = await fetch(`${baseUrl}/api/tasks/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: 'existing@example.test----SuperSecretPass999----JBSWY3DPEHPK3PXP----1.2.3.4:1080:u:p',
+    }),
+  });
+  assert.equal(impRes.status, 200);
+  const stateRes = await fetch(`${baseUrl}/api/state`);
+  const stateText = await stateRes.text();
+  assert.equal(stateText.includes('SuperSecretPass999'), false);
+  assert.equal(stateText.includes('JBSWY3DPEHPK3PXP'), false);
+  const state = JSON.parse(stateText);
+  assert.equal(state.tasks.length, 1);
+  assert.equal(state.tasks[0].remoteMatch.id, 'acc001');
+  assert.match(state.tasks[0].totpPreview.code, /^\d{6}$/);
+});

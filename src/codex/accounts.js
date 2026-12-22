@@ -57,6 +57,8 @@ const LIMIT_REFRESH_MS = 60_000;
 const MODEL_CATALOG_VERSION = 2;
 export const ACCOUNT_EXPORT_FORMAT = 'gptprovider-codex-account';
 export const ACCOUNT_EXPORT_VERSION = 1;
+export const DUPLICATE_EMAIL_MODES = ['update', 'skip', 'create'];
+export const MAX_IMPORT_BATCH_SIZE = 200;
 const MAX_ACCOUNT_EXPORT_BYTES = 2 * 1024 * 1024;
 export const SESSION_OWNER_TTL_MS = 30 * 60_000;
 const MAX_SESSION_OWNERS = 2000;
@@ -282,33 +284,242 @@ export class AccountManager {
     };
   }
 
-  // 导入时始终生成新的内部账号 ID，避免覆盖本机已有账号或写入可控路径。
-  async importAccount(bundle) {
-    const parsed = validateAccountExport(bundle);
-    const account = this.createAccount(parsed.account.label, { proxy: parsed.account.proxy });
-    const id = account.id;
+  findAccountByEmail(email, { excludeId = null } = {}) {
+    const normalized = normalizeAccountEmail(email);
+    if (!normalized) return null;
+    const matches = this.store.data.accounts.filter(
+      (a) => a && a.id !== excludeId && normalizeAccountEmail(a.email) === normalized,
+    );
+    if (matches.length === 0) return null;
+    return matches.find((a) => a.status === 'ready') || matches[0];
+  }
+
+  #writeAuthFile(id, auth) {
     const { home, workspace } = this.paths(id);
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(workspace, { recursive: true });
+    const authPath = path.join(home, 'auth.json');
+    const tmpPath = `${authPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(auth, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmpPath, authPath);
+    return authPath;
+  }
+
+  // 仅清理本机临时账号记录与目录，不调用远端 account/logout，避免把已转移到目标账号的 OAuth 令牌注销。
+  #discardLocalAccount(id) {
+    const oldProxy = this.store.getAccount(id)?.proxy || null;
+    this.logins.delete(id);
+    this.loginResults.delete(id);
+    this.clientStarts.delete(id);
+    const client = this.clients.get(id);
+    if (client && !client.exited) client.close();
+    this.clients.delete(id);
+    this.installationIds.delete(id);
+    this.clearCooldown?.(id);
+    this.#clearSessionOwnerForAccount?.(id);
+    this.keyBindings?.clearAccount?.(id);
+    this.store.removeAccount(id);
+    this.#releaseUnusedBridge(oldProxy);
+    const root = this.paths(id).root;
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch {
+      setTimeout(() => { fs.rm(root, { recursive: true, force: true }, () => {}); }, 4000).unref();
+    }
+  }
+
+  async #mergeCredentialsIntoAccount(targetId, {
+    auth = undefined,
+    label = null,
+    proxy = undefined,
+    proxyProtocol = 'socks5',
+    enabled = undefined,
+    weight = undefined,
+  } = {}) {
+    const target = this.store.getAccount(targetId);
+    if (!target) throw httpError(404, '目标账号不存在');
+    const authPath = path.join(this.paths(targetId).home, 'auth.json');
+    const previousAuthRaw = fs.existsSync(authPath) ? fs.readFileSync(authPath, 'utf8') : null;
+    const previousMeta = {
+      label: target.label,
+      enabled: target.enabled,
+      weight: target.weight,
+      proxy: target.proxy || null,
+    };
+
+    let proxyChanged = false;
+    try {
+      if (auth !== undefined) this.#writeAuthFile(targetId, auth);
+      const patch = { id: targetId };
+      let hasPatch = false;
+      if (label && typeof label === 'string' && label.trim()) {
+        patch.label = label.trim().slice(0, 200);
+        hasPatch = true;
+      }
+      if (enabled !== undefined) {
+        patch.enabled = Boolean(enabled);
+        hasPatch = true;
+      }
+      if (weight !== undefined) {
+        patch.weight = weight;
+        hasPatch = true;
+      }
+      if (hasPatch) this.store.upsertAccount(patch);
+      if (proxy !== undefined && proxy !== null) {
+        const updated = this.updateProxy(targetId, proxy, { defaultProtocol: proxyProtocol });
+        proxyChanged = updated.changed;
+      } else {
+        this.restartAccount(targetId);
+      }
+      this.clearCooldown?.(targetId);
+      const refreshed = await this.refreshStatus(targetId);
+      if (refreshed.status !== 'ready') {
+        throw httpError(400, '导入的账号凭据已失效，请重新登录', 'account_credentials_invalid');
+      }
+      this.refreshModels(targetId).catch(() => {});
+      return { account: refreshed, proxyChanged };
+    } catch (err) {
+      if (auth !== undefined) {
+        if (previousAuthRaw !== null) {
+          try {
+            fs.mkdirSync(this.paths(targetId).home, { recursive: true });
+            fs.writeFileSync(authPath, previousAuthRaw, { mode: 0o600 });
+          } catch {}
+        } else {
+          try { fs.rmSync(authPath, { force: true }); } catch {}
+        }
+      }
+      this.store.upsertAccount({ id: targetId, ...previousMeta });
+      this.restartAccount(targetId);
+      throw err;
+    }
+  }
+
+  // 导入账号并返回去重动作结果（created / updated / skipped），支持按邮箱去重和原生 Codex auth.json。
+  async importAccountWithResult(bundle, {
+    onDuplicate = 'update',
+    allowRawAuth = true,
+    defaultProxyProtocol = 'socks5',
+  } = {}) {
+    const mode = normalizeDuplicateMode(onDuplicate, 'update');
+    const parsed = validateAccountExport(bundle, { allowRawAuth, defaultProxyProtocol });
+
+    if (mode === 'skip' && parsed.account.email) {
+      const preExisting = this.findAccountByEmail(parsed.account.email);
+      if (preExisting) {
+        return { account: preExisting, action: 'skipped', deduplicated: true, proxyChanged: false };
+      }
+    }
+
+    const account = this.createAccount(parsed.account.label, { proxy: parsed.account.proxy, defaultProtocol: defaultProxyProtocol });
+    const id = account.id;
     try {
       this.store.upsertAccount({ id, enabled: parsed.account.enabled, weight: parsed.account.weight });
-      fs.mkdirSync(home, { recursive: true });
-      fs.mkdirSync(workspace, { recursive: true });
-      fs.writeFileSync(path.join(home, 'auth.json'), `${JSON.stringify(parsed.auth, null, 2)}\n`, { mode: 0o600 });
+      this.#writeAuthFile(id, parsed.auth);
 
       const refreshed = await this.refreshStatus(id);
       if (refreshed.status !== 'ready') {
         throw httpError(400, '导入的账号凭据已失效，请重新登录', 'account_credentials_invalid');
       }
+
+      const existing = mode === 'create'
+        ? null
+        : this.findAccountByEmail(refreshed.email, { excludeId: id });
+      if (existing) {
+        if (mode === 'skip') {
+          this.#discardLocalAccount(id);
+          return { account: existing, action: 'skipped', deduplicated: true, proxyChanged: false };
+        }
+        const merged = await this.#mergeCredentialsIntoAccount(existing.id, {
+          auth: parsed.auth,
+          label: parsed.account.hasExplicitLabel ? parsed.account.label : null,
+          proxy: parsed.account.proxy != null ? parsed.account.proxy : undefined,
+          proxyProtocol: defaultProxyProtocol,
+          enabled: parsed.account.hasExplicitEnabled ? parsed.account.enabled : undefined,
+          weight: parsed.account.hasExplicitWeight ? parsed.account.weight : undefined,
+        });
+        if (this.store.data.activeAccountId === id) {
+          this.store.data.activeAccountId = existing.id;
+          this.store.save();
+        }
+        this.#discardLocalAccount(id);
+        return { account: merged.account, action: 'updated', deduplicated: true, proxyChanged: merged.proxyChanged };
+      }
+
+      if (!parsed.account.hasExplicitLabel && refreshed.email) {
+        this.store.upsertAccount({ id, label: refreshed.email });
+      }
       // 模型目录刷新失败不影响凭据导入，后台会按正常周期再次刷新。
       this.refreshModels(id).catch(() => {});
-      return refreshed;
+      return { account: this.store.getAccount(id) || refreshed, action: 'created', deduplicated: false, proxyChanged: false };
     } catch (err) {
-      const client = this.clients.get(id);
-      if (client && !client.exited) client.close();
-      this.clients.delete(id);
-      this.store.removeAccount(id);
-      fs.rmSync(this.paths(id).root, { recursive: true, force: true });
+      this.#discardLocalAccount(id);
       throw err;
     }
+  }
+
+  // 导入时始终生成新的内部账号 ID，避免覆盖本机已有账号或写入可控路径。
+  async importAccount(bundle, options = null) {
+    if (options && typeof options === 'object' && ('onDuplicate' in options || 'allowRawAuth' in options || 'defaultProxyProtocol' in options)) {
+      const result = await this.importAccountWithResult(bundle, {
+        onDuplicate: options.onDuplicate ?? 'create',
+        allowRawAuth: options.allowRawAuth ?? false,
+        defaultProxyProtocol: options.defaultProxyProtocol || 'socks5',
+      });
+      return result.account;
+    }
+    const result = await this.importAccountWithResult(bundle, {
+      onDuplicate: 'create',
+      allowRawAuth: false,
+    });
+    return result.account;
+  }
+
+  async importAccountsBatch(items, { onDuplicate = 'update', defaultProxyProtocol = 'socks5' } = {}) {
+    const mode = normalizeDuplicateMode(onDuplicate, 'update');
+    if (!Array.isArray(items) || items.length === 0) {
+      throw httpError(400, '批量导入需要至少 1 条账号数据', 'invalid_parameter');
+    }
+    if (items.length > MAX_IMPORT_BATCH_SIZE) {
+      throw httpError(400, `单次批量导入最多支持 ${MAX_IMPORT_BATCH_SIZE} 个账号`, 'invalid_parameter');
+    }
+    const summary = { total: items.length, created: 0, updated: 0, skipped: 0, failed: 0 };
+    const results = [];
+    const proxyChangedIds = [];
+    for (let i = 0; i < items.length; i += 1) {
+      try {
+        const res = await this.importAccountWithResult(items[i], {
+          onDuplicate: mode,
+          allowRawAuth: true,
+          defaultProxyProtocol,
+        });
+        summary[res.action] += 1;
+        if (res.proxyChanged && res.account?.id) proxyChangedIds.push(res.account.id);
+        results.push({
+          index: i,
+          ok: true,
+          action: res.action,
+          deduplicated: res.deduplicated,
+          accountId: res.account?.id || null,
+          email: res.account?.email || null,
+          label: res.account?.label || null,
+        });
+      } catch (err) {
+        summary.failed += 1;
+        results.push({
+          index: i,
+          ok: false,
+          action: 'failed',
+          deduplicated: false,
+          accountId: null,
+          email: null,
+          label: null,
+          error: err?.message || String(err),
+          code: err?.code || null,
+        });
+      }
+    }
+    return { summary, results, proxyChangedIds };
   }
 
   // ---- app-server 进程 ----
@@ -601,13 +812,104 @@ export class AccountManager {
     }
   }
 
+  // 远端 OAuth 流水线启动：支持按邮箱预去重（skip / update / create），复用或新建账号并发起浏览器登录。
+  async startPipelineLogin({
+    email = null,
+    label = null,
+    proxy = null,
+    proxyProtocol = 'socks5',
+    onDuplicate = 'update',
+  } = {}) {
+    const mode = normalizeDuplicateMode(onDuplicate, 'update');
+    const normalizedEmail = normalizeAccountEmail(email);
+    const normalizedProxy = proxy != null && String(proxy).trim()
+      ? normalizeProxyUrl(String(proxy), { defaultProtocol: proxyProtocol })
+      : null;
+
+    const existing = mode === 'create' || !normalizedEmail ? null : this.findAccountByEmail(normalizedEmail);
+    if (existing) {
+      if (mode === 'skip') {
+        return {
+          action: 'skipped',
+          targetAction: 'skip',
+          deduplicated: true,
+          isNew: false,
+          proxyChanged: false,
+          account: existing,
+          login: null,
+        };
+      }
+      let proxyChanged = false;
+      if (normalizedProxy) {
+        const updated = this.updateProxy(existing.id, normalizedProxy, { defaultProtocol: proxyProtocol });
+        proxyChanged = updated.changed;
+      }
+      if (typeof label === 'string' && label.trim()) {
+        this.store.upsertAccount({ id: existing.id, label: label.trim().slice(0, 200) });
+      }
+      const login = await this.startLogin(existing.id, 'browser');
+      return {
+        action: 'login',
+        targetAction: 'update',
+        deduplicated: false,
+        isNew: false,
+        proxyChanged,
+        account: this.store.getAccount(existing.id) || existing,
+        login,
+      };
+    }
+
+    const account = this.createAccount(
+      (typeof label === 'string' && label.trim()) || normalizedEmail || '',
+      { proxy: normalizedProxy, defaultProtocol: proxyProtocol },
+    );
+    try {
+      const login = await this.startLogin(account.id, 'browser');
+      return {
+        action: 'login',
+        targetAction: 'create',
+        deduplicated: false,
+        isNew: true,
+        proxyChanged: false,
+        account: this.store.getAccount(account.id) || account,
+        login,
+      };
+    } catch (err) {
+      this.#discardLocalAccount(account.id);
+      throw err;
+    }
+  }
+
+  async abortPipelineLogin(id, { cleanupIfNew = false } = {}) {
+    const account = this.store.getAccount(id);
+    if (!account) return { ok: true, removed: false };
+    await this.cancelLogin(id);
+    const current = this.store.getAccount(id);
+    if (cleanupIfNew && current && current.status !== 'ready') {
+      this.#discardLocalAccount(id);
+      return { ok: true, removed: true };
+    }
+    return { ok: true, removed: false };
+  }
+
   // 远程访问后台或本机无法自动回调 1455/1457 端口时，允许把浏览器跳转后的本地回调 URL 粘贴给网关：
   // 校验 URL 属于本次登录的本机回环回调（防 SSRF / 误贴旧链接），转交给 Codex 本机回调监听，
   // 若 Codex 返回 302 到同端口 /success 则自动完成两步握手（见 codex-rs/login/src/server.rs），
   // 最后等待 account/login/completed + refreshStatus 确认账号真实就绪。
-  async completeBrowserLogin(id, callbackUrl, { fetchImpl = this.fetch, timeoutMs = 30_000 } = {}) {
+  async completeBrowserLogin(id, callbackUrl, {
+    fetchImpl = this.fetch,
+    timeoutMs = 30_000,
+    dedupeByEmail = false,
+    onDuplicate = 'update',
+  } = {}) {
     const existing = this.store.getAccount(id);
     if (!existing) throw httpError(404, '账号不存在');
+    const mode = dedupeByEmail ? normalizeDuplicateMode(onDuplicate, 'update') : null;
+
+    const finalize = async (done) => {
+      if (!dedupeByEmail) return done;
+      return this.#dedupeCompletedLogin(id, done, mode);
+    };
 
     const inflight = this.loginCallbacks.get(id);
     if (inflight) return inflight;
@@ -616,7 +918,7 @@ export class AccountManager {
     if (!login) {
       const previous = this.loginResults.get(id);
       if (previous?.success && existing.status === 'ready') {
-        return { ok: true, alreadyCompleted: true, account: existing };
+        return finalize({ ok: true, alreadyCompleted: true, account: existing });
       }
       throw httpError(409, '当前没有进行中的浏览器登录，请重新发起浏览器登录', 'no_pending_login');
     }
@@ -641,7 +943,7 @@ export class AccountManager {
         const settled = this.loginResults.get(id);
         if (settled?.startedAt === login.startedAt) {
           waiter.cancel();
-          return this.#finishBrowserCallback(id, settled);
+          return finalize(this.#finishBrowserCallback(id, settled));
         }
         waiter.cancel();
         throw httpError(409, '无法连接本机 Codex 登录回调服务（可能已超时或端口已关闭），请重新发起浏览器登录', 'login_server_unavailable');
@@ -681,17 +983,53 @@ export class AccountManager {
           this.logins.delete(id);
           const fallbackResult = { startedAt: login.startedAt, success: true, error: null };
           this.loginResults.set(id, fallbackResult);
-          return { ok: true, account: refreshed };
+          return finalize({ ok: true, account: refreshed });
         }
         throw httpError(504, '已提交回调链接，但等待 Codex 完成登录验证超时，请稍后刷新账号状态或重试', 'login_verify_timeout');
       }
-      return this.#finishBrowserCallback(id, result);
+      return finalize(this.#finishBrowserCallback(id, result));
     })().finally(() => {
       if (this.loginCallbacks.get(id) === run) this.loginCallbacks.delete(id);
     });
 
     this.loginCallbacks.set(id, run);
     return run;
+  }
+
+  async #dedupeCompletedLogin(id, done, mode) {
+    const account = done?.account;
+    if (!account?.email || mode === 'create') {
+      return { ...done, action: 'created', deduplicated: false };
+    }
+    const other = this.findAccountByEmail(account.email, { excludeId: id });
+    if (!other) {
+      return { ...done, action: 'created', deduplicated: false };
+    }
+    if (mode === 'skip') {
+      this.#discardLocalAccount(id);
+      return { ok: true, action: 'skipped', deduplicated: true, account: other };
+    }
+    const srcAuthPath = path.join(this.paths(id).home, 'auth.json');
+    let auth;
+    if (fs.existsSync(srcAuthPath)) {
+      auth = JSON.parse(fs.readFileSync(srcAuthPath, 'utf8'));
+    }
+    const merged = await this.#mergeCredentialsIntoAccount(other.id, {
+      auth,
+      proxy: account.proxy || undefined,
+    });
+    if (this.store.data.activeAccountId === id) {
+      this.store.data.activeAccountId = other.id;
+      this.store.save();
+    }
+    this.#discardLocalAccount(id);
+    return {
+      ok: true,
+      action: 'updated',
+      deduplicated: true,
+      proxyChanged: merged.proxyChanged,
+      account: merged.account,
+    };
   }
 
   #finishBrowserCallback(id, result) {
@@ -1801,33 +2139,106 @@ function sameResetAccount(previous, current) {
   return previous?.email === current.email && typeof previous.accountId === 'string' && previous.accountId === current.accountId;
 }
 
-function validateAccountExport(bundle) {
-  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)
-    || bundle.format !== ACCOUNT_EXPORT_FORMAT || bundle.version !== ACCOUNT_EXPORT_VERSION) {
+export function normalizeAccountEmail(email) {
+  if (typeof email !== 'string') return null;
+  const trimmed = email.trim().toLowerCase();
+  return trimmed || null;
+}
+
+export function normalizeDuplicateMode(raw, fallback = 'create') {
+  if (raw == null || raw === '') return fallback;
+  const mode = String(raw).trim().toLowerCase();
+  if (!DUPLICATE_EMAIL_MODES.includes(mode)) {
+    throw httpError(400, `onDuplicate 取值无效，仅支持 ${DUPLICATE_EMAIL_MODES.join(' / ')}`, 'invalid_parameter');
+  }
+  return mode;
+}
+
+function extractEmailFromAuth(auth) {
+  if (!auth || typeof auth !== 'object') return null;
+  const candidates = [
+    auth?.tokens?.id_token,
+    auth?.tokens?.access_token,
+    auth?.id_token,
+    auth?.access_token,
+    auth?.accessToken,
+  ];
+  for (const token of candidates) {
+    if (typeof token !== 'string') continue;
+    const parts = token.split('.');
+    if (parts.length < 2) continue;
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      const direct = normalizeAccountEmail(payload?.email);
+      if (direct) return direct;
+      const profile = normalizeAccountEmail(payload?.['https://api.openai.com/profile']?.email);
+      if (profile) return profile;
+    } catch {}
+  }
+  return null;
+}
+
+function isRawCodexAuthObject(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  if (obj.tokens && typeof obj.tokens === 'object' && !Array.isArray(obj.tokens)) return true;
+  if (typeof obj.auth_mode === 'string' && obj.auth_mode.trim()) return true;
+  if (typeof obj.authMethod === 'string' && obj.authMethod.trim()) return true;
+  return false;
+}
+
+function validateAccountExport(bundle, { allowRawAuth = false, defaultProxyProtocol = 'socks5' } = {}) {
+  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
     throw httpError(400, `账号 JSON 格式无效，需要 ${ACCOUNT_EXPORT_FORMAT} v${ACCOUNT_EXPORT_VERSION}`, 'invalid_account_export');
   }
-  if (!bundle.auth || typeof bundle.auth !== 'object' || Array.isArray(bundle.auth)) {
-    throw httpError(400, '账号 JSON 缺少有效的登录凭据', 'invalid_account_export');
+  const hasFormatOrVersion = bundle.format !== undefined || bundle.version !== undefined;
+  let auth = null;
+  let source = {};
+  if (hasFormatOrVersion) {
+    if (bundle.format !== ACCOUNT_EXPORT_FORMAT || bundle.version !== ACCOUNT_EXPORT_VERSION) {
+      throw httpError(400, `账号 JSON 格式无效，需要 ${ACCOUNT_EXPORT_FORMAT} v${ACCOUNT_EXPORT_VERSION}`, 'invalid_account_export');
+    }
+    if (!bundle.auth || typeof bundle.auth !== 'object' || Array.isArray(bundle.auth)) {
+      throw httpError(400, '账号 JSON 缺少有效的登录凭据', 'invalid_account_export');
+    }
+    auth = bundle.auth;
+    source = bundle.account && typeof bundle.account === 'object' && !Array.isArray(bundle.account) ? bundle.account : {};
+  } else if (allowRawAuth && bundle.auth && typeof bundle.auth === 'object' && !Array.isArray(bundle.auth)) {
+    auth = bundle.auth;
+    source = bundle.account && typeof bundle.account === 'object' && !Array.isArray(bundle.account) ? bundle.account : {};
+  } else if (allowRawAuth && isRawCodexAuthObject(bundle)) {
+    auth = bundle;
+    source = {};
+  } else {
+    throw httpError(400, `账号 JSON 格式无效，需要 ${ACCOUNT_EXPORT_FORMAT} v${ACCOUNT_EXPORT_VERSION}`, 'invalid_account_export');
   }
-  const authBytes = Buffer.byteLength(JSON.stringify(bundle.auth), 'utf8');
+
+  const authBytes = Buffer.byteLength(JSON.stringify(auth), 'utf8');
   if (authBytes > MAX_ACCOUNT_EXPORT_BYTES) {
     throw httpError(413, '账号凭据文件过大，无法导入', 'account_export_too_large');
   }
-  const source = bundle.account && typeof bundle.account === 'object' && !Array.isArray(bundle.account) ? bundle.account : {};
   const label = typeof source.label === 'string' ? source.label.trim().slice(0, 200) : '';
-  const weight = source.weight === undefined ? 1 : Number(source.weight);
+  const hasExplicitWeight = source.weight !== undefined;
+  const weight = hasExplicitWeight ? Number(source.weight) : 1;
   if (!Number.isInteger(weight) || weight < 0 || weight > 100) {
     throw httpError(400, '账号 JSON 的权重必须是 0–100 的整数', 'invalid_account_export');
   }
-  const proxy = source.proxy == null ? null : normalizeProxyUrl(String(source.proxy));
+  const proxyProto = source.proxyProtocol || defaultProxyProtocol || 'socks5';
+  const proxy = source.proxy == null || String(source.proxy).trim() === ''
+    ? null
+    : normalizeProxyUrl(String(source.proxy), { defaultProtocol: proxyProto });
+  const email = normalizeAccountEmail(source.email) || extractEmailFromAuth(auth);
   return {
     account: {
-      label: label || '导入账号',
+      label: label || email || '导入账号',
+      hasExplicitLabel: Boolean(label),
+      email,
       enabled: source.enabled !== false,
+      hasExplicitEnabled: source.enabled !== undefined,
       weight,
+      hasExplicitWeight,
       proxy,
     },
-    auth: bundle.auth,
+    auth,
   };
 }
 
