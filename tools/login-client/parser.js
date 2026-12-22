@@ -2,15 +2,26 @@
 // 自动识别 邮箱 / 密码 / 谷歌 2FA 密钥（可选） / SOCKS5 代理（可选） / 备注（可选），并在批次内按邮箱去重。
 
 import { maskProxyUrl, normalizeProxyUrl } from './proxyBridge.js';
-import { validateTotpSecret } from './totp.js';
+import { extractTotpSecretFromUrl, validateTotpSecret } from './totp.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const PROXY_HINT_RE = /^(?:socks5h?|socks4a?|https?):\/\/|^(?:\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+):\d{1,5}(?::|$)|^[^@\s]+@(?:\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+):\d{1,5}$/i;
+const PROXY_HINT_RE = /^(?:socks5h?|socks4a?):\/\/|^(?:\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+):\d{1,5}(?::|$)|^[^@\s]+@(?:\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+):\d{1,5}$/i;
 
 function looksLikeProxy(value) {
   if (typeof value !== 'string') return false;
   const s = value.trim();
   if (!s || EMAIL_RE.test(s)) return false;
+  // 2FA 网页链接（如 https://2fa.show/<SECRET>）绝不是代理
+  if (extractTotpSecretFromUrl(s)) return false;
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      // HTTP/HTTPS 代理必须带显式端口且不包含业务路径
+      return Boolean(u.port) && (!u.pathname || u.pathname === '/');
+    } catch {
+      return false;
+    }
+  }
   return PROXY_HINT_RE.test(s);
 }
 
@@ -19,6 +30,7 @@ function looksLikeTotp(value) {
   const s = value.trim();
   if (!s) return false;
   if (/^otpauth:\/\/totp\//i.test(s)) return true;
+  if (extractTotpSecretFromUrl(s)) return true;
   if (looksLikeProxy(s) || EMAIL_RE.test(s)) return false;
   const clean = s.replace(/[\s-]+/g, '').replace(/=+$/g, '').toUpperCase();
   return clean.length >= 16 && /^[A-Z2-7]+$/.test(clean);
@@ -91,7 +103,7 @@ function normalizeEntry(raw, { lineNo, defaultProxyProtocol = 'socks5' }) {
     if (!check.ok) {
       return { error: `第 ${lineNo} 行（${email}）：谷歌 2FA 密钥无效（${check.error}）` };
     }
-    normalizedTotp = totp;
+    normalizedTotp = /^otpauth:\/\//i.test(totp) ? totp : check.secret;
   }
 
   let proxy = null;

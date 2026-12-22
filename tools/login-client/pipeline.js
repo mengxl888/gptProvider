@@ -898,7 +898,7 @@ export class LoginPipelineManager {
       if (rawTotp) {
         const check = validateTotpSecret(rawTotp);
         if (!check.ok) throw new Error(`谷歌 2FA 密钥无效：${check.error}`);
-        nextTotp = rawTotp;
+        nextTotp = /^otpauth:\/\//i.test(rawTotp) ? rawTotp : check.secret;
       }
     }
 

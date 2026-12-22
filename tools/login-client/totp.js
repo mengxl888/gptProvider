@@ -1,5 +1,6 @@
 // 零依赖 RFC 6238 / RFC 4226 TOTP（兼容 Google Authenticator 谷歌 2FA）实现。
-// 支持纯 Base32 密钥（自动忽略空格、横线和大小写）及标准 otpauth://totp/... URI。
+// 支持纯 Base32 密钥（自动忽略空格、横线和大小写）、otpauth://totp/... URI，
+// 以及常见 2FA 网页链接（如 https://2fa.show/<SECRET>、https://2fa.live/tok/<SECRET>、?secret=<SECRET>）。
 
 import crypto from 'node:crypto';
 
@@ -9,6 +10,43 @@ const SUPPORTED_ALGORITHMS = {
   SHA256: 'sha256',
   SHA512: 'sha512',
 };
+
+function normalizeBase32Candidate(raw) {
+  const clean = String(raw || '').replace(/[\s-]+/g, '').replace(/=+$/g, '').toUpperCase();
+  if (clean.length < 16 || clean.length > 256 || !/^[A-Z2-7]+$/.test(clean)) return null;
+  return clean;
+}
+
+// 从常见 2FA 网页链接提取 Base32 密钥（本地离线算码，无需请求第三方网站）：
+// 例如 https://2fa.show/JBSWY3DPEHPK3PXP、https://2fa.live/tok/JBSWY3DPEHPK3PXP、https://xxx/?secret=JBSWY3DPEHPK3PXP
+export function extractTotpSecretFromUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  let url;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  for (const key of ['secret', 'key', 'totp', 'code', 'token']) {
+    const val = url.searchParams.get(key);
+    const matched = val ? normalizeBase32Candidate(val) : null;
+    if (matched) return matched;
+  }
+  const hashVal = url.hash ? url.hash.replace(/^#/, '') : '';
+  const hashMatch = normalizeBase32Candidate(hashVal);
+  if (hashMatch) return hashMatch;
+
+  const segments = url.pathname.split('/').map((s) => {
+    try { return decodeURIComponent(s); } catch { return s; }
+  }).filter(Boolean);
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const segMatch = normalizeBase32Candidate(segments[i]);
+    if (segMatch) return segMatch;
+  }
+  return null;
+}
 
 export function parseTotpInput(raw) {
   if (typeof raw !== 'string' || !raw.trim()) {
@@ -52,6 +90,12 @@ export function parseTotpInput(raw) {
       throw new Error(`不支持的 TOTP 算法：${rawAlgo}`);
     }
     algorithm = SUPPORTED_ALGORITHMS[rawAlgo];
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    const extracted = extractTotpSecretFromUrl(trimmed);
+    if (!extracted) {
+      throw new Error('无法从 2FA 链接中提取有效的 Base32 密钥');
+    }
+    secret = extracted;
   }
 
   const normalizedSecret = secret.replace(/[\s-]+/g, '').replace(/=+$/g, '').toUpperCase();

@@ -30,6 +30,11 @@ test('RFC 6238 TOTP generator matches standard test vectors and otpauth URI pars
 
   assert.equal(validateTotpSecret('invalid-char-1890!').ok, false);
   assert.equal(validateTotpSecret('JBSWY3DPEHPK3PXP').ok, true);
+
+  // 支持 https://2fa.show/<SECRET>、https://2fa.live/tok/<SECRET> 与 ?secret= 链接本地离线算码
+  assert.equal(generateTotp('https://2fa.show/GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', { nowMs: 59 * 1000 }).code, '287082');
+  assert.equal(generateTotp('https://2fa.live/tok/GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', { nowMs: 59 * 1000 }).code, '287082');
+  assert.equal(generateTotp('https://example.test/otp?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', { nowMs: 59 * 1000 }).code, '287082');
 });
 
 test('parseAccountsInput parses ----, CSV with header, JSON, smart proxy fallback, and dedupes emails', () => {
@@ -73,6 +78,18 @@ test('parseAccountsInput parses ----, CSV with header, JSON, smart proxy fallbac
   assert.equal(jsonRes.errors.length, 0);
   assert.equal(jsonRes.items[0].proxy, 'socks5://du:dp@10.0.0.2:1080');
   assert.equal(maskProxyUrl(jsonRes.items[0].proxy), 'socks5://du:***@10.0.0.2:1080');
+
+  // 2FA 为 https://2fa.show/<BASE32> 链接时（无论是否附带代理），都不应误判为代理地址，且自动提取纯 Base32 密钥
+  const twoFaUrlRes = parseAccountsInput([
+    'eve@example.com----Pass789----https://2fa.show/GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ----socks5://u:p@1.2.3.4:7690',
+    'frank@example.com----Pass000----https://2fa.live/tok/JBSWY3DPEHPK3PXP',
+  ].join('\n'));
+  assert.equal(twoFaUrlRes.errors.length, 0);
+  assert.equal(twoFaUrlRes.items.length, 2);
+  assert.equal(twoFaUrlRes.items[0].totp, 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+  assert.equal(twoFaUrlRes.items[0].proxy, 'socks5://u:p@1.2.3.4:7690');
+  assert.equal(twoFaUrlRes.items[1].totp, 'JBSWY3DPEHPK3PXP');
+  assert.equal(twoFaUrlRes.items[1].proxy, null);
 });
 
 test('local callback server rejects wrong state and captures matching OAuth callback URL', async (t) => {
