@@ -770,3 +770,77 @@ test('buildFillInputScript never clicks help/OAuth buttons like 如何找到验�
   assert.equal(emailRes.buttonText, '继续');
   assert.deepEqual(emailClicked, ['继续']);
 });
+
+test('PATCH /api/tasks/:id edits email, label, password, 2FA, proxy (preserving masked password), server and resets status', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-edit-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+
+  const pipeline = new LoginPipelineManager({ configFile: cfgPath });
+  const srv1 = pipeline.addServer({ name: 'T1', remark: '主服', baseUrl: 'http://127.0.0.1:8787', adminToken: 'adm-1' });
+  const srv2 = pipeline.addServer({ name: 'T2', remark: '备服', baseUrl: 'http://127.0.0.1:8788', adminToken: 'adm-2' });
+
+  pipeline.addTasksFromText([
+    'one@example.test----OrigPass1----JBSWY3DPEHPK3PXP----socks5://u1:realSecretPass@204.1.88.140:7690----备注1',
+    'two@example.test----OrigPass2----JBSWY3DPEHPK3PXP',
+  ].join('\n'));
+  const t1 = pipeline.tasks[0];
+  t1.status = 'failed';
+  t1.error = 'old error';
+
+  const { server } = createClientServer({ pipeline });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // 1. 仅把代理从 socks5:// 改成 http:// 并携带脱敏 ***，应保留原密码 realSecretPass；留空密码和 2FA 应保留原值
+  const res1 = await fetch(`${baseUrl}/api/tasks/${t1.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      email: 'one-new@example.test',
+      label: '新备注1',
+      proxy: 'http://u1:***@204.1.88.140:7690',
+      serverId: srv2.id,
+      resetStatus: true,
+    }),
+  });
+  assert.equal(res1.status, 200);
+  assert.equal(t1.email, 'one-new@example.test');
+  assert.equal(t1.label, '新备注1');
+  assert.equal(t1.password, 'OrigPass1');
+  assert.equal(t1.totp, 'JBSWY3DPEHPK3PXP');
+  assert.equal(t1.proxy, 'http://u1:realSecretPass@204.1.88.140:7690');
+  assert.equal(t1.serverId, srv2.id);
+  assert.equal(t1.status, 'pending');
+  assert.equal(t1.error, null);
+
+  // 2. 禁止改成队列中已存在的其他邮箱
+  const dupRes = await fetch(`${baseUrl}/api/tasks/${t1.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'TWO@example.test' }),
+  });
+  assert.equal(dupRes.status, 400);
+
+  // 3. 更新密码、清除 2FA 与清除代理，并验证重启持久化生效
+  const res2 = await fetch(`${baseUrl}/api/tasks/${t1.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      password: 'UpdatedPass999',
+      clearTotp: true,
+      clearProxy: true,
+      serverId: srv1.id,
+    }),
+  });
+  assert.equal(res2.status, 200);
+
+  const reloaded = new LoginPipelineManager({ configFile: cfgPath });
+  const r1 = reloaded.tasks.find((x) => x.id === t1.id);
+  assert.equal(r1.email, 'one-new@example.test');
+  assert.equal(r1.password, 'UpdatedPass999');
+  assert.equal(r1.totp, '');
+  assert.equal(r1.proxy, null);
+  assert.equal(r1.serverId, srv1.id);
+});

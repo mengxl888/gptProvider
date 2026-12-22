@@ -468,6 +468,72 @@ bob@example.com----MyPass456----5.6.7.8:1080:u2:p2"></textarea>
   </div>
 </dialog>
 
+<!-- 编辑队列账号弹窗 -->
+<dialog id="task-edit-dialog">
+  <div class="dlg-head">
+    <h3 id="edit-dlg-title">编辑账号信息</h3>
+    <button class="btn sm" id="edit-close">关闭</button>
+  </div>
+  <div class="dlg-body">
+    <div class="grid">
+      <div class="field">
+        <label for="edit-email">账号邮箱</label>
+        <input id="edit-email" class="input mono" autocomplete="off" spellcheck="false" placeholder="user@example.com">
+      </div>
+      <div class="field">
+        <label for="edit-label">备注名（导入到远端 gptProvider 后显示的备注）</label>
+        <input id="edit-label" class="input" placeholder="例如：plus12_22_05">
+      </div>
+    </div>
+    <div class="grid">
+      <div class="field">
+        <label for="edit-server-id">目标服务器</label>
+        <select id="edit-server-id" class="select"></select>
+      </div>
+      <div class="field">
+        <label for="edit-password">登录密码（留空保持已保存密码不变）</label>
+        <input id="edit-password" class="input mono" type="password" autocomplete="new-password" placeholder="已保存密码，留空保持不变">
+      </div>
+    </div>
+    <div class="field">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:8px">
+        <label for="edit-totp" style="margin:0">谷歌 2FA 密钥（支持 Base32 或 otpauth://，留空保持不变）</label>
+        <span id="edit-totp-preview" class="small mono" style="color:var(--accent)"></span>
+      </div>
+      <input id="edit-totp" class="input mono" autocomplete="off" spellcheck="false" placeholder="留空保持不变">
+      <label class="small muted" style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer">
+        <input id="edit-clear-totp" type="checkbox"> 清除已保存的谷歌 2FA 密钥
+      </label>
+    </div>
+    <div class="field">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:8px">
+        <label for="edit-proxy" style="margin:0">专属代理 IP（支持 ip:port:user:pass / socks5:// / http://，仅改协议时保留 *** 会自动沿用原密码）</label>
+        <button type="button" class="btn sm" id="edit-proxy-test">测试代理</button>
+      </div>
+      <div style="display:flex;gap:8px">
+        <select id="edit-proxy-proto" class="select" style="max-width:140px">
+          <option value="socks5">SOCKS5</option>
+          <option value="http">HTTP / HTTPS</option>
+          <option value="socks5h">SOCKS5h</option>
+          <option value="socks4">SOCKS4</option>
+        </select>
+        <input id="edit-proxy" class="input mono" autocomplete="off" spellcheck="false" placeholder="留空保持不变，或输入新代理地址">
+      </div>
+      <div id="edit-proxy-msg" class="small muted" style="margin-top:5px" hidden></div>
+      <label class="small muted" style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer">
+        <input id="edit-clear-proxy" type="checkbox"> 清除代理配置（改为本机直连）
+      </label>
+    </div>
+    <label id="edit-reset-row" class="small" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer" hidden>
+      <input id="edit-reset-status" type="checkbox"> 保存后将状态重置为「待执行」（方便重新登录或换服上号）
+    </label>
+  </div>
+  <div class="dlg-foot">
+    <button class="btn" id="edit-cancel">取消</button>
+    <button class="btn primary" id="edit-submit">保存修改</button>
+  </div>
+</dialog>
+
 <div id="toast" class="toast" hidden></div>
 
 <script>
@@ -475,6 +541,7 @@ const $ = (id) => document.getElementById(id);
 let state = null;
 let configDirty = false;
 let editingServerId = null;
+let editingTaskId = null;
 let toastTimer = null;
 
 function esc(s) {
@@ -751,6 +818,7 @@ function render(s) {
           <div class="small muted" style="margin-top:4px;max-width:340px">${detailParts.join(' · ')}</div>
         </td>
         <td style="white-space:nowrap">
+          <button class="btn sm" data-edit="${esc(t.id)}" ${isActive ? 'disabled' : ''}>编辑</button>
           <button class="btn sm" data-run="${esc(t.id)}" ${s.running ? 'disabled' : ''}>单独运行</button>
           <button class="btn sm danger" data-del="${esc(t.id)}" ${isActive ? 'disabled' : ''}>删除</button>
         </td>
@@ -934,6 +1002,12 @@ $('task-tbody').addEventListener('change', async (e) => {
 });
 
 $('task-tbody').addEventListener('click', async (e) => {
+  const editBtn = e.target.closest('[data-edit]');
+  if (editBtn) {
+    const task = (state?.tasks || []).find((x) => x.id === editBtn.dataset.edit);
+    if (task) openTaskEditDialog(task);
+    return;
+  }
   const runBtn = e.target.closest('[data-run]');
   if (runBtn) {
     try {
@@ -948,6 +1022,139 @@ $('task-tbody').addEventListener('click', async (e) => {
     catch (err) { showToast(err.message, 'err'); }
   }
 });
+
+// ---- 编辑队列账号弹窗 ----
+const editDlg = $('task-edit-dialog');
+function openTaskEditDialog(task) {
+  editingTaskId = task.id;
+  $('edit-dlg-title').textContent = `编辑账号「${task.email}」`;
+  $('edit-email').value = task.email || '';
+  $('edit-label').value = task.label || '';
+  $('edit-password').value = '';
+  $('edit-password').placeholder = task.hasPassword ? '已保存密码，留空保持不变' : '请输入登录密码';
+  $('edit-totp').value = '';
+  $('edit-totp').placeholder = task.hasTotp
+    ? `已保存 2FA（当前码 ${task.totpPreview?.code || '******'}），留空保持不变`
+    : '未配置，可输入 Base32 或 otpauth:// 密钥';
+  $('edit-totp-preview').textContent = task.totpPreview ? `当前实时码：${task.totpPreview.code} (${task.totpPreview.remainingSeconds}s)` : '';
+  $('edit-clear-totp').checked = false;
+  $('edit-totp').disabled = false;
+
+  const detectedProto = task.proxyMasked && /^([a-z0-9]+):\/\//i.exec(task.proxyMasked)?.[1]?.toLowerCase();
+  $('edit-proxy-proto').value = ['socks5', 'http', 'socks5h', 'socks4'].includes(detectedProto)
+    ? detectedProto
+    : (state?.config?.proxyProtocol || 'socks5');
+  $('edit-proxy').value = task.proxyMasked || '';
+  $('edit-proxy').placeholder = task.hasProxy ? `已保存 ${task.proxyMasked}，留空保持不变` : '留空表示本机直连，可填 ip:port:user:pass';
+  $('edit-clear-proxy').checked = false;
+  $('edit-proxy').disabled = false;
+  $('edit-proxy-proto').disabled = false;
+  $('edit-proxy-msg').hidden = true;
+  $('edit-proxy-msg').textContent = '';
+
+  const sel = $('edit-server-id');
+  const defSrv = (state?.servers || []).find((x) => x.isDefault);
+  const autoText = state?.config?.dispatchStrategy === 'least_accounts'
+    ? '自动分配（账号最少均衡）'
+    : state?.config?.dispatchStrategy === 'round_robin'
+      ? '自动分配（轮询）'
+      : `自动分配（默认：${defSrv ? serverDisplayName(defSrv) : '未设'}）`;
+  sel.innerHTML = [`<option value="auto">${esc(autoText)}</option>`]
+    .concat((state?.servers || []).map((s) => `<option value="${esc(s.id)}">${esc(serverOptionLabel(s))}</option>`))
+    .join('');
+  sel.value = task.serverId && (state?.servers || []).some((s) => s.id === task.serverId) ? task.serverId : 'auto';
+
+  const canReset = task.status !== 'pending';
+  $('edit-reset-row').hidden = !canReset;
+  $('edit-reset-status').checked = false;
+  editDlg.showModal();
+}
+
+$('edit-close').onclick = $('edit-cancel').onclick = () => editDlg.close();
+$('edit-clear-totp').onchange = () => {
+  $('edit-totp').disabled = $('edit-clear-totp').checked;
+  if ($('edit-clear-totp').checked) $('edit-totp-preview').textContent = '保存后将清除 2FA 密钥';
+};
+$('edit-clear-proxy').onchange = () => {
+  const off = $('edit-clear-proxy').checked;
+  $('edit-proxy').disabled = off;
+  $('edit-proxy-proto').disabled = off;
+};
+let totpPreviewTimer = null;
+$('edit-totp').addEventListener('input', () => {
+  clearTimeout(totpPreviewTimer);
+  const val = $('edit-totp').value.trim();
+  if (!val) { $('edit-totp-preview').textContent = ''; return; }
+  totpPreviewTimer = setTimeout(async () => {
+    try {
+      const r = await api('POST', '/api/totp/preview', { secret: val });
+      $('edit-totp-preview').style.color = r.ok ? 'var(--accent)' : 'var(--err)';
+      $('edit-totp-preview').textContent = r.ok ? `预览动态码：${r.code} (${r.remainingSeconds}s)` : (r.error || '密钥无效');
+    } catch {}
+  }, 220);
+});
+$('edit-proxy-test').onclick = async () => {
+  const btn = $('edit-proxy-test');
+  const msg = $('edit-proxy-msg');
+  btn.disabled = true;
+  msg.hidden = false;
+  msg.style.color = 'var(--muted)';
+  msg.textContent = '正在探测代理连通性与出口 IP（自动兼容 HTTP / SOCKS5）…';
+  try {
+    const res = await api('POST', '/api/proxy/test', {
+      taskId: editingTaskId,
+      proxy: $('edit-clear-proxy').checked ? '' : $('edit-proxy').value.trim(),
+      proxyProtocol: $('edit-proxy-proto').value,
+    });
+    const c = res.check || {};
+    if (c.ok) {
+      msg.style.color = 'var(--ok)';
+      const switched = c.autoSwitchedFrom ? `（已自动识别为 ${(c.detectedProtocol || '').toUpperCase()} 代理）` : '';
+      msg.textContent = `代理可用${switched} · 出口 IP：${c.ip || '已连通'}${c.loc ? ` (${c.loc})` : ''} · ${c.latencyMs}ms`;
+      if (c.autoSwitchedFrom && c.proxy) {
+        $('edit-proxy').value = c.proxy;
+        if (c.detectedProtocol) $('edit-proxy-proto').value = c.detectedProtocol;
+      }
+    } else {
+      msg.style.color = 'var(--err)';
+      msg.textContent = `代理不可用：${c.error || '连接失败'}`;
+    }
+  } catch (err) {
+    msg.style.color = 'var(--err)';
+    msg.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+$('edit-submit').onclick = async () => {
+  if (!editingTaskId) return;
+  const payload = {
+    email: $('edit-email').value.trim(),
+    label: $('edit-label').value.trim(),
+    serverId: $('edit-server-id').value === 'auto' ? null : $('edit-server-id').value,
+    resetStatus: $('edit-reset-status').checked,
+  };
+  const pwd = $('edit-password').value;
+  if (pwd) payload.password = pwd;
+  if ($('edit-clear-totp').checked) {
+    payload.clearTotp = true;
+  } else if ($('edit-totp').value.trim()) {
+    payload.totp = $('edit-totp').value.trim();
+  }
+  if ($('edit-clear-proxy').checked) {
+    payload.clearProxy = true;
+  } else if ($('edit-proxy').value.trim()) {
+    payload.proxy = $('edit-proxy').value.trim();
+    payload.proxyProtocol = $('edit-proxy-proto').value;
+  }
+  try {
+    await api('PATCH', `/api/tasks/${encodeURIComponent(editingTaskId)}`, payload);
+    editDlg.close();
+    showToast('账号信息已更新并保存');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+};
 
 // ---- 批量导入弹窗 ----
 const dlg = $('import-dialog');

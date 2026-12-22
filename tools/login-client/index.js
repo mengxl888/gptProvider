@@ -184,7 +184,10 @@ async function handleRequest(req, res, pipeline) {
     const action = taskMatch[2];
     if (method === 'PATCH' && !action) {
       const body = await readJsonBody(req);
-      const task = pipeline.setTaskServer(taskId, body?.serverId ?? null);
+      const isServerOnly = body && typeof body === 'object' && Object.keys(body).length === 1 && 'serverId' in body;
+      const task = isServerOnly
+        ? pipeline.setTaskServer(taskId, body.serverId ?? null)
+        : pipeline.updateTask(taskId, body);
       return sendJson(res, 200, { ok: true, task });
     }
     if (method === 'DELETE' && !action) {
@@ -234,7 +237,9 @@ async function handleRequest(req, res, pipeline) {
 
   if (method === 'POST' && pathname === '/api/proxy/test') {
     const body = await readJsonBody(req);
-    const check = await probeProxy(body?.proxy || '');
+    const check = body?.taskId
+      ? await pipeline.testTaskProxy(body.taskId, { proxy: body?.proxy, proxyProtocol: body?.proxyProtocol })
+      : await probeProxy(body?.proxy || '', { autoDetectProtocol: true });
     return sendJson(res, 200, { ok: true, check });
   }
 

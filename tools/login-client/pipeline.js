@@ -11,7 +11,7 @@ import { parseExpectedOAuthCallback, startLocalCallbackServer } from './callback
 import { GatewayApiClient, normalizeBaseUrl } from './gatewayApi.js';
 import { parseAccountsInput } from './parser.js';
 import { maskProxyUrl, normalizeProxyUrl, probeProxy, startLocalProxyBridge } from './proxyBridge.js';
-import { generateTotp } from './totp.js';
+import { generateTotp, validateTotpSecret } from './totp.js';
 
 const CLIENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CONFIG_FILE = path.join(CLIENT_DIR, '.client-config.json');
@@ -852,6 +852,124 @@ export class LoginPipelineManager {
     };
   }
 
+  updateTask(taskId, patch = {}) {
+    if (this.currentTaskId === taskId) {
+      throw new Error('该任务正在运行中，无法编辑');
+    }
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error('任务不存在');
+    if (!patch || typeof patch !== 'object') return this.#publicTask(task);
+
+    // 1. 先完整校验，保证更新原子性
+    let nextEmail = task.email;
+    let nextNormalizedEmail = task.normalizedEmail;
+    if ('email' in patch) {
+      const rawEmail = String(patch.email || '').trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+        throw new Error('邮箱格式无效');
+      }
+      const norm = rawEmail.toLowerCase();
+      if (this.tasks.some((t) => t.id !== taskId && t.normalizedEmail === norm)) {
+        throw new Error(`队列中已存在相同邮箱：${rawEmail}`);
+      }
+      nextEmail = rawEmail;
+      nextNormalizedEmail = norm;
+    }
+
+    let nextLabel = task.label;
+    if ('label' in patch) {
+      const rawLabel = String(patch.label || '').trim().slice(0, 200);
+      nextLabel = rawLabel || nextEmail;
+    } else if ('email' in patch && task.label === task.email) {
+      nextLabel = nextEmail;
+    }
+
+    let nextPassword = task.password;
+    if ('password' in patch) {
+      const rawPass = String(patch.password || '');
+      if (rawPass) nextPassword = rawPass;
+    }
+
+    let nextTotp = task.totp;
+    if (patch.clearTotp === true || patch.totp === null) {
+      nextTotp = '';
+    } else if ('totp' in patch) {
+      const rawTotp = String(patch.totp || '').trim();
+      if (rawTotp) {
+        const check = validateTotpSecret(rawTotp);
+        if (!check.ok) throw new Error(`谷歌 2FA 密钥无效：${check.error}`);
+        nextTotp = rawTotp;
+      }
+    }
+
+    let nextProxy = task.proxy;
+    let proxyChanged = false;
+    if (patch.clearProxy === true || patch.proxy === null) {
+      proxyChanged = task.proxy !== null;
+      nextProxy = null;
+    } else if ('proxy' in patch) {
+      const rawProxy = String(patch.proxy || '').trim();
+      if (rawProxy) {
+        const normalized = normalizeProxyUrl(rawProxy, {
+          defaultProtocol: patch.proxyProtocol || this.config.proxyProtocol || 'socks5',
+          existingProxy: task.proxy || null,
+        });
+        proxyChanged = normalized !== task.proxy;
+        nextProxy = normalized;
+      }
+    }
+
+    let nextServerId = task.serverId;
+    if ('serverId' in patch) {
+      const rawSid = patch.serverId;
+      if (!rawSid || rawSid === 'auto') {
+        nextServerId = null;
+      } else {
+        const srv = this.#findServer(rawSid);
+        if (!srv) throw new Error('目标服务器不存在');
+        nextServerId = srv.id;
+      }
+    }
+
+    // 2. 应用改动并持久化
+    task.email = nextEmail;
+    task.normalizedEmail = nextNormalizedEmail;
+    task.label = nextLabel;
+    task.password = nextPassword;
+    task.totp = nextTotp;
+    task.proxy = nextProxy;
+    task.proxyMasked = nextProxy ? maskProxyUrl(nextProxy) : '';
+    if (proxyChanged) {
+      task.exitIp = null;
+      task.exitLoc = null;
+    }
+    task.serverId = nextServerId;
+    if (patch.resetStatus) {
+      task.status = 'pending';
+      task.stepMessage = '等待执行';
+      task.error = null;
+      task.resolvedServerId = null;
+      task.resolvedServerName = null;
+    }
+    task.updatedAt = new Date().toISOString();
+    this.#saveTasks();
+    this.#emitState();
+    return this.#publicTask(task);
+  }
+
+  async testTaskProxy(taskId, { proxy = '', proxyProtocol = '' } = {}) {
+    const task = taskId ? this.tasks.find((t) => t.id === taskId) : null;
+    const raw = String(proxy || '').trim();
+    const target = raw
+      ? normalizeProxyUrl(raw, {
+          defaultProtocol: proxyProtocol || this.config.proxyProtocol || 'socks5',
+          existingProxy: task?.proxy || null,
+        })
+      : (task?.proxy || null);
+    if (!target) throw new Error('请先输入要测试的代理地址');
+    return probeProxy(target, { timeoutMs: 15_000, autoDetectProtocol: true });
+  }
+
   setTaskServer(taskId, serverId) {
     if (this.currentTaskId === taskId) {
       throw new Error('该任务正在运行中，无法修改目标服务器');
@@ -861,17 +979,7 @@ export class LoginPipelineManager {
     if (['success', 'skipped'].includes(task.status)) {
       throw new Error('该任务已完成，无需更改目标服务器');
     }
-    if (!serverId || serverId === 'auto') {
-      task.serverId = null;
-    } else {
-      const srv = this.#findServer(serverId);
-      if (!srv) throw new Error('目标服务器不存在');
-      task.serverId = srv.id;
-    }
-    task.updatedAt = new Date().toISOString();
-    this.#saveTasks();
-    this.#emitState();
-    return this.#publicTask(task);
+    return this.updateTask(taskId, { serverId });
   }
 
   assignTasksToServers({ mode = 'server', serverId = null, scope = 'pending' } = {}) {

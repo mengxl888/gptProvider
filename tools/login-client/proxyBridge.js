@@ -17,7 +17,7 @@ function badProxy(message) {
   return err;
 }
 
-export function normalizeProxyUrl(input, { defaultProtocol = 'socks5' } = {}) {
+export function normalizeProxyUrl(input, { defaultProtocol = 'socks5', existingProxy = null } = {}) {
   if (input == null) return null;
   if (typeof input !== 'string') throw badProxy('代理地址格式无效');
   const raw = input.trim();
@@ -41,6 +41,15 @@ export function normalizeProxyUrl(input, { defaultProtocol = 'socks5' } = {}) {
   }
 
   const parsed = parseProxyUrl(candidate);
+  // 编辑代理时若前端传回脱敏密码 *** 且主机/端口/用户名一致（例如仅切换 socks5 -> http），保留原密码
+  if (parsed.password === '***' && existingProxy) {
+    try {
+      const prev = parseProxyUrl(existingProxy);
+      if (prev.hasAuth && prev.host === parsed.host && prev.port === parsed.port && prev.username === parsed.username) {
+        parsed.password = prev.password;
+      }
+    } catch {}
+  }
   return formatCanonicalProxyUrl(parsed);
 }
 
