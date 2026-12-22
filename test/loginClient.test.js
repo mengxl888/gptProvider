@@ -11,7 +11,7 @@ import { parseExpectedOAuthCallback, startLocalCallbackServer } from '../tools/l
 import { GatewayApiClient } from '../tools/login-client/gatewayApi.js';
 import { createClientServer } from '../tools/login-client/index.js';
 import { parseAccountsInput } from '../tools/login-client/parser.js';
-import { LoginPipelineManager } from '../tools/login-client/pipeline.js';
+import { isRemoteAccountExpired, LoginPipelineManager } from '../tools/login-client/pipeline.js';
 import { maskProxyUrl, normalizeProxyUrl, probeProxy, startLocalProxyBridge } from '../tools/login-client/proxyBridge.js';
 import { generateTotp, parseTotpInput, validateTotpSecret } from '../tools/login-client/totp.js';
 
@@ -860,4 +860,190 @@ test('PATCH /api/tasks/:id edits email, label, password, 2FA, proxy (preserving 
   assert.equal(r1.totp, '');
   assert.equal(r1.proxy, null);
   assert.equal(r1.serverId, srv1.id);
+});
+
+test('sync detects expired remote accounts, exposes GET /api/expired, and POST /api/tasks/relogin-expired runs only expired tasks with forced update mode', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-expired-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+
+  assert.equal(isRemoteAccountExpired({ status: 'expired' }), true);
+  assert.equal(isRemoteAccountExpired({ status: 'ready', error: 'token_revoked: invalidated oauth token' }), true);
+  assert.equal(isRemoteAccountExpired({ status: 'ready', error: null }), false);
+
+  const remoteAccounts = [
+    { id: 'acc-ok', email: 'ok@example.test', label: 'ok_01', status: 'ready', enabled: true, planType: 'plus', error: null },
+    { id: 'acc-exp1', email: 'drop1@example.test', label: 'plus_01', status: 'expired', enabled: true, planType: 'plus', error: '账号登录凭据已失效，请重新登录（token_revoked）' },
+    { id: 'acc-exp2', email: 'drop2@example.test', label: 'plus_02', status: 'ready', enabled: true, planType: 'plus', error: 'token_revoked' },
+    { id: 'acc-nocred', email: 'unknown@example.test', label: 'plus_99', status: 'expired', enabled: true, planType: 'plus', error: '未登录或登录已失效' },
+  ];
+
+  const remoteServer = http.createServer((req, res) => {
+    if (req.url === '/admin/api/state') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ app: { version: '1.7.14' }, codex: { version: '0.179.0' }, accounts: remoteAccounts }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => remoteServer.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => remoteServer.close(r)));
+
+  const executed = [];
+  const pipeline = new LoginPipelineManager({
+    configFile: cfgPath,
+    taskExecutor: async (task, mgr) => {
+      executed.push({
+        email: task.email,
+        serverId: task.serverId,
+        effectiveOnDuplicate: mgr.resolveEffectiveOnDuplicate(task, task.serverId),
+      });
+      // 模拟重登成功并将远端账号恢复为 ready
+      const acc = remoteAccounts.find((a) => a.email === task.email);
+      if (acc) {
+        acc.status = 'ready';
+        acc.error = null;
+      }
+      task.status = 'success';
+      task.stepMessage = '重登成功';
+      await mgr.syncServer(task.serverId, { quiet: true, source: 'post-login' });
+    },
+  });
+
+  // 即使全局设置为 skip，掉登录重登也必须强制采用 update 模式覆盖更新凭据
+  pipeline.updateConfig({ onDuplicate: 'skip' });
+  const srv = pipeline.addServer({
+    name: 'T1',
+    remark: '生产服',
+    baseUrl: `http://127.0.0.1:${remoteServer.address().port}`,
+    adminToken: 'adm-t1',
+  });
+
+  // 本地队列：drop1（之前已完成 success）、drop2（之前已完成）、unrelated（全新待执行，不应被一键重登误触发）
+  pipeline.addTasksFromText([
+    'drop1@example.test----Pass1----JBSWY3DPEHPK3PXP',
+    'drop2@example.test----Pass2----JBSWY3DPEHPK3PXP',
+    'unrelated@example.test----Pass3----JBSWY3DPEHPK3PXP',
+  ].join('\n'));
+  pipeline.tasks[0].status = 'success';
+  pipeline.tasks[1].status = 'success';
+
+  const { server } = createClientServer({ pipeline });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // 1. GET /api/expired?sync=1 同步并识别全部 3 个掉登录账号（其中 2 个本地有凭据，1 个无凭据）
+  const expRes = await fetch(`${baseUrl}/api/expired?sync=1`);
+  assert.equal(expRes.status, 200);
+  const expJson = await expRes.json();
+  assert.equal(expJson.total, 3);
+  assert.equal(expJson.reloginable, 2);
+  assert.equal(expJson.items.find((x) => x.email === 'drop1@example.test')?.canAutoRelogin, true);
+  assert.equal(expJson.items.find((x) => x.email === 'unknown@example.test')?.canAutoRelogin, false);
+
+  const st1 = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(st1.servers[0].expiredAccounts, 3);
+  assert.equal(st1.sync.totalExpired, 3);
+  assert.equal(st1.tasks.find((x) => x.email === 'drop1@example.test')?.remoteExpired, true);
+  assert.equal(st1.tasks.find((x) => x.email === 'unrelated@example.test')?.remoteExpired, false);
+
+  // 2. 触发一键重登全部掉线账号
+  const reloginRes = await fetch(`${baseUrl}/api/tasks/relogin-expired`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ start: true }),
+  });
+  assert.equal(reloginRes.status, 200);
+  const reloginJson = await reloginRes.json();
+  assert.equal(reloginJson.matched, 3);
+  assert.equal(reloginJson.queued, 2);
+  assert.equal(reloginJson.missingCredentials.length, 1);
+  assert.equal(reloginJson.missingCredentials[0].email, 'unknown@example.test');
+
+  // 等待异步 scoped batch 执行完成
+  for (let i = 0; i < 40 && pipeline.running; i += 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(pipeline.running, false);
+  assert.deepEqual(executed.map((x) => x.email), ['drop1@example.test', 'drop2@example.test']);
+  assert.ok(executed.every((x) => x.serverId === srv.id && x.effectiveOnDuplicate === 'update'));
+  // 无关待执行账号绝不能被误触发
+  assert.equal(pipeline.tasks.find((x) => x.email === 'unrelated@example.test')?.status, 'pending');
+
+  // 恢复后掉登录只剩 1 个（本地无凭据的 unknown@example.test）
+  const st2 = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(st2.sync.totalExpired, 1);
+  assert.equal(st2.servers[0].expiredAccounts, 1);
+});
+
+test('auto-sync scheduler updates nextSyncAt and autoReloginExpired respects failure backoff and disabled accounts', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-autosync-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+
+  const remoteAccounts = [
+    { id: 'e1', email: 'flaky@example.test', label: 'flaky', status: 'expired', enabled: true, error: 'token_revoked' },
+    { id: 'e2', email: 'disabled@example.test', label: 'dis', status: 'expired', enabled: false, error: 'token_revoked' },
+  ];
+  const remoteServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ app: { version: '1.7.14' }, accounts: remoteAccounts }));
+  });
+  await new Promise((r) => remoteServer.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => remoteServer.close(r)));
+
+  let attempts = 0;
+  const pipeline = new LoginPipelineManager({
+    configFile: cfgPath,
+    taskExecutor: async (task) => {
+      attempts += 1;
+      throw new Error(`mock fail #${attempts}`);
+    },
+  });
+  t.after(() => pipeline.dispose());
+
+  pipeline.addServer({
+    name: 'T1',
+    baseUrl: `http://127.0.0.1:${remoteServer.address().port}`,
+    adminToken: 'adm-auto',
+  });
+  pipeline.addTasksFromText([
+    'flaky@example.test----Pass1',
+    'disabled@example.test----Pass2',
+  ].join('\n'));
+  pipeline.tasks[0].status = 'success';
+  pipeline.tasks[1].status = 'success';
+
+  // 默认每 5 分钟开启自动同步、默认不开启自动补登
+  assert.equal(pipeline.config.autoSyncEnabled, true);
+  assert.equal(pipeline.config.autoSyncIntervalMin, 5);
+  assert.equal(pipeline.config.autoReloginExpired, false);
+
+  pipeline.startAutoSync();
+  assert.ok(pipeline.nextSyncAt);
+  const firstNext = Date.parse(pipeline.nextSyncAt);
+  assert.ok(firstNext > Date.now() + 4 * 60_000);
+
+  // 关闭定时同步 -> 清空 nextSyncAt；再开启并启用 autoReloginExpired
+  pipeline.updateConfig({ autoSyncEnabled: false });
+  assert.equal(pipeline.nextSyncAt, null);
+  pipeline.updateConfig({ autoSyncEnabled: true, autoSyncIntervalMin: 10, autoReloginExpired: true });
+  assert.ok(Date.parse(pipeline.nextSyncAt) > Date.now() + 9 * 60_000);
+
+  // 连续 3 次定时同步：仅启用账号 flaky 最多自动尝试 2 次后触发退避，停用账号 disabled 不自动重登
+  for (let round = 0; round < 3; round += 1) {
+    await pipeline.syncAllServers({ includeDisabled: false, source: 'auto' });
+    for (let i = 0; i < 40 && pipeline.running; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  assert.equal(attempts, 2);
+  assert.equal(pipeline.tasks[0].consecutiveAutoReloginFails, 2);
+  assert.equal(pipeline.tasks[1].status, 'success');
+
+  // 用户手动编辑修正凭据后，应重置退避计数并允许再次自动重登
+  pipeline.updateTask(pipeline.tasks[0].id, { password: 'FixedPassword!' });
+  assert.equal(pipeline.tasks[0].consecutiveAutoReloginFails, 0);
 });

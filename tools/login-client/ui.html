@@ -62,6 +62,32 @@
   .manual-banner strong { color: var(--warn); font-size: 15px; }
   .manual-banner p { margin: 4px 0 0; color: #fef3c7; font-size: 13px; }
 
+  .expired-banner {
+    background: linear-gradient(180deg, rgba(248, 113, 113, 0.14), rgba(248, 113, 113, 0.05));
+    border: 1px solid rgba(248, 113, 113, 0.48);
+    border-radius: 12px;
+    padding: 14px 18px;
+    margin-bottom: 16px;
+  }
+  .expired-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 10px;
+  }
+  .expired-head strong { color: #fca5a5; font-size: 15px; }
+  .expired-list { display: flex; flex-direction: column; gap: 8px; }
+  .expired-item {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    background: rgba(15, 23, 42, 0.68);
+    border: 1px solid rgba(248, 113, 113, 0.28);
+    border-radius: 9px;
+    padding: 10px 12px;
+  }
+  .expired-info { display: flex; flex-direction: column; gap: 3px; min-width: 240px; flex: 1; }
+  .expired-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+  .expired-err { color: #fecaca; font-size: 12px; word-break: break-word; }
+  .expired-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .sync-meta { font-size: 12px; color: var(--muted); white-space: nowrap; }
+
   .server-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
@@ -147,6 +173,7 @@
   th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
   th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
   tr.active-row { background: rgba(56, 189, 248, 0.08); }
+  tr.expired-row { background: rgba(248, 113, 113, 0.07); }
   .empty { text-align: center; padding: 32px 16px; color: var(--muted); }
 
   .totp-box { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); }
@@ -208,7 +235,9 @@
     </div>
     <div class="actions">
       <span id="remote-badge" class="pill">未添加服务器</span>
+      <span id="expired-top-badge" class="pill err" hidden>掉登录 0</span>
       <span id="run-badge" class="pill">空闲</span>
+      <button id="btn-sync-top" class="btn sm">立即同步</button>
       <button id="btn-start" class="btn ok">开始流水线</button>
       <button id="btn-pause" class="btn warn" hidden>暂停队列</button>
       <button id="btn-skip" class="btn danger" hidden>跳过当前</button>
@@ -225,12 +254,28 @@
     </div>
   </div>
 
+  <!-- 远端掉登录告警与一键重登面板 -->
+  <section id="expired-banner" class="expired-banner" hidden>
+    <div class="expired-head">
+      <div>
+        <strong id="expired-banner-title">检测到远端账号掉登录（已失效）</strong>
+        <div id="expired-banner-sub" class="small muted" style="margin-top:3px"></div>
+      </div>
+      <div class="actions">
+        <button id="btn-expired-sync" class="btn sm">立即同步状态</button>
+        <button id="btn-relogin-all" class="btn warn sm">一键重登全部掉线账号</button>
+      </div>
+    </div>
+    <div id="expired-list" class="expired-list"></div>
+  </section>
+
   <!-- 1. 远端服务器池 + 运行设置 -->
   <section class="card">
     <div class="card-head">
       <h2>1. 远端 gptProvider 服务器池（支持多台）</h2>
       <div class="actions">
-        <button id="btn-sync-all" class="btn sm">全部测试并同步</button>
+        <span id="sync-status-text" class="sync-meta">等待同步…</span>
+        <button id="btn-sync-all" class="btn sm">立即同步登录状态</button>
         <button id="btn-add-server" class="btn primary sm">+ 添加服务器</button>
       </div>
     </div>
@@ -279,8 +324,14 @@
         <label for="cfg-timeout">单账号最长等待时间（秒）</label>
         <input id="cfg-timeout" class="input" type="number" min="30" max="1800" value="240">
       </div>
+      <div class="field">
+        <label for="cfg-sync-interval">定时同步登录状态间隔（分钟）</label>
+        <input id="cfg-sync-interval" class="input" type="number" min="1" max="1440" value="5">
+      </div>
     </div>
     <div class="checks">
+      <label><input id="cfg-auto-sync" type="checkbox" checked> 开启定时自动同步远端登录状态（默认每 5 分钟）</label>
+      <label><input id="cfg-auto-relogin" type="checkbox"> 定时同步检测到掉登录时，自动调用浏览器重登（仅本地已有凭据账号）</label>
       <label><input id="cfg-probe" type="checkbox" checked> 登录前本地探测代理连通性与出口 IP（自动识别 HTTP / SOCKS5 协议）</label>
       <label><input id="cfg-backup" type="checkbox"> 成功后导出授权 JSON 备份到本地目录（多服务器按名称分目录）</label>
       <input id="cfg-backup-dir" class="input mono small" style="max-width:340px" placeholder="本地授权 JSON 备份目录">
@@ -297,8 +348,10 @@
         <span id="stat-ok" class="pill ok">成功 0</span>
         <span id="stat-skip" class="pill warn">去重跳过 0</span>
         <span id="stat-fail" class="pill err">失败 0</span>
+        <span id="stat-expired" class="pill err" hidden>远端掉登录 0</span>
       </div>
       <div class="actions">
+        <button id="btn-relogin-expired" class="btn warn sm" hidden>一键重登掉线账号</button>
         <button id="btn-open-import" class="btn primary sm">批量导入账号列表</button>
         <button id="btn-open-assign" class="btn sm">一键分配服务器</button>
         <button id="btn-push-bundles" class="btn sm">批量推送已有授权 JSON</button>
@@ -313,7 +366,7 @@
           <tr>
             <th>账号邮箱 / 备注</th>
             <th>目标服务器</th>
-            <th>目标服去重预检</th>
+            <th>远端登录状态 / 去重预检</th>
             <th>谷歌 2FA（实时）</th>
             <th>代理 / 出口 IP</th>
             <th>当前状态与结果</th>
@@ -604,6 +657,9 @@ function collectConfigForm() {
     proxyProtocol: $('cfg-proto').value,
     browserPath: $('cfg-browser').value.trim(),
     loginTimeoutSec: Number($('cfg-timeout').value) || 240,
+    autoSyncEnabled: $('cfg-auto-sync').checked,
+    autoSyncIntervalMin: Math.max(1, Math.min(1440, Number($('cfg-sync-interval').value) || 5)),
+    autoReloginExpired: $('cfg-auto-relogin').checked,
     probeProxyBeforeLogin: $('cfg-probe').checked,
     saveLocalBackup: $('cfg-backup').checked,
     backupDir: $('cfg-backup-dir').value.trim(),
@@ -617,10 +673,50 @@ function fillConfigForm(cfg, browsers) {
   $('cfg-proto').value = cfg.proxyProtocol || 'socks5';
   $('cfg-browser').value = cfg.browserPath || '';
   $('cfg-timeout').value = cfg.loginTimeoutSec || 240;
+  $('cfg-auto-sync').checked = cfg.autoSyncEnabled !== false;
+  $('cfg-sync-interval').value = cfg.autoSyncIntervalMin || 5;
+  $('cfg-auto-relogin').checked = Boolean(cfg.autoReloginExpired);
   $('cfg-probe').checked = cfg.probeProxyBeforeLogin !== false;
   $('cfg-backup').checked = Boolean(cfg.saveLocalBackup);
   $('cfg-backup-dir').value = cfg.backupDir || '';
   $('browser-candidates').innerHTML = (browsers || []).map((p) => `<option value="${esc(p)}"></option>`).join('');
+}
+
+function fmtLocalTime(iso) {
+  if (!iso) return '未同步';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '未同步';
+  return d.toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function fmtCountdown(nextIso) {
+  if (!nextIso) return '';
+  const diffSec = Math.max(0, Math.ceil((Date.parse(nextIso) - Date.now()) / 1000));
+  const min = Math.floor(diffSec / 60);
+  const sec = diffSec % 60;
+  return min > 0 ? `${min} 分 ${String(sec).padStart(2, '0')} 秒后` : `${sec} 秒后`;
+}
+
+function updateSyncCountdown() {
+  const el = $('sync-status-text');
+  const sub = $('expired-banner-sub');
+  const sync = state?.sync;
+  if (!el || !sync) return;
+  let text = '';
+  if (sync.syncing) {
+    text = '正在同步远端服务器登录状态…';
+  } else {
+    const lastText = sync.lastSyncAt ? `上次同步 ${fmtLocalTime(sync.lastSyncAt)}` : '尚未同步';
+    const nextText = sync.autoSyncEnabled
+      ? (sync.nextSyncAt ? `每 ${sync.autoSyncIntervalMin || 5} 分钟自动同步（下次 ${fmtCountdown(sync.nextSyncAt)}）` : `每 ${sync.autoSyncIntervalMin || 5} 分钟自动同步`)
+      : '定时自动同步已关闭';
+    text = `${lastText} · ${nextText}`;
+  }
+  el.textContent = text;
+  if (sub && !$('expired-banner').hidden) {
+    const autoNote = sync.autoReloginExpired ? ' · 已开启自动补登' : ' · 可点击下方按钮立即自动重登';
+    sub.textContent = `${text}${autoNote}`;
+  }
 }
 
 function statusPill(task) {
@@ -642,7 +738,13 @@ function statusPill(task) {
 
 function remoteMatchBadge(task) {
   const otherHtml = task.otherServerMatches?.length
-    ? `<div class="small" style="color:var(--warn);margin-top:3px">另存在于：${esc(task.otherServerMatches.map((m) => m.serverName).join('、'))}</div>`
+    ? task.otherServerMatches.map((m) => {
+        const srvLabel = m.serverRemark ? `${m.serverName} [${m.serverRemark}]` : m.serverName;
+        if (m.isExpired) {
+          return `<div class="small" style="color:var(--err);margin-top:3px">⚠ 在「${esc(srvLabel)}」掉登录（已失效）</div>`;
+        }
+        return `<div class="small" style="color:var(--warn);margin-top:3px">另存在于：${esc(srvLabel)}</div>`;
+      }).join('')
     : '';
   if (!task.targetServerId) {
     return `<span class="muted small">运行时自动选服</span>${otherHtml}`;
@@ -653,8 +755,80 @@ function remoteMatchBadge(task) {
   if (!task.remoteMatch) {
     return `<span class="pill ok">该服新邮箱</span>${otherHtml}`;
   }
-  const st = task.remoteMatch.status === 'ready' ? '已就绪' : task.remoteMatch.status;
-  return `<span class="pill warn" title="远端账号 ID: ${esc(task.remoteMatch.id)}">该服已存在 · ${esc(st)}</span>${otherHtml}`;
+  const m = task.remoteMatch;
+  if (m.isExpired || m.status === 'expired') {
+    const errSnippet = m.error ? `<div class="small" style="color:#fecaca;margin-top:3px;max-width:260px" title="${esc(m.error)}">${esc(m.error.slice(0, 56))}${m.error.length > 56 ? '…' : ''}</div>` : '';
+    return `<span class="pill err" title="远端账号 ID: ${esc(m.id)}">掉登录 · 已失效</span>${errSnippet}${otherHtml}`;
+  }
+  if (m.status === 'failed') {
+    return `<span class="pill err" title="${esc(m.error || m.id)}">该服异常 · 登录失败</span>${otherHtml}`;
+  }
+  if (m.status === 'pending') {
+    return `<span class="pill accent" title="远端账号 ID: ${esc(m.id)}">该服登录中</span>${otherHtml}`;
+  }
+  if (m.status === 'ready') {
+    if (m.enabled === false) {
+      return `<span class="pill" title="远端账号 ID: ${esc(m.id)}">已存在 · 已停用</span>${otherHtml}`;
+    }
+    if (m.quotaPaused) {
+      return `<span class="pill warn" title="远端账号 ID: ${esc(m.id)}">在线 · 额度用满</span>${otherHtml}`;
+    }
+    const cls = task.status === 'success' ? 'ok' : 'warn';
+    const text = task.status === 'success' ? '在线 · 已就绪' : '该服已存在 · 已就绪';
+    return `<span class="pill ${cls}" title="远端账号 ID: ${esc(m.id)}">${text}</span>${otherHtml}`;
+  }
+  return `<span class="pill warn" title="远端账号 ID: ${esc(m.id)}">该服已存在 · ${esc(m.status)}</span>${otherHtml}`;
+}
+
+function renderExpiredBanner(sync, isRunning) {
+  const banner = $('expired-banner');
+  const items = sync?.expiredAccounts || [];
+  if (!items.length) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  const reloginable = items.filter((x) => x.canAutoRelogin).length;
+  $('expired-banner-title').textContent = `检测到 ${items.length} 个远端账号掉登录（已失效）`;
+  const btnAll = $('btn-relogin-all');
+  btnAll.textContent = reloginable > 0 ? `一键重登全部掉线账号 (${reloginable})` : '本地暂无可自动重登凭据';
+  btnAll.disabled = reloginable === 0;
+
+  $('expired-list').innerHTML = items.map((x) => {
+    const srvLabel = x.serverRemark ? `${x.serverName} [${x.serverRemark}]` : x.serverName;
+    const credPill = x.inFlight
+      ? '<span class="pill accent">正在重登中…</span>'
+      : x.canAutoRelogin
+        ? `<span class="pill ok">本地已有凭据${x.hasTotp ? ' · 含 2FA' : ''}</span>`
+        : x.taskId
+          ? '<span class="pill warn">本地任务缺少密码</span>'
+          : '<span class="pill">本地队列无此账号</span>';
+    let actionBtn = '';
+    if (x.canAutoRelogin) {
+      actionBtn = `<button class="btn warn sm" data-relogin-srv="${esc(x.serverId)}" data-relogin-email="${esc(x.email)}" data-relogin-acc="${esc(x.accountId)}" ${x.inFlight ? 'disabled' : ''}>${x.inFlight ? '重登中…' : '立即自动重登'}</button>`;
+    } else if (x.taskId) {
+      actionBtn = `<button class="btn sm" data-edit-expired-task="${esc(x.taskId)}">补充密码</button>`;
+    } else {
+      actionBtn = `<button class="btn primary sm" data-import-expired-srv="${esc(x.serverId)}" data-import-expired-email="${esc(x.email)}">去导入凭据</button>`;
+    }
+    return `<div class="expired-item">
+      <div class="expired-info">
+        <div class="expired-title">
+          <span class="pill accent">${esc(srvLabel)}</span>
+          <span class="mono" style="font-weight:600">${esc(x.email || x.label)}</span>
+          ${x.label && x.label !== x.email ? `<span class="muted small">(${esc(x.label)})</span>` : ''}
+          ${x.planType ? `<span class="pill">${esc(x.planType)}</span>` : ''}
+          ${x.enabled ? '' : '<span class="pill warn">远端已停用</span>'}
+        </div>
+        <div class="expired-err" title="${esc(x.error || '')}">${esc(x.error || '账号登录凭据已失效，请重新登录')}</div>
+      </div>
+      <div class="expired-actions">
+        ${credPill}
+        ${actionBtn}
+      </div>
+    </div>`;
+  }).join('');
+  updateSyncCountdown();
 }
 
 function renderServers(servers) {
@@ -672,9 +846,13 @@ function renderServers(servers) {
       : (s.error
           ? `<span class="pill err" title="${esc(s.error)}">连接失败</span>`
           : '<span class="pill">未同步</span>');
+    const expPill = s.connected && s.expiredAccounts > 0
+      ? `<span class="pill err">掉登录 ${esc(s.expiredAccounts)}</span>`
+      : '';
     const queuePill = s.assignedPending > 0
       ? `<span class="pill accent">队列指派 ${esc(s.assignedPending)}</span>`
       : '';
+    const syncTime = s.syncedAt ? `<span class="small muted">同步于 ${esc(fmtLocalTime(s.syncedAt))}</span>` : '';
     return `<div class="srv-card ${s.enabled ? '' : 'disabled'} ${s.isDefault ? 'is-default' : ''}">
       <div class="srv-top">
         <div class="srv-name">
@@ -683,12 +861,13 @@ function renderServers(servers) {
           ${s.isDefault ? '<span class="pill accent">默认</span>' : ''}
           ${s.enabled ? '' : '<span class="pill warn">已停用</span>'}
         </div>
-        <button class="btn sm" data-srv-test="${esc(s.id)}">测试同步</button>
+        <button class="btn sm" data-srv-test="${esc(s.id)}">同步状态</button>
       </div>
       <div class="srv-url">${esc(s.baseUrl)}</div>
-      <div class="srv-meta">${connPill}${queuePill}</div>
+      <div class="srv-meta">${connPill}${expPill}${queuePill}${syncTime}</div>
       ${s.error ? `<div class="small" style="color:var(--err);word-break:break-word">${esc(s.error)}</div>` : ''}
       <div class="srv-foot">
+        ${s.connected && s.expiredAccounts > 0 ? `<button class="btn sm warn" data-srv-relogin="${esc(s.id)}">重登掉线 (${esc(s.expiredAccounts)})</button>` : ''}
         ${s.isDefault ? '' : `<button class="btn sm" data-srv-default="${esc(s.id)}">设为默认</button>`}
         <button class="btn sm" data-srv-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '1' : '0'}">${s.enabled ? '停用' : '启用'}</button>
         <button class="btn sm" data-srv-edit="${esc(s.id)}">编辑</button>
@@ -731,7 +910,9 @@ function renderLogs(logs) {
 function render(s) {
   state = s;
   fillConfigForm(s.config, s.detectedBrowsers);
+  renderExpiredBanner(s.sync, s.running);
   renderServers(s.servers);
+  updateSyncCountdown();
 
   // 更新所有弹窗里的服务器下拉框（仅在未手动展开选择冲突时刷新选项）
   populateServerSelect($('import-server-id'), s.servers);
@@ -752,6 +933,18 @@ function render(s) {
     remoteBadge.className = 'pill';
     remoteBadge.textContent = `已配置 ${totalSrv} 台服务器（未同步）`;
   }
+
+  const totalExpired = s.sync?.totalExpired || 0;
+  const reloginableExpired = s.sync?.reloginableExpired || 0;
+  const expTopBadge = $('expired-top-badge');
+  expTopBadge.hidden = totalExpired === 0;
+  expTopBadge.textContent = `掉登录 ${totalExpired}`;
+
+  const syncBusy = Boolean(s.sync?.syncing);
+  $('btn-sync-top').disabled = syncBusy;
+  $('btn-sync-all').disabled = syncBusy;
+  $('btn-expired-sync').disabled = syncBusy;
+  $('btn-sync-all').textContent = syncBusy ? '同步中…' : '立即同步登录状态';
 
   const runBadge = $('run-badge');
   if (s.manualPrompt) {
@@ -785,6 +978,14 @@ function render(s) {
   $('stat-ok').textContent = `成功 ${sum.success || 0}`;
   $('stat-skip').textContent = `去重跳过 ${sum.skipped || 0}`;
   $('stat-fail').textContent = `失败 ${sum.failed || 0}`;
+  $('stat-expired').hidden = totalExpired === 0;
+  $('stat-expired').textContent = `远端掉登录 ${totalExpired}`;
+  const btnReloginExp = $('btn-relogin-expired');
+  btnReloginExp.hidden = totalExpired === 0;
+  btnReloginExp.disabled = reloginableExpired === 0;
+  btnReloginExp.textContent = reloginableExpired > 0
+    ? `一键重登掉线账号 (${reloginableExpired})`
+    : `掉线账号缺凭据 (${totalExpired})`;
 
   const tbody = $('task-tbody');
   if (!s.tasks || !s.tasks.length) {
@@ -792,6 +993,8 @@ function render(s) {
   } else {
     tbody.innerHTML = s.tasks.map((t) => {
       const isActive = t.id === s.currentTaskId;
+      const isExpired = Boolean(t.remoteExpired);
+      const firstExpSrv = t.remoteExpiredServers?.[0] || null;
       const totpHtml = t.totpPreview
         ? `<span class="totp-box"><span class="totp-code">${esc(t.totpPreview.code)}</span><span class="totp-sec">${esc(t.totpPreview.remainingSeconds)}s</span></span>`
         : '<span class="muted small">未配置</span>';
@@ -799,12 +1002,19 @@ function render(s) {
         ? `<div class="mono small">${esc(t.proxyMasked)}</div>${t.exitIp ? `<div class="small muted">出口 ${esc(t.exitIp)}${t.exitLoc ? ` (${esc(t.exitLoc)})` : ''}</div>` : ''}`
         : '<span class="muted small">本机直连</span>';
       const detailParts = [];
+      if (isExpired && ['success', 'skipped'].includes(t.status)) {
+        detailParts.push('<span style="color:var(--err);font-weight:600">远端登录已失效，需重新登录</span>');
+      }
       if (t.stepMessage) detailParts.push(esc(t.stepMessage));
       if (t.planType) detailParts.push(`套餐：${esc(t.planType)}`);
       if (t.error) detailParts.push(`<span style="color:var(--err)">${esc(t.error)}</span>`);
       if (t.backupPath) detailParts.push(`<span class="muted">备份：${esc(t.backupPath)}</span>`);
 
-      return `<tr class="${isActive ? 'active-row' : ''}">
+      const runBtnHtml = isExpired && firstExpSrv
+        ? `<button class="btn sm warn" data-relogin-srv="${esc(firstExpSrv.serverId)}" data-relogin-email="${esc(t.email)}" data-relogin-acc="${esc(firstExpSrv.accountId || '')}" ${isActive ? 'disabled' : ''}>重新登录</button>`
+        : `<button class="btn sm" data-run="${esc(t.id)}" ${s.running ? 'disabled' : ''}>单独运行</button>`;
+
+      return `<tr class="${isActive ? 'active-row' : (isExpired ? 'expired-row' : '')}">
         <td>
           <div class="mono" style="font-weight:600">${esc(t.email)}</div>
           <div class="small muted">${esc(t.label !== t.email ? t.label : '')}</div>
@@ -819,7 +1029,7 @@ function render(s) {
         </td>
         <td style="white-space:nowrap">
           <button class="btn sm" data-edit="${esc(t.id)}" ${isActive ? 'disabled' : ''}>编辑</button>
-          <button class="btn sm" data-run="${esc(t.id)}" ${s.running ? 'disabled' : ''}>单独运行</button>
+          ${runBtnHtml}
           <button class="btn sm danger" data-del="${esc(t.id)}" ${isActive ? 'disabled' : ''}>删除</button>
         </td>
       </tr>`;
@@ -829,7 +1039,7 @@ function render(s) {
   renderLogs(s.logs);
 }
 
-for (const id of ['cfg-dispatch', 'cfg-dedupe', 'cfg-proto', 'cfg-browser', 'cfg-timeout', 'cfg-probe', 'cfg-backup', 'cfg-backup-dir']) {
+for (const id of ['cfg-dispatch', 'cfg-dedupe', 'cfg-proto', 'cfg-browser', 'cfg-timeout', 'cfg-sync-interval', 'cfg-auto-sync', 'cfg-auto-relogin', 'cfg-probe', 'cfg-backup', 'cfg-backup-dir']) {
   $(id).addEventListener('input', () => { configDirty = true; });
   $(id).addEventListener('change', () => { configDirty = true; });
 }
@@ -899,23 +1109,68 @@ $('srv-dlg-save-test').onclick = async () => {
   finally { btn.disabled = false; }
 };
 
-$('btn-sync-all').onclick = async () => {
-  const btn = $('btn-sync-all');
-  btn.disabled = true;
+async function triggerSyncAll() {
   try {
     const res = await api('POST', '/api/servers/sync-all');
-    showToast(`同步完成：成功 ${res.connected}/${res.total} 台${res.failed ? `，失败 ${res.failed} 台` : ''}`, res.failed ? 'err' : 'ok');
+    const expNote = res.totalExpired ? `，发现 ${res.totalExpired} 个掉登录账号` : '，全部在线正常';
+    showToast(`同步完成：成功 ${res.connected}/${res.total} 台${res.failed ? `，失败 ${res.failed} 台` : expNote}`, (res.failed || res.totalExpired) ? 'err' : 'ok');
   } catch (err) { showToast(err.message, 'err'); }
-  finally { btn.disabled = false; }
-};
+}
+
+async function triggerReloginExpired({ serverId = null, email = null, accountId = null } = {}) {
+  try {
+    if (configDirty) { await api('PUT', '/api/config', collectConfigForm()); configDirty = false; }
+    const res = await api('POST', '/api/tasks/relogin-expired', { serverId, email, accountId, start: true });
+    const miss = res.missingCredentials?.length ? `（另有 ${res.missingCredentials.length} 个缺本地凭据）` : '';
+    showToast(`已启动自动重登：${res.queued} 个掉线账号${miss}`);
+  } catch (err) { showToast(err.message, 'err'); }
+}
+
+$('btn-sync-all').onclick = $('btn-sync-top').onclick = $('btn-expired-sync').onclick = triggerSyncAll;
+$('btn-relogin-all').onclick = $('btn-relogin-expired').onclick = () => triggerReloginExpired();
+
+$('expired-list').addEventListener('click', async (e) => {
+  const reloginBtn = e.target.closest('[data-relogin-srv]');
+  if (reloginBtn) {
+    await triggerReloginExpired({
+      serverId: reloginBtn.dataset.reloginSrv || null,
+      email: reloginBtn.dataset.reloginEmail || null,
+      accountId: reloginBtn.dataset.reloginAcc || null,
+    });
+    return;
+  }
+  const editBtn = e.target.closest('[data-edit-expired-task]');
+  if (editBtn) {
+    const task = (state?.tasks || []).find((x) => x.id === editBtn.dataset.editExpiredTask);
+    if (task) openTaskEditDialog(task);
+    return;
+  }
+  const impBtn = e.target.closest('[data-import-expired-srv]');
+  if (impBtn) {
+    $('import-errors').hidden = true;
+    populateServerSelect($('import-server-id'), state?.servers || [], impBtn.dataset.importExpiredSrv || null);
+    $('import-assign-mode').value = 'server';
+    syncImportServerField();
+    if (impBtn.dataset.importExpiredEmail) {
+      $('import-text').value = `${impBtn.dataset.importExpiredEmail}----`;
+    }
+    dlg.showModal();
+  }
+});
 
 $('server-grid').addEventListener('click', async (e) => {
+  const reloginSrvBtn = e.target.closest('[data-srv-relogin]');
+  if (reloginSrvBtn) {
+    await triggerReloginExpired({ serverId: reloginSrvBtn.dataset.srvRelogin });
+    return;
+  }
   const testBtn = e.target.closest('[data-srv-test]');
   if (testBtn) {
     testBtn.disabled = true;
     try {
       const res = await api('POST', `/api/servers/${encodeURIComponent(testBtn.dataset.srvTest)}/test`);
-      showToast(`「${res.server.name}」同步成功（${res.server.totalAccounts} 账号）`);
+      const expNote = res.server.expiredAccounts ? `，掉登录 ${res.server.expiredAccounts}` : '';
+      showToast(`「${res.server.name}」同步成功（${res.server.totalAccounts} 账号${expNote}）`, res.server.expiredAccounts ? 'err' : 'ok');
     } catch (err) { showToast(err.message, 'err'); }
     finally { testBtn.disabled = false; }
     return;
@@ -1002,6 +1257,15 @@ $('task-tbody').addEventListener('change', async (e) => {
 });
 
 $('task-tbody').addEventListener('click', async (e) => {
+  const reloginBtn = e.target.closest('[data-relogin-srv]');
+  if (reloginBtn) {
+    await triggerReloginExpired({
+      serverId: reloginBtn.dataset.reloginSrv || null,
+      email: reloginBtn.dataset.reloginEmail || null,
+      accountId: reloginBtn.dataset.reloginAcc || null,
+    });
+    return;
+  }
   const editBtn = e.target.closest('[data-edit]');
   if (editBtn) {
     const task = (state?.tasks || []).find((x) => x.id === editBtn.dataset.edit);
@@ -1268,6 +1532,10 @@ function connectSse() {
     setTimeout(connectSse, 2000);
   };
 }
+
+setInterval(() => {
+  updateSyncCountdown();
+}, 1000);
 
 setInterval(() => {
   if (state?.tasks?.some((t) => t.hasTotp)) {

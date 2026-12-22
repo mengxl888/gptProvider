@@ -31,7 +31,43 @@ const DEFAULT_CONFIG = {
   backupDir: DEFAULT_BACKUP_DIR,
   browserPath: '',
   loginTimeoutSec: 240,
+  autoSyncEnabled: true,
+  autoSyncIntervalMin: 5,
+  autoReloginExpired: false,
 };
+
+const REVOKED_ERROR_RE = /token_revoked|invalid_grant|invalidated oauth token|登录凭据已失效|未登录或登录已失效/i;
+const MAX_AUTO_RELOGIN_FAILS = 2;
+const AUTO_RELOGIN_FAIL_COOLDOWN_MS = 30 * 60_000;
+
+export function isRemoteAccountExpired(acc) {
+  if (!acc || typeof acc !== 'object') return false;
+  if (acc.status === 'expired') return true;
+  if (acc.status === 'ready' && typeof acc.error === 'string' && REVOKED_ERROR_RE.test(acc.error)) {
+    return true;
+  }
+  return false;
+}
+
+function summarizeRemoteAccount(acc) {
+  const email = typeof acc?.email === 'string' ? acc.email.trim() : '';
+  const isExpired = isRemoteAccountExpired(acc);
+  return {
+    id: acc?.id || '',
+    email,
+    normalizedEmail: email ? email.toLowerCase() : '',
+    label: (typeof acc?.label === 'string' && acc.label.trim()) || email || acc?.id || '未命名账号',
+    status: isExpired ? 'expired' : (acc?.status || 'unknown'),
+    rawStatus: acc?.status || 'unknown',
+    isExpired,
+    enabled: acc?.enabled !== false,
+    usable: Boolean(acc?.usable),
+    quotaPaused: Boolean(acc?.quotaPaused),
+    coolingUntil: acc?.coolingUntil || null,
+    planType: acc?.planType || null,
+    error: typeof acc?.error === 'string' && acc.error.trim() ? acc.error.trim() : null,
+  };
+}
 
 function safeFilename(value) {
   const clean = String(value || '').replace(/[^a-z0-9._-]+/gi, '_').replace(/^\.+|\.+$/g, '').slice(0, 80);
@@ -81,12 +117,13 @@ function decryptSecret(encoded, key) {
 }
 
 export class LoginPipelineManager {
-  constructor({ configFile = DEFAULT_CONFIG_FILE, tasksFile = null, keyFile = null } = {}) {
+  constructor({ configFile = DEFAULT_CONFIG_FILE, tasksFile = null, keyFile = null, taskExecutor = null } = {}) {
     this.configFile = configFile;
     const baseDir = path.dirname(configFile);
     this.tasksFile = tasksFile || path.join(baseDir, '.client-tasks.json');
     this.keyFile = keyFile || path.join(baseDir, '.client-key');
-    this.serverStates = new Map(); // serverId -> { connected, appVersion, codexVersion, totalAccounts, readyAccounts, syncedAt, error, emails: Map }
+    this._taskExecutor = typeof taskExecutor === 'function' ? taskExecutor : null;
+    this.serverStates = new Map(); // serverId -> { connected, appVersion, codexVersion, totalAccounts, readyAccounts, expiredAccounts, syncedAt, error, accounts: [], emails: Map }
     this.rrCursor = 0;
     this.config = this.#loadConfig();
     this.tasks = this.#loadTasks();
@@ -95,8 +132,16 @@ export class LoginPipelineManager {
     this.paused = false;
     this.currentTaskId = null;
     this.currentAbort = null;
+    this.runTargetIds = null; // Set<taskId> | null（定向重登掉线账号批次时仅运行指定任务）
     this.manualPrompt = null; // { taskId, email, serverName, reason, since }
     this.sseClients = new Set();
+    this.syncing = false;
+    this._syncAllPromise = null;
+    this.lastSyncAt = null;
+    this.nextSyncAt = null;
+    this._autoSyncActive = false;
+    this._autoSyncTimer = null;
+    this._knownExpiredKeys = new Set();
   }
 
   #ensureStorageKey() {
@@ -158,6 +203,10 @@ export class LoginPipelineManager {
           exitIp: row.exitIp || null,
           exitLoc: row.exitLoc || null,
           backupPath: row.backupPath || null,
+          forceUpdateOnDuplicate: Boolean(row.forceUpdateOnDuplicate),
+          autoReloginTriggered: false,
+          consecutiveAutoReloginFails: Number(row.consecutiveAutoReloginFails) || 0,
+          lastAutoReloginFailAt: Number(row.lastAutoReloginFailAt) || null,
           updatedAt: row.updatedAt || new Date().toISOString(),
         });
       }
@@ -191,6 +240,9 @@ export class LoginPipelineManager {
         exitIp: t.exitIp,
         exitLoc: t.exitLoc,
         backupPath: t.backupPath,
+        forceUpdateOnDuplicate: Boolean(t.forceUpdateOnDuplicate),
+        consecutiveAutoReloginFails: Number(t.consecutiveAutoReloginFails) || 0,
+        lastAutoReloginFailAt: Number(t.lastAutoReloginFailAt) || null,
         updatedAt: t.updatedAt,
       }));
       fs.mkdirSync(path.dirname(this.tasksFile), { recursive: true });
@@ -243,6 +295,10 @@ export class LoginPipelineManager {
     if (!cfg.servers.some((s) => s.id === cfg.defaultServerId)) {
       cfg.defaultServerId = cfg.servers.find((s) => s.enabled)?.id || cfg.servers[0]?.id || null;
     }
+    cfg.autoSyncEnabled = cfg.autoSyncEnabled !== false;
+    const syncMin = Number(cfg.autoSyncIntervalMin);
+    cfg.autoSyncIntervalMin = Number.isFinite(syncMin) && syncMin >= 1 && syncMin <= 1440 ? Math.round(syncMin) : 5;
+    cfg.autoReloginExpired = Boolean(cfg.autoReloginExpired);
     delete cfg.baseUrl;
     delete cfg.adminToken;
     return cfg;
@@ -297,10 +353,109 @@ export class LoginPipelineManager {
       codexVersion: st?.codexVersion || null,
       totalAccounts: st?.totalAccounts ?? null,
       readyAccounts: st?.readyAccounts ?? null,
+      expiredAccounts: st?.expiredAccounts ?? 0,
       syncedAt: st?.syncedAt || null,
       error: st?.error || null,
       assignedPending,
     };
+  }
+
+  // 汇总全部已连接远端服务器上掉登录（expired）的账号，并与本地队列凭据匹配
+  getExpiredAccounts({ serverId = null } = {}) {
+    const items = [];
+    for (const srv of this.config.servers) {
+      if (serverId && srv.id !== serverId) continue;
+      const st = this.serverStates.get(srv.id);
+      if (!st?.connected || !Array.isArray(st.accounts)) continue;
+      for (const acc of st.accounts) {
+        if (!acc.isExpired) continue;
+        const matchedTask = acc.normalizedEmail
+          ? (this.tasks.find((t) => t.normalizedEmail === acc.normalizedEmail) || null)
+          : null;
+        const hasLocalCredentials = Boolean(matchedTask && matchedTask.password);
+        const inFlight = Boolean(
+          matchedTask && (this.currentTaskId === matchedTask.id || IN_FLIGHT_STATUSES.has(matchedTask.status)),
+        );
+        items.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          serverRemark: srv.remark || '',
+          accountId: acc.id,
+          email: acc.email || '',
+          normalizedEmail: acc.normalizedEmail || '',
+          label: acc.label || acc.email || acc.id,
+          status: acc.status,
+          enabled: acc.enabled !== false,
+          planType: acc.planType || null,
+          error: acc.error || '账号登录凭据已失效，请重新登录',
+          syncedAt: st.syncedAt || null,
+          taskId: matchedTask?.id || null,
+          taskStatus: matchedTask?.status || null,
+          hasLocalCredentials,
+          hasTotp: Boolean(matchedTask && matchedTask.totp),
+          hasProxy: Boolean(matchedTask && matchedTask.proxy),
+          canAutoRelogin: hasLocalCredentials,
+          inFlight,
+          consecutiveAutoReloginFails: matchedTask ? (Number(matchedTask.consecutiveAutoReloginFails) || 0) : 0,
+        });
+      }
+    }
+    return items;
+  }
+
+  startAutoSync() {
+    this._autoSyncActive = true;
+    this.#scheduleNextAutoSync();
+  }
+
+  stopAutoSync() {
+    this._autoSyncActive = false;
+    if (this._autoSyncTimer) {
+      clearTimeout(this._autoSyncTimer);
+      this._autoSyncTimer = null;
+    }
+    this.nextSyncAt = null;
+  }
+
+  dispose() {
+    this.stopAutoSync();
+  }
+
+  #scheduleNextAutoSync() {
+    if (this._autoSyncTimer) {
+      clearTimeout(this._autoSyncTimer);
+      this._autoSyncTimer = null;
+    }
+    if (!this._autoSyncActive || !this.config.autoSyncEnabled) {
+      this.nextSyncAt = null;
+      return;
+    }
+    const intervalMin = Math.max(1, Math.min(1440, Number(this.config.autoSyncIntervalMin) || 5));
+    const delayMs = intervalMin * 60_000;
+    this.nextSyncAt = new Date(Date.now() + delayMs).toISOString();
+    this._autoSyncTimer = setTimeout(() => {
+      this._autoSyncTimer = null;
+      this.#runAutoSyncTick().catch(() => {});
+    }, delayMs);
+    this._autoSyncTimer.unref?.();
+  }
+
+  async #runAutoSyncTick() {
+    if (!this._autoSyncActive || !this.config.autoSyncEnabled) {
+      this.nextSyncAt = null;
+      return;
+    }
+    try {
+      const enabled = this.#enabledServers();
+      if (enabled.length > 0) {
+        await this.syncAllServers({ includeDisabled: false, source: 'auto' });
+      }
+    } catch {
+      // 单次定时同步异常已在 syncAllServers 中记录，不中断下一次定时调度
+    } finally {
+      this.#scheduleNextAutoSync();
+      this.#emitState();
+    }
   }
 
   log(level, message, meta = null) {
@@ -345,6 +500,8 @@ export class LoginPipelineManager {
     const defState = def ? this.serverStates.get(def.id) : null;
     const connectedServers = servers.filter((s) => s.connected);
     const totalRemoteAccounts = connectedServers.reduce((acc, s) => acc + (s.totalAccounts || 0), 0);
+    const expiredAccounts = this.getExpiredAccounts();
+    const reloginableExpired = expiredAccounts.filter((x) => x.canAutoRelogin).length;
 
     return {
       config: {
@@ -357,12 +514,26 @@ export class LoginPipelineManager {
         backupDir: this.config.backupDir,
         browserPath: this.config.browserPath,
         loginTimeoutSec: this.config.loginTimeoutSec,
+        autoSyncEnabled: this.config.autoSyncEnabled,
+        autoSyncIntervalMin: this.config.autoSyncIntervalMin,
+        autoReloginExpired: this.config.autoReloginExpired,
         // 保留顶层兼容字段，方便旧调用方读取默认服务器信息
         baseUrl: def?.baseUrl || '',
         hasAdminToken: Boolean(def?.adminToken),
         adminTokenMasked: maskToken(def?.adminToken || ''),
       },
       servers,
+      sync: {
+        syncing: this.syncing,
+        autoSyncEnabled: this.config.autoSyncEnabled,
+        autoSyncIntervalMin: this.config.autoSyncIntervalMin,
+        autoReloginExpired: this.config.autoReloginExpired,
+        lastSyncAt: this.lastSyncAt,
+        nextSyncAt: this.nextSyncAt,
+        totalExpired: expiredAccounts.length,
+        reloginableExpired,
+        expiredAccounts,
+      },
       detectedBrowsers: detectBrowserCandidates(),
       remoteInfo: defState?.connected
         ? {
@@ -446,8 +617,35 @@ export class LoginPipelineManager {
         otherServerMatches.push({
           serverId: srv.id,
           serverName: srv.name,
+          serverRemark: srv.remark || '',
           accountId: hit.id,
           status: hit.status,
+          isExpired: Boolean(hit.isExpired),
+          enabled: hit.enabled !== false,
+          quotaPaused: Boolean(hit.quotaPaused),
+          error: hit.error || null,
+        });
+      }
+    }
+
+    const expiredServers = [];
+    if (remoteMatch?.isExpired && targetServer) {
+      expiredServers.push({
+        serverId: targetServer.id,
+        serverName: targetServer.name,
+        serverRemark: targetServer.remark || '',
+        accountId: remoteMatch.id,
+        error: remoteMatch.error || '账号登录凭据已失效，请重新登录',
+      });
+    }
+    for (const m of otherServerMatches) {
+      if (m.isExpired) {
+        expiredServers.push({
+          serverId: m.serverId,
+          serverName: m.serverName,
+          serverRemark: m.serverRemark || '',
+          accountId: m.accountId,
+          error: m.error || '账号登录凭据已失效，请重新登录',
         });
       }
     }
@@ -480,6 +678,8 @@ export class LoginPipelineManager {
       backupPath: task.backupPath,
       remoteMatch,
       otherServerMatches,
+      remoteExpired: expiredServers.length > 0,
+      remoteExpiredServers: expiredServers,
       updatedAt: task.updatedAt,
     };
   }
@@ -635,44 +835,88 @@ export class LoginPipelineManager {
       const sec = Number(patch.loginTimeoutSec);
       if (Number.isFinite(sec) && sec >= 30 && sec <= 1800) next.loginTimeoutSec = Math.round(sec);
     }
+    let syncScheduleChanged = false;
+    if ('autoSyncEnabled' in patch) {
+      const nextEnabled = Boolean(patch.autoSyncEnabled);
+      if (nextEnabled !== next.autoSyncEnabled) syncScheduleChanged = true;
+      next.autoSyncEnabled = nextEnabled;
+    }
+    if ('autoSyncIntervalMin' in patch) {
+      const mins = Number(patch.autoSyncIntervalMin);
+      if (Number.isFinite(mins) && mins >= 1 && mins <= 1440) {
+        const rounded = Math.round(mins);
+        if (rounded !== next.autoSyncIntervalMin) syncScheduleChanged = true;
+        next.autoSyncIntervalMin = rounded;
+      }
+    }
+    if ('autoReloginExpired' in patch) {
+      next.autoReloginExpired = Boolean(patch.autoReloginExpired);
+    }
     this.config = next;
     this.#saveConfig();
+    if (syncScheduleChanged && this._autoSyncActive) {
+      this.#scheduleNextAutoSync();
+    }
     this.#emitState();
     return this.snapshot().config;
   }
 
-  async syncServer(serverId) {
+  async syncServer(serverId, { quiet = false, source = 'manual' } = {}) {
     const server = this.#findServer(serverId);
     if (!server) throw new Error('目标服务器不存在');
     try {
       const state = await this.#gatewayFor(server).getState();
-      const accounts = Array.isArray(state?.accounts) ? state.accounts : [];
+      const rawAccounts = Array.isArray(state?.accounts) ? state.accounts : [];
+      const accounts = rawAccounts.map(summarizeRemoteAccount);
       const emails = new Map();
       for (const acc of accounts) {
-        if (typeof acc?.email === 'string' && acc.email.trim()) {
-          const key = acc.email.trim().toLowerCase();
-          if (!emails.has(key) || acc.status === 'ready') {
-            emails.set(key, {
-              id: acc.id,
-              status: acc.status,
-              label: acc.label,
-              planType: acc.planType || null,
-            });
+        if (acc.normalizedEmail) {
+          const prev = emails.get(acc.normalizedEmail);
+          // 同邮箱重复时优先保留 ready，其次保留 expired，否则保留第一条
+          const shouldReplace = !prev
+            || (acc.status === 'ready' && prev.status !== 'ready')
+            || (acc.isExpired && prev.status !== 'ready' && !prev.isExpired);
+          if (shouldReplace) {
+            emails.set(acc.normalizedEmail, acc);
           }
         }
       }
+      const expiredCount = accounts.filter((a) => a.isExpired).length;
+      const readyCount = accounts.filter((a) => a.status === 'ready').length;
+      const nowIso = new Date().toISOString();
       const info = {
         connected: true,
         appVersion: state?.app?.version || null,
         codexVersion: state?.codex?.version || null,
         totalAccounts: accounts.length,
-        readyAccounts: accounts.filter((a) => a.status === 'ready').length,
-        syncedAt: new Date().toISOString(),
+        readyAccounts: readyCount,
+        expiredAccounts: expiredCount,
+        syncedAt: nowIso,
         error: null,
+        accounts,
         emails,
       };
       this.serverStates.set(server.id, info);
-      this.log('info', `[${server.name}] 已连接 gptProvider（v${info.appVersion || '?'}），当前共 ${info.totalAccounts} 个账号（就绪 ${info.readyAccounts} 个）`);
+      this.lastSyncAt = nowIso;
+
+      // 若之前自动重登失败的账号已在远端恢复为 ready，重置失败退避计数
+      for (const t of this.tasks) {
+        const hit = emails.get(t.normalizedEmail);
+        if (hit && hit.status === 'ready' && !hit.isExpired && t.consecutiveAutoReloginFails > 0) {
+          t.consecutiveAutoReloginFails = 0;
+          t.lastAutoReloginFailAt = null;
+        }
+      }
+
+      if (!quiet) {
+        const prefix = source === 'auto' ? '[定时同步]' : '';
+        const expiredNote = expiredCount > 0 ? `，掉登录 ${expiredCount} 个` : '';
+        this.log(
+          expiredCount > 0 ? 'warn' : 'info',
+          `${prefix}[${server.name}] 已同步 gptProvider（v${info.appVersion || '?'}），共 ${info.totalAccounts} 个账号（就绪 ${info.readyAccounts} 个${expiredNote}）`,
+        );
+      }
+      this.#trackExpiredTransitions(server, accounts, { source, logTransitions: source !== 'post-login' });
       this.#emitState();
       return this.#publicServer(server);
     } catch (err) {
@@ -683,12 +927,44 @@ export class LoginPipelineManager {
         codexVersion: prev?.codexVersion || null,
         totalAccounts: prev?.totalAccounts ?? null,
         readyAccounts: prev?.readyAccounts ?? null,
+        expiredAccounts: prev?.expiredAccounts ?? 0,
         syncedAt: new Date().toISOString(),
         error: err?.message || String(err),
+        accounts: prev?.accounts || [],
         emails: prev?.emails || new Map(),
       });
       this.#emitState();
       throw err;
+    }
+  }
+
+  #trackExpiredTransitions(server, accounts, { source = 'manual', logTransitions = true } = {}) {
+    const serverPrefix = `${server.id}:`;
+    const currentKeys = new Set();
+    const newlyExpired = [];
+    for (const acc of accounts) {
+      if (!acc.isExpired) continue;
+      const key = `${server.id}:${acc.id}`;
+      currentKeys.add(key);
+      if (!this._knownExpiredKeys.has(key)) {
+        newlyExpired.push(acc);
+      }
+    }
+    let recovered = 0;
+    for (const oldKey of [...this._knownExpiredKeys]) {
+      if (oldKey.startsWith(serverPrefix) && !currentKeys.has(oldKey)) {
+        this._knownExpiredKeys.delete(oldKey);
+        recovered += 1;
+      }
+    }
+    for (const k of currentKeys) this._knownExpiredKeys.add(k);
+
+    if (logTransitions && newlyExpired.length > 0) {
+      const names = newlyExpired.map((a) => a.email || a.label).slice(0, 5).join('、');
+      const more = newlyExpired.length > 5 ? ` 等 ${newlyExpired.length} 个` : '';
+      this.log('warn', `${source === 'auto' ? '[定时同步]' : ''}[${server.name}] 检测到 ${newlyExpired.length} 个账号掉登录：${names}${more}`);
+    } else if (logTransitions && recovered > 0) {
+      this.log('info', `[${server.name}] ${recovered} 个掉登录账号已恢复在线`);
     }
   }
 
@@ -704,25 +980,228 @@ export class LoginPipelineManager {
       codexVersion: info.codexVersion,
       totalAccounts: info.totalAccounts,
       readyAccounts: info.readyAccounts,
+      expiredAccounts: info.expiredAccounts,
       syncedAt: info.syncedAt,
     };
   }
 
-  async syncAllServers() {
-    if (this.config.servers.length === 0) {
-      throw new Error('请先添加至少一台远端 gptProvider 服务器');
-    }
-    const results = await Promise.all(this.config.servers.map(async (srv) => {
-      try {
-        const info = await this.syncServer(srv.id);
-        return { id: srv.id, name: srv.name, ok: true, server: info };
-      } catch (err) {
-        this.log('error', `[${srv.name}] 连接失败：${err?.message || err}`);
-        return { id: srv.id, name: srv.name, ok: false, error: err?.message || String(err) };
+  async syncAllServers({ includeDisabled = true, source = 'manual' } = {}) {
+    if (this._syncAllPromise) return this._syncAllPromise;
+    const targets = includeDisabled
+      ? this.config.servers
+      : this.#enabledServers();
+    if (targets.length === 0) {
+      if (source === 'manual') {
+        throw new Error('请先添加至少一台远端 gptProvider 服务器');
       }
-    }));
-    const okCount = results.filter((r) => r.ok).length;
-    return { total: results.length, connected: okCount, failed: results.length - okCount, results };
+      return { total: 0, connected: 0, failed: 0, totalExpired: 0, expiredAccounts: [], results: [] };
+    }
+
+    const run = (async () => {
+      this.syncing = true;
+      this.#emitState();
+      try {
+        const results = await Promise.all(targets.map(async (srv) => {
+          try {
+            const info = await this.syncServer(srv.id, { quiet: source === 'auto', source });
+            return { id: srv.id, name: srv.name, ok: true, server: info };
+          } catch (err) {
+            this.log('error', `${source === 'auto' ? '[定时同步]' : ''}[${srv.name}] 同步失败：${err?.message || err}`);
+            return { id: srv.id, name: srv.name, ok: false, error: err?.message || String(err) };
+          }
+        }));
+        const okCount = results.filter((r) => r.ok).length;
+        const expiredAccounts = this.getExpiredAccounts();
+        this.lastSyncAt = new Date().toISOString();
+        if (source === 'manual' && this._autoSyncActive && this.config.autoSyncEnabled) {
+          this.#scheduleNextAutoSync();
+        }
+        if (source === 'auto') {
+          const totalAcc = results.reduce((acc, r) => acc + (r.ok ? (r.server?.totalAccounts || 0) : 0), 0);
+          const readyAcc = results.reduce((acc, r) => acc + (r.ok ? (r.server?.readyAccounts || 0) : 0), 0);
+          const expCount = expiredAccounts.length;
+          this.log(
+            expCount > 0 ? 'warn' : 'info',
+            `[定时同步] 已同步 ${okCount}/${results.length} 台服务器（共 ${totalAcc} 账号，就绪 ${readyAcc}${expCount ? `，掉登录 ${expCount}` : ''}）`,
+          );
+          if (this.config.autoReloginExpired && expCount > 0) {
+            this.#maybeTriggerAutoRelogin(expiredAccounts);
+          }
+        }
+        this.#emitState();
+        return {
+          total: results.length,
+          connected: okCount,
+          failed: results.length - okCount,
+          totalExpired: expiredAccounts.length,
+          expiredAccounts,
+          results,
+        };
+      } finally {
+        this.syncing = false;
+        this._syncAllPromise = null;
+        this.#emitState();
+      }
+    })();
+
+    this._syncAllPromise = run;
+    return run;
+  }
+
+  #maybeTriggerAutoRelogin(expiredAccounts) {
+    if (this.paused) return;
+    const now = Date.now();
+    const eligible = [];
+    for (const exp of expiredAccounts) {
+      if (!exp.enabled || !exp.canAutoRelogin || !exp.taskId || exp.inFlight) continue;
+      const task = this.tasks.find((t) => t.id === exp.taskId);
+      if (!task) continue;
+      if ((task.consecutiveAutoReloginFails || 0) >= MAX_AUTO_RELOGIN_FAILS) {
+        if (task.lastAutoReloginFailAt && now - task.lastAutoReloginFailAt < AUTO_RELOGIN_FAIL_COOLDOWN_MS) {
+          continue;
+        }
+        task.consecutiveAutoReloginFails = 0;
+      }
+      eligible.push(exp);
+    }
+    if (eligible.length === 0) return;
+
+    const queuedIds = [];
+    const seenTaskIds = new Set();
+    for (const exp of eligible) {
+      if (seenTaskIds.has(exp.taskId)) continue;
+      const task = this.tasks.find((t) => t.id === exp.taskId);
+      if (!task || task.id === this.currentTaskId) continue;
+      seenTaskIds.add(task.id);
+      task.serverId = exp.serverId;
+      task.resolvedServerId = null;
+      task.resolvedServerName = null;
+      task.status = 'pending';
+      task.error = null;
+      task.forceUpdateOnDuplicate = true;
+      task.autoReloginTriggered = true;
+      task.stepMessage = `定时同步检测到「${exp.serverName}」掉登录，等待自动重登`;
+      task.updatedAt = new Date().toISOString();
+      queuedIds.push(task.id);
+    }
+    if (queuedIds.length === 0) return;
+    this.#saveTasks();
+    this.log('warn', `[自动补登] 已将 ${queuedIds.length} 个掉登录账号加入自动重登流程`);
+    if (this.running) {
+      if (this.runTargetIds) {
+        for (const id of queuedIds) this.runTargetIds.add(id);
+      }
+    } else {
+      this.runTargetIds = new Set(queuedIds);
+      this.paused = false;
+      this.#runLoop().catch((err) => {
+        this.log('error', `自动补登流水线异常：${err?.message || err}`);
+      });
+    }
+    this.#emitState();
+  }
+
+  async reloginExpiredAccounts({
+    serverId = null,
+    email = null,
+    accountId = null,
+    syncFirst = false,
+    start = true,
+  } = {}) {
+    if (syncFirst) {
+      if (serverId) await this.syncServer(serverId);
+      else await this.syncAllServers({ includeDisabled: true, source: 'manual' });
+    }
+
+    const normEmail = typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
+    const allExpired = this.getExpiredAccounts({ serverId });
+    const matched = allExpired.filter((x) => {
+      if (accountId && x.accountId !== accountId) return false;
+      if (normEmail && x.normalizedEmail !== normEmail) return false;
+      return true;
+    });
+
+    if (matched.length === 0) {
+      throw new Error(normEmail
+        ? `未在远端检测到 ${email} 处于掉登录状态，请先同步最新状态`
+        : '当前未检测到处于掉登录（已失效）状态的远端账号');
+    }
+
+    const missingCredentials = [];
+    const queuedTasks = [];
+    const seenTaskIds = new Set();
+
+    for (const exp of matched) {
+      if (!exp.canAutoRelogin || !exp.taskId) {
+        missingCredentials.push({
+          serverId: exp.serverId,
+          serverName: exp.serverName,
+          accountId: exp.accountId,
+          email: exp.email,
+          label: exp.label,
+          reason: exp.taskId ? '本地任务缺少密码' : '本地队列未保存该账号凭据',
+        });
+        continue;
+      }
+      if (seenTaskIds.has(exp.taskId)) continue;
+      const task = this.tasks.find((t) => t.id === exp.taskId);
+      if (!task) continue;
+      seenTaskIds.add(task.id);
+      if (task.id === this.currentTaskId) {
+        queuedTasks.push(task);
+        continue;
+      }
+      task.serverId = exp.serverId;
+      task.resolvedServerId = null;
+      task.resolvedServerName = null;
+      task.status = 'pending';
+      task.error = null;
+      task.forceUpdateOnDuplicate = true;
+      task.autoReloginTriggered = false;
+      task.consecutiveAutoReloginFails = 0;
+      task.lastAutoReloginFailAt = null;
+      task.stepMessage = `远端「${exp.serverName}」掉登录，等待重新登录`;
+      task.updatedAt = new Date().toISOString();
+      queuedTasks.push(task);
+    }
+
+    if (queuedTasks.length === 0) {
+      throw new Error(`检测到 ${matched.length} 个掉登录账号，但本地队列均未保存其登录密码，请先导入或编辑补充凭据`);
+    }
+
+    this.#saveTasks();
+    const targetIds = queuedTasks.map((t) => t.id);
+    let started = false;
+    if (start) {
+      if (this.running) {
+        if (this.runTargetIds) {
+          for (const id of targetIds) this.runTargetIds.add(id);
+        }
+        this.paused = false;
+        started = true;
+      } else {
+        this.runTargetIds = new Set(targetIds);
+        this.paused = false;
+        started = true;
+        this.#runLoop().catch((err) => {
+          this.log('error', `掉线重登流水线异常：${err?.message || err}`);
+        });
+      }
+    }
+
+    this.log(
+      'info',
+      `已发起掉线重登：匹配 ${matched.length} 个，已排入 ${queuedTasks.length} 个${missingCredentials.length ? `，缺本地凭据 ${missingCredentials.length} 个` : ''}`,
+    );
+    this.#emitState();
+
+    return {
+      matched: matched.length,
+      queued: queuedTasks.length,
+      started,
+      missingCredentials,
+      taskIds: targetIds,
+    };
   }
 
   // ---- 服务器分配策略 ----
@@ -809,6 +1288,8 @@ export class LoginPipelineManager {
           existing.error = null;
           existing.stepMessage = '等待执行';
         }
+        existing.consecutiveAutoReloginFails = 0;
+        existing.lastAutoReloginFailAt = null;
         existing.updatedAt = new Date().toISOString();
         updatedInQueue += 1;
       } else if (!existing) {
@@ -828,6 +1309,10 @@ export class LoginPipelineManager {
           exitIp: null,
           exitLoc: null,
           backupPath: null,
+          forceUpdateOnDuplicate: false,
+          autoReloginTriggered: false,
+          consecutiveAutoReloginFails: 0,
+          lastAutoReloginFailAt: null,
           updatedAt: new Date().toISOString(),
         });
         added += 1;
@@ -944,6 +1429,8 @@ export class LoginPipelineManager {
       task.exitLoc = null;
     }
     task.serverId = nextServerId;
+    task.consecutiveAutoReloginFails = 0;
+    task.lastAutoReloginFailAt = null;
     if (patch.resetStatus) {
       task.status = 'pending';
       task.stepMessage = '等待执行';
@@ -1090,6 +1577,7 @@ export class LoginPipelineManager {
     if (this.#enabledServers().length === 0 && !this.tasks.some((t) => t.serverId && this.#findServer(t.serverId))) {
       throw new Error('请先添加并启用至少一台远端 gptProvider 服务器');
     }
+    this.runTargetIds = null;
     this.paused = false;
     if (!this.running) {
       this.#runLoop().catch((err) => {
@@ -1113,10 +1601,15 @@ export class LoginPipelineManager {
     }
   }
 
-  async runSingleTask(id) {
+  async runSingleTask(id, { serverId = null, forceUpdate = false } = {}) {
     if (this.running) throw new Error('已有任务正在执行，请等待完成或先暂停队列');
     const task = this.tasks.find((t) => t.id === id);
     if (!task) throw new Error('任务不存在');
+    if (serverId) {
+      const explicit = this.#findServer(serverId);
+      if (!explicit) throw new Error('目标服务器不存在');
+      task.serverId = explicit.id;
+    }
     const previewServer = task.serverId ? this.#findServer(task.serverId) : this.#pickServerByStrategy(this.config.dispatchStrategy);
     if (!previewServer || !previewServer.baseUrl || !previewServer.adminToken) {
       throw new Error('请先配置远端 gptProvider 服务器地址与管理口令并保存');
@@ -1125,11 +1618,15 @@ export class LoginPipelineManager {
     task.error = null;
     task.resolvedServerId = null;
     task.resolvedServerName = null;
+    task.consecutiveAutoReloginFails = 0;
+    task.lastAutoReloginFailAt = null;
+    task.autoReloginTriggered = false;
+    if (forceUpdate) task.forceUpdateOnDuplicate = true;
     this.paused = true;
     this.running = true;
     this.#emitState();
     try {
-      await this.#executeTask(task);
+      await this.#runOneTask(task);
     } finally {
       this.running = false;
       this.paused = false;
@@ -1138,6 +1635,49 @@ export class LoginPipelineManager {
       this.manualPrompt = null;
       this.#emitState();
     }
+  }
+
+  async #runOneTask(task) {
+    if (this._taskExecutor) {
+      const wasAutoRelogin = Boolean(task.autoReloginTriggered);
+      this.currentTaskId = task.id;
+      this.#emitState();
+      try {
+        await this._taskExecutor(task, this);
+        task.forceUpdateOnDuplicate = false;
+        task.autoReloginTriggered = false;
+        if (task.status === 'success' || task.status === 'skipped') {
+          task.consecutiveAutoReloginFails = 0;
+          task.lastAutoReloginFailAt = null;
+        } else if (wasAutoRelogin && (task.status === 'failed' || task.status === 'cancelled')) {
+          task.consecutiveAutoReloginFails = (task.consecutiveAutoReloginFails || 0) + 1;
+          task.lastAutoReloginFailAt = Date.now();
+        }
+      } catch (err) {
+        task.forceUpdateOnDuplicate = false;
+        task.autoReloginTriggered = false;
+        if (wasAutoRelogin) {
+          task.consecutiveAutoReloginFails = (task.consecutiveAutoReloginFails || 0) + 1;
+          task.lastAutoReloginFailAt = Date.now();
+        }
+        this.#setTaskState(task, 'failed', '失败', { error: err?.message || String(err) });
+      } finally {
+        this.currentTaskId = null;
+        this.#saveTasks();
+        this.#emitState();
+      }
+      return;
+    }
+    return this.#executeTask(task);
+  }
+
+  resolveEffectiveOnDuplicate(task, serverId) {
+    if (task?.forceUpdateOnDuplicate) return 'update';
+    if (this.config.onDuplicate === 'skip' && serverId) {
+      const remoteBefore = this.serverStates.get(serverId)?.emails?.get(task.normalizedEmail) || null;
+      if (remoteBefore?.isExpired) return 'update';
+    }
+    return this.config.onDuplicate;
   }
 
   async importBundlesToRemote(items, { serverId = null } = {}) {
@@ -1166,13 +1706,17 @@ export class LoginPipelineManager {
         await Promise.all(unsynced.map((s) => this.syncServer(s.id).catch(() => {})));
       }
       while (!this.paused) {
-        const next = this.tasks.find((t) => t.status === 'pending');
+        const next = this.runTargetIds
+          ? this.tasks.find((t) => this.runTargetIds.has(t.id) && t.status === 'pending')
+          : this.tasks.find((t) => t.status === 'pending');
         if (!next) break;
-        await this.#executeTask(next);
+        if (this.runTargetIds) this.runTargetIds.delete(next.id);
+        await this.#runOneTask(next);
       }
       this.log('info', this.paused ? '流水线已暂停' : '流水线队列执行完毕');
     } finally {
       this.running = false;
+      this.runTargetIds = null;
       this.currentTaskId = null;
       this.currentAbort = null;
       this.manualPrompt = null;
@@ -1217,6 +1761,7 @@ export class LoginPipelineManager {
     let proxyBridge = null;
     let browser = null;
     let timeoutTimer = null;
+    const wasAutoRelogin = Boolean(task.autoReloginTriggered);
 
     const timeoutMs = (Number(this.config.loginTimeoutSec) || 240) * 1000;
     timeoutTimer = setTimeout(() => {
@@ -1253,14 +1798,18 @@ export class LoginPipelineManager {
 
       if (ctrl.signal.aborted) throw ctrl.signal.reason;
 
-      // 2. 向目标远端 gptProvider 发起 OAuth 流水线启动（自动按邮箱预去重）
+      // 2. 向目标远端 gptProvider 发起 OAuth 流水线启动（自动按邮箱预去重；掉登录账号自动按更新凭据处理）
+      const effectiveOnDuplicate = this.resolveEffectiveOnDuplicate(task, server.id);
+      if (effectiveOnDuplicate === 'update' && this.config.onDuplicate === 'skip') {
+        this.log('info', `${tag} 远端同邮箱账号已掉登录，自动采用「更新已有账号凭据」模式重新登录`);
+      }
       this.#setTaskState(task, 'starting_oauth', `正在向「${server.name}」申请 OAuth 登录链接…`);
       const started = await gateway.startPipelineLogin({
         email: task.email,
         label: task.label,
         proxy: task.proxy,
         proxyProtocol: this.config.proxyProtocol,
-        onDuplicate: this.config.onDuplicate,
+        onDuplicate: effectiveOnDuplicate,
       });
 
       if (started.action === 'skipped') {
@@ -1376,7 +1925,7 @@ export class LoginPipelineManager {
       const done = await gateway.submitLoginCallback(remoteAccountId, {
         callbackUrl: callbackResult.callbackUrl,
         dedupeByEmail: true,
-        onDuplicate: this.config.onDuplicate,
+        onDuplicate: effectiveOnDuplicate,
         isNew: isNewRemoteAccount,
       });
 
@@ -1385,21 +1934,33 @@ export class LoginPipelineManager {
       const finalEmail = finalAccount.email || task.email;
       const finalAction = done.action || (isNewRemoteAccount ? 'created' : 'updated');
 
-      // 更新该服务器的本地邮箱缓存与计数
+      // 更新该服务器的本地邮箱缓存与计数（同时清除已失效标记）
       const st = this.serverStates.get(server.id);
       if (st && finalEmail) {
-        const key = finalEmail.toLowerCase();
-        const hadEmail = st.emails.has(key);
-        st.emails.set(key, {
+        const updatedSummary = summarizeRemoteAccount({
+          ...finalAccount,
           id: finalAccount.id || remoteAccountId,
+          email: finalEmail,
           status: finalAccount.status || 'ready',
           label: finalAccount.label || task.label,
           planType: finalAccount.planType || null,
+          error: null,
         });
-        if (!hadEmail && finalAction === 'created') {
+        const key = updatedSummary.normalizedEmail;
+        const hadEmail = st.emails.has(key);
+        st.emails.set(key, updatedSummary);
+        if (Array.isArray(st.accounts)) {
+          const idx = st.accounts.findIndex((a) => a.id === updatedSummary.id || (key && a.normalizedEmail === key));
+          if (idx >= 0) st.accounts[idx] = updatedSummary;
+          else st.accounts.push(updatedSummary);
+          st.totalAccounts = st.accounts.length;
+          st.readyAccounts = st.accounts.filter((a) => a.status === 'ready').length;
+          st.expiredAccounts = st.accounts.filter((a) => a.isExpired).length;
+        } else if (!hadEmail && finalAction === 'created') {
           st.totalAccounts = (st.totalAccounts || 0) + 1;
           st.readyAccounts = (st.readyAccounts || 0) + 1;
         }
+        this._knownExpiredKeys.delete(`${server.id}:${updatedSummary.id}`);
       }
 
       // 8. 可选：导出授权 JSON 备份到本地（多服务器时按服务器名分目录保存）
@@ -1433,14 +1994,27 @@ export class LoginPipelineManager {
         remoteAccountId: finalAccount.id || remoteAccountId,
         planType: finalAccount.planType || null,
         backupPath,
+        forceUpdateOnDuplicate: false,
+        autoReloginTriggered: false,
+        consecutiveAutoReloginFails: 0,
+        lastAutoReloginFailAt: null,
         error: null,
       });
       this.log('info', `[${server.name}][${finalEmail}] 完成：${actionText}（套餐：${finalAccount.planType || '未知'}）`);
+      // 登录完成后静默同步一次目标服务器，保证掉登录统计与远端实时状态完全一致
+      await this.syncServer(server.id, { quiet: true, source: 'post-login' }).catch(() => {});
     } catch (err) {
       const msg = err?.message || String(err);
       const isCancelled = /手动跳过|取消/.test(msg);
+      const nextAutoFails = wasAutoRelogin
+        ? (Number(task.consecutiveAutoReloginFails) || 0) + 1
+        : (Number(task.consecutiveAutoReloginFails) || 0);
       this.#setTaskState(task, isCancelled ? 'cancelled' : 'failed', isCancelled ? '已跳过' : '失败', {
         error: msg,
+        forceUpdateOnDuplicate: false,
+        autoReloginTriggered: false,
+        consecutiveAutoReloginFails: nextAutoFails,
+        ...(wasAutoRelogin ? { lastAutoReloginFailAt: Date.now() } : {}),
       });
       const prefix = server ? `[${server.name}][${task.email}]` : `[${task.email}]`;
       this.log(isCancelled ? 'warn' : 'error', `${prefix} ${msg}`);

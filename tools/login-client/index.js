@@ -65,6 +65,7 @@ export function createClientServer({ pipeline = new LoginPipelineManager() } = {
       }
     });
   });
+  server.on('close', () => pipeline.dispose());
   return { server, pipeline };
 }
 
@@ -86,6 +87,24 @@ async function handleRequest(req, res, pipeline) {
 
   if (method === 'GET' && pathname === '/api/state') {
     return sendJson(res, 200, pipeline.snapshot());
+  }
+
+  if (method === 'GET' && pathname === '/api/expired') {
+    const serverId = url.searchParams.get('serverId') || null;
+    const syncParam = url.searchParams.get('sync');
+    if (syncParam === '1' || syncParam === 'true') {
+      if (serverId) await pipeline.syncServer(serverId);
+      else await pipeline.syncAllServers({ includeDisabled: true, source: 'manual' });
+    }
+    const items = pipeline.getExpiredAccounts({ serverId });
+    return sendJson(res, 200, {
+      ok: true,
+      total: items.length,
+      reloginable: items.filter((x) => x.canAutoRelogin).length,
+      lastSyncAt: pipeline.lastSyncAt,
+      nextSyncAt: pipeline.nextSyncAt,
+      items,
+    });
   }
 
   if (method === 'GET' && pathname === '/api/events') {
@@ -178,6 +197,18 @@ async function handleRequest(req, res, pipeline) {
     return sendJson(res, 200, { ok: true, ...result });
   }
 
+  if (method === 'POST' && pathname === '/api/tasks/relogin-expired') {
+    const body = await readJsonBody(req);
+    const result = await pipeline.reloginExpiredAccounts({
+      serverId: body?.serverId || null,
+      email: body?.email || null,
+      accountId: body?.accountId || null,
+      syncFirst: Boolean(body?.syncFirst),
+      start: body?.start !== false,
+    });
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
   const taskMatch = /^\/api\/tasks\/([^/]+?)(?:\/(run))?$/.exec(pathname);
   if (taskMatch) {
     const taskId = decodeURIComponent(taskMatch[1]);
@@ -198,7 +229,11 @@ async function handleRequest(req, res, pipeline) {
       if (pipeline.running) {
         return sendJson(res, 409, { ok: false, error: '已有任务正在运行中，请稍候或先跳过当前任务' });
       }
-      pipeline.runSingleTask(taskId).catch((err) => {
+      const body = await readJsonBody(req);
+      pipeline.runSingleTask(taskId, {
+        serverId: body?.serverId || null,
+        forceUpdate: Boolean(body?.forceUpdate),
+      }).catch((err) => {
         pipeline.log('error', `单条任务执行异常：${err?.message || err}`);
       });
       return sendJson(res, 200, { ok: true });
@@ -284,11 +319,13 @@ if (isDirectRun) {
     console.log('  gptProvider 多节点远端 OAuth 流水线自动登录客户端已启动');
     console.log(`  本机控制台地址：${url}`);
     console.log(`  已恢复持久化队列：${pipeline.tasks.length} 条任务，已配置服务器：${pipeline.config.servers.length} 台`);
+    console.log(`  登录状态同步：${pipeline.config.autoSyncEnabled ? `已开启（每 ${pipeline.config.autoSyncIntervalMin} 分钟自动同步）` : '已关闭（仅手动同步）'}`);
     console.log('  说明：仅绑定 127.0.0.1，队列凭据已 AES-256-GCM 加密保存在本机');
     console.log('===============================================================');
     console.log('');
+    pipeline.startAutoSync();
     if (pipeline.config.servers.length > 0) {
-      pipeline.syncAllServers().catch(() => {});
+      pipeline.syncAllServers({ includeDisabled: true, source: 'manual' }).catch(() => {});
     }
     if (open) openBrowserUrl(url);
   });
