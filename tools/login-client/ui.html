@@ -29,7 +29,7 @@
     color: var(--text);
     font: 14px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
-  .wrap { max-width: 1520px; margin: 0 auto; padding: 20px 24px 48px; }
+  .wrap { width: 100%; max-width: 1880px; margin: 0 auto; padding: 20px 20px 48px; }
   .topbar {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
     gap: 14px; margin-bottom: 18px;
@@ -124,7 +124,7 @@
     outline: none;
   }
   .input:focus, .select:focus, textarea:focus { border-color: var(--accent); }
-  .select.sm-sel { padding: 4px 8px; font-size: 12px; min-width: 155px; max-width: 220px; }
+  .select.sm-sel { padding: 4px 8px; font-size: 12px; min-width: 118px; max-width: 185px; }
   textarea { min-height: 170px; resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; }
   .mono { font-family: var(--mono); }
   .small { font-size: 12px; }
@@ -170,7 +170,7 @@
 
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
   th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
   tr.active-row { background: rgba(56, 189, 248, 0.08); }
   tr.expired-row { background: rgba(248, 113, 113, 0.07); }
@@ -180,7 +180,7 @@
   .totp-code { font-weight: 700; letter-spacing: 0.08em; color: var(--accent); font-size: 13.5px; }
   .totp-sec { font-size: 11px; color: var(--muted); }
 
-  .label-cell { min-width: 132px; max-width: 220px; }
+  .label-cell { min-width: 112px; max-width: 180px; }
   .label-view {
     width: 100%;
     background: transparent;
@@ -231,7 +231,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    min-width: 140px;
+    min-width: 120px;
   }
   .label-editor .input {
     padding: 4px 7px;
@@ -1015,7 +1015,7 @@ function renderTaskRows(s) {
       ? `<span class="totp-box"><span class="totp-code">${esc(t.totpPreview.code)}</span><span class="totp-sec">${esc(t.totpPreview.remainingSeconds)}s</span></span>`
       : '<span class="muted small">未配置</span>';
     const proxyHtml = t.hasProxy
-      ? `<div class="mono small">${esc(t.proxyMasked)}</div>${t.exitIp ? `<div class="small muted">出口 ${esc(t.exitIp)}${t.exitLoc ? ` (${esc(t.exitLoc)})` : ''}</div>` : ''}`
+      ? `<div class="mono small" style="overflow-wrap:anywhere">${esc(t.proxyMasked)}</div>${t.exitIp ? `<div class="small muted">出口 ${esc(t.exitIp)}${t.exitLoc ? ` (${esc(t.exitLoc)})` : ''}</div>` : ''}`
       : '<span class="muted small">本机直连</span>';
     const detailParts = [];
     if (isExpired && ['success', 'skipped'].includes(t.status)) {
@@ -1032,16 +1032,16 @@ function renderTaskRows(s) {
 
     return `<tr class="${isActive ? 'active-row' : (isExpired ? 'expired-row' : '')}">
       <td>
-        <div class="mono" style="font-weight:600">${esc(t.email)}</div>
+        <div class="mono" style="font-weight:600;overflow-wrap:anywhere">${esc(t.email)}</div>
       </td>
       ${renderTaskLabelCell(t, isActive)}
       <td>${renderTaskServerCell(t, s.servers, isActive)}</td>
       <td>${remoteMatchBadge(t)}</td>
-      <td>${totpHtml}</td>
+      <td style="white-space:nowrap">${totpHtml}</td>
       <td>${proxyHtml}</td>
       <td>
         <div>${statusPill(t)}</div>
-        <div class="small muted" style="margin-top:4px;max-width:340px">${detailParts.join(' · ')}</div>
+        <div class="small muted" style="margin-top:4px;max-width:300px;overflow-wrap:anywhere">${detailParts.join(' · ')}</div>
       </td>
       <td style="white-space:nowrap">
         <button class="btn sm" data-edit="${esc(t.id)}" ${isActive ? 'disabled' : ''}>编辑</button>
