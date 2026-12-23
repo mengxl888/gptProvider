@@ -1429,8 +1429,11 @@ export class LoginPipelineManager {
       task.exitLoc = null;
     }
     task.serverId = nextServerId;
-    task.consecutiveAutoReloginFails = 0;
-    task.lastAutoReloginFailAt = null;
+    const isLabelOnly = Object.keys(patch).every((k) => k === 'label');
+    if (!isLabelOnly) {
+      task.consecutiveAutoReloginFails = 0;
+      task.lastAutoReloginFailAt = null;
+    }
     if (patch.resetStatus) {
       task.status = 'pending';
       task.stepMessage = '等待执行';

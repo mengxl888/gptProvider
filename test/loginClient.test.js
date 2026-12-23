@@ -286,6 +286,9 @@ test('probeProxy auto-detects gost-style HTTP CONNECT proxy when configured as s
 
 test('login client UI inline JS compiles cleanly and server protects loopback host & masks secrets', async (t) => {
   const html = fs.readFileSync(path.resolve('tools/login-client/ui.html'), 'utf8');
+  assert.match(html, /<th>账号邮箱<\/th>\s*<th>备注<\/th>/);
+  assert.match(html, /colspan="8"/);
+  assert.equal(html.includes('colspan="7"'), false);
   const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
   assert.ok(scriptMatch, 'ui.html should contain an inline <script> block');
   assert.doesNotThrow(() => new Function(scriptMatch[1]));
@@ -1044,6 +1047,10 @@ test('auto-sync scheduler updates nextSyncAt and autoReloginExpired respects fai
   assert.equal(pipeline.tasks[1].status, 'success');
 
   // 用户手动编辑修正凭据后，应重置退避计数并允许再次自动重登
+  pipeline.updateTask(pipeline.tasks[0].id, { label: '快速备注' });
+  assert.equal(pipeline.tasks[0].label, '快速备注');
+  assert.equal(pipeline.tasks[0].consecutiveAutoReloginFails, 2);
+
   pipeline.updateTask(pipeline.tasks[0].id, { password: 'FixedPassword!' });
   assert.equal(pipeline.tasks[0].consecutiveAutoReloginFails, 0);
 });

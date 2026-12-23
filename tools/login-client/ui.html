@@ -180,6 +180,86 @@
   .totp-code { font-weight: 700; letter-spacing: 0.08em; color: var(--accent); font-size: 13.5px; }
   .totp-sec { font-size: 11px; color: var(--muted); }
 
+  .label-cell { min-width: 132px; max-width: 220px; }
+  .label-view {
+    width: 100%;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    padding: 4px 6px;
+    margin: -4px -6px;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    transition: background .15s, border-color .15s;
+  }
+  .label-view:hover:not(:disabled) {
+    background: rgba(148, 163, 184, 0.08);
+    border-color: var(--border);
+  }
+  .label-view:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+    background: rgba(56, 189, 248, 0.08);
+  }
+  .label-view:disabled { cursor: not-allowed; opacity: 0.6; }
+  .label-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+  .label-text.is-empty { color: var(--muted); font-size: 12px; opacity: 0.72; }
+  .label-edit-icon {
+    color: var(--muted);
+    font-size: 11px;
+    opacity: 0;
+    flex-shrink: 0;
+    transition: opacity .15s;
+  }
+  .label-view:hover:not(:disabled) .label-edit-icon,
+  .label-view:focus-visible .label-edit-icon,
+  .label-view.is-empty .label-edit-icon { opacity: 0.85; }
+  .label-editor {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 140px;
+  }
+  .label-editor .input {
+    padding: 4px 7px;
+    font-size: 12.5px;
+    border-radius: 6px;
+    min-width: 96px;
+  }
+  .label-act {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 6px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .label-act.save { border-color: rgba(52, 211, 153, 0.5); color: var(--ok); }
+  .label-act.save:hover:not(:disabled) { background: var(--ok-bg); }
+  .label-act.cancel:hover:not(:disabled) { background: rgba(148, 163, 184, 0.16); }
+  .label-act:disabled { opacity: 0.45; cursor: not-allowed; }
+
   .logs {
     background: #070b15;
     border: 1px solid var(--border);
@@ -364,7 +444,8 @@
       <table>
         <thead>
           <tr>
-            <th>账号邮箱 / 备注</th>
+            <th>账号邮箱</th>
+            <th>备注</th>
             <th>目标服务器</th>
             <th>远端登录状态 / 去重预检</th>
             <th>谷歌 2FA（实时）</th>
@@ -374,7 +455,7 @@
           </tr>
         </thead>
         <tbody id="task-tbody">
-          <tr><td colspan="7" class="empty">队列为空，请点击「批量导入账号列表」添加 GPT 账号、密码、谷歌 2FA 与代理。</td></tr>
+          <tr><td colspan="8" class="empty">队列为空，请点击「批量导入账号列表」添加 GPT 账号、密码、谷歌 2FA 与代理。</td></tr>
         </tbody>
       </table>
     </div>
@@ -595,6 +676,8 @@ let state = null;
 let configDirty = false;
 let editingServerId = null;
 let editingTaskId = null;
+let inlineLabelEdit = null;
+let tbodyRenderDeferred = false;
 let toastTimer = null;
 
 function esc(s) {
@@ -897,6 +980,145 @@ function renderTaskServerCell(task, servers, isActive) {
   return `<select class="select sm-sel" data-set-server="${esc(task.id)}">${opts.join('')}</select>`;
 }
 
+function renderTaskLabelCell(task, isActive) {
+  const display = task.label && task.label !== task.email ? task.label : '';
+  const isEditing = inlineLabelEdit && inlineLabelEdit.taskId === task.id;
+  if (isEditing) {
+    return `<td class="label-cell">
+      <div class="label-editor" data-label-editor="${esc(task.id)}">
+        <input class="input" type="text" maxlength="200" data-label-input="${esc(task.id)}" value="${esc(inlineLabelEdit.value)}" placeholder="输入备注（留空清空）" ${inlineLabelEdit.saving ? 'disabled' : ''} autocomplete="off" spellcheck="false">
+        <button type="button" class="label-act save" data-label-save="${esc(task.id)}" title="保存 (Enter)" ${inlineLabelEdit.saving ? 'disabled' : ''}>✓</button>
+        <button type="button" class="label-act cancel" data-label-cancel="${esc(task.id)}" title="取消 (Esc)" ${inlineLabelEdit.saving ? 'disabled' : ''}>×</button>
+      </div>
+    </td>`;
+  }
+  const emptyCls = display ? '' : 'is-empty';
+  return `<td class="label-cell">
+    <button type="button" class="label-view ${emptyCls}" data-label-edit="${esc(task.id)}" title="${display ? esc(`${display}（点击快速编辑）`) : '点击添加备注'}" ${isActive ? 'disabled' : ''}>
+      <span class="label-text ${emptyCls}">${display ? esc(display) : '添加备注'}</span>
+      <span class="label-edit-icon" aria-hidden="true">✎</span>
+    </button>
+  </td>`;
+}
+
+function renderTaskRows(s) {
+  const tbody = $('task-tbody');
+  if (!s.tasks || !s.tasks.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">队列为空，请点击「批量导入账号列表」添加 GPT 账号、密码、谷歌 2FA 与代理。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = s.tasks.map((t) => {
+    const isActive = t.id === s.currentTaskId;
+    const isExpired = Boolean(t.remoteExpired);
+    const firstExpSrv = t.remoteExpiredServers?.[0] || null;
+    const totpHtml = t.totpPreview
+      ? `<span class="totp-box"><span class="totp-code">${esc(t.totpPreview.code)}</span><span class="totp-sec">${esc(t.totpPreview.remainingSeconds)}s</span></span>`
+      : '<span class="muted small">未配置</span>';
+    const proxyHtml = t.hasProxy
+      ? `<div class="mono small">${esc(t.proxyMasked)}</div>${t.exitIp ? `<div class="small muted">出口 ${esc(t.exitIp)}${t.exitLoc ? ` (${esc(t.exitLoc)})` : ''}</div>` : ''}`
+      : '<span class="muted small">本机直连</span>';
+    const detailParts = [];
+    if (isExpired && ['success', 'skipped'].includes(t.status)) {
+      detailParts.push('<span style="color:var(--err);font-weight:600">远端登录已失效，需重新登录</span>');
+    }
+    if (t.stepMessage) detailParts.push(esc(t.stepMessage));
+    if (t.planType) detailParts.push(`套餐：${esc(t.planType)}`);
+    if (t.error) detailParts.push(`<span style="color:var(--err)">${esc(t.error)}</span>`);
+    if (t.backupPath) detailParts.push(`<span class="muted">备份：${esc(t.backupPath)}</span>`);
+
+    const runBtnHtml = isExpired && firstExpSrv
+      ? `<button class="btn sm warn" data-relogin-srv="${esc(firstExpSrv.serverId)}" data-relogin-email="${esc(t.email)}" data-relogin-acc="${esc(firstExpSrv.accountId || '')}" ${isActive ? 'disabled' : ''}>重新登录</button>`
+      : `<button class="btn sm" data-run="${esc(t.id)}" ${s.running ? 'disabled' : ''}>单独运行</button>`;
+
+    return `<tr class="${isActive ? 'active-row' : (isExpired ? 'expired-row' : '')}">
+      <td>
+        <div class="mono" style="font-weight:600">${esc(t.email)}</div>
+      </td>
+      ${renderTaskLabelCell(t, isActive)}
+      <td>${renderTaskServerCell(t, s.servers, isActive)}</td>
+      <td>${remoteMatchBadge(t)}</td>
+      <td>${totpHtml}</td>
+      <td>${proxyHtml}</td>
+      <td>
+        <div>${statusPill(t)}</div>
+        <div class="small muted" style="margin-top:4px;max-width:340px">${detailParts.join(' · ')}</div>
+      </td>
+      <td style="white-space:nowrap">
+        <button class="btn sm" data-edit="${esc(t.id)}" ${isActive ? 'disabled' : ''}>编辑</button>
+        ${runBtnHtml}
+        <button class="btn sm danger" data-del="${esc(t.id)}" ${isActive ? 'disabled' : ''}>删除</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function flushTaskRows() {
+  tbodyRenderDeferred = false;
+  if (state) renderTaskRows(state);
+}
+
+function startInlineLabelEdit(taskId) {
+  const task = (state?.tasks || []).find((x) => x.id === taskId);
+  if (!task || task.id === state?.currentTaskId) return;
+  const original = task.label && task.label !== task.email ? task.label : '';
+  inlineLabelEdit = { taskId, original, value: original, saving: false };
+  renderTaskRows(state);
+  const input = document.querySelector(`[data-label-input="${CSS.escape(taskId)}"]`);
+  if (input) {
+    input.focus();
+    input.select();
+  }
+}
+
+function cancelInlineLabelEdit(taskId = null) {
+  if (!inlineLabelEdit) return;
+  if (taskId && inlineLabelEdit.taskId !== taskId) return;
+  if (inlineLabelEdit.saving) return;
+  inlineLabelEdit = null;
+  flushTaskRows();
+}
+
+async function commitInlineLabelEdit(taskId = null) {
+  const edit = inlineLabelEdit;
+  if (!edit || edit.saving) return;
+  if (taskId && edit.taskId !== taskId) return;
+  const nextVal = String(edit.value || '').trim().slice(0, 200);
+  if (nextVal === edit.original) {
+    inlineLabelEdit = null;
+    flushTaskRows();
+    return;
+  }
+  edit.saving = true;
+  const input = document.querySelector(`[data-label-input="${CSS.escape(edit.taskId)}"]`);
+  const editor = document.querySelector(`[data-label-editor="${CSS.escape(edit.taskId)}"]`);
+  if (input) input.disabled = true;
+  if (editor) editor.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+  try {
+    const res = await api('PATCH', `/api/tasks/${encodeURIComponent(edit.taskId)}`, { label: nextVal });
+    const localTask = (state?.tasks || []).find((x) => x.id === edit.taskId);
+    if (localTask && res.task) {
+      localTask.label = res.task.label;
+    }
+    if (inlineLabelEdit === edit) {
+      inlineLabelEdit = null;
+      flushTaskRows();
+    } else if (!inlineLabelEdit && tbodyRenderDeferred) {
+      flushTaskRows();
+    }
+    showToast(nextVal ? '备注已更新' : '备注已清空');
+  } catch (err) {
+    edit.saving = false;
+    if (inlineLabelEdit === edit) {
+      if (input) {
+        input.disabled = false;
+        input.focus();
+      }
+      if (editor) editor.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+    }
+    showToast(err.message, 'err');
+  }
+}
+
 function renderLogs(logs) {
   const box = $('log-box');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -987,53 +1209,11 @@ function render(s) {
     ? `一键重登掉线账号 (${reloginableExpired})`
     : `掉线账号缺凭据 (${totalExpired})`;
 
-  const tbody = $('task-tbody');
-  if (!s.tasks || !s.tasks.length) {
-    tbody.innerHTML = '<tr><td colspan="7" class="empty">队列为空，请点击「批量导入账号列表」添加 GPT 账号、密码、谷歌 2FA 与代理。</td></tr>';
+  // 行内编辑备注期间暂停重建表格，避免 SSE / 轮询打断输入与中文输入法
+  if (inlineLabelEdit) {
+    tbodyRenderDeferred = true;
   } else {
-    tbody.innerHTML = s.tasks.map((t) => {
-      const isActive = t.id === s.currentTaskId;
-      const isExpired = Boolean(t.remoteExpired);
-      const firstExpSrv = t.remoteExpiredServers?.[0] || null;
-      const totpHtml = t.totpPreview
-        ? `<span class="totp-box"><span class="totp-code">${esc(t.totpPreview.code)}</span><span class="totp-sec">${esc(t.totpPreview.remainingSeconds)}s</span></span>`
-        : '<span class="muted small">未配置</span>';
-      const proxyHtml = t.hasProxy
-        ? `<div class="mono small">${esc(t.proxyMasked)}</div>${t.exitIp ? `<div class="small muted">出口 ${esc(t.exitIp)}${t.exitLoc ? ` (${esc(t.exitLoc)})` : ''}</div>` : ''}`
-        : '<span class="muted small">本机直连</span>';
-      const detailParts = [];
-      if (isExpired && ['success', 'skipped'].includes(t.status)) {
-        detailParts.push('<span style="color:var(--err);font-weight:600">远端登录已失效，需重新登录</span>');
-      }
-      if (t.stepMessage) detailParts.push(esc(t.stepMessage));
-      if (t.planType) detailParts.push(`套餐：${esc(t.planType)}`);
-      if (t.error) detailParts.push(`<span style="color:var(--err)">${esc(t.error)}</span>`);
-      if (t.backupPath) detailParts.push(`<span class="muted">备份：${esc(t.backupPath)}</span>`);
-
-      const runBtnHtml = isExpired && firstExpSrv
-        ? `<button class="btn sm warn" data-relogin-srv="${esc(firstExpSrv.serverId)}" data-relogin-email="${esc(t.email)}" data-relogin-acc="${esc(firstExpSrv.accountId || '')}" ${isActive ? 'disabled' : ''}>重新登录</button>`
-        : `<button class="btn sm" data-run="${esc(t.id)}" ${s.running ? 'disabled' : ''}>单独运行</button>`;
-
-      return `<tr class="${isActive ? 'active-row' : (isExpired ? 'expired-row' : '')}">
-        <td>
-          <div class="mono" style="font-weight:600">${esc(t.email)}</div>
-          <div class="small muted">${esc(t.label !== t.email ? t.label : '')}</div>
-        </td>
-        <td>${renderTaskServerCell(t, s.servers, isActive)}</td>
-        <td>${remoteMatchBadge(t)}</td>
-        <td>${totpHtml}</td>
-        <td>${proxyHtml}</td>
-        <td>
-          <div>${statusPill(t)}</div>
-          <div class="small muted" style="margin-top:4px;max-width:340px">${detailParts.join(' · ')}</div>
-        </td>
-        <td style="white-space:nowrap">
-          <button class="btn sm" data-edit="${esc(t.id)}" ${isActive ? 'disabled' : ''}>编辑</button>
-          ${runBtnHtml}
-          <button class="btn sm danger" data-del="${esc(t.id)}" ${isActive ? 'disabled' : ''}>删除</button>
-        </td>
-      </tr>`;
-    }).join('');
+    renderTaskRows(s);
   }
 
   renderLogs(s.logs);
@@ -1243,7 +1423,40 @@ $('btn-clear-all').onclick = async () => {
   } catch (err) { showToast(err.message, 'err'); }
 };
 
-// ---- 队列表格行内改派服务器 / 运行 / 删除 ----
+// ---- 队列表格行内编辑备注 / 改派服务器 / 运行 / 删除 ----
+$('task-tbody').addEventListener('input', (e) => {
+  const inp = e.target.closest('[data-label-input]');
+  if (inp && inlineLabelEdit && inlineLabelEdit.taskId === inp.dataset.labelInput) {
+    inlineLabelEdit.value = inp.value;
+  }
+});
+
+$('task-tbody').addEventListener('keydown', (e) => {
+  const inp = e.target.closest('[data-label-input]');
+  if (!inp || e.isComposing) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    commitInlineLabelEdit(inp.dataset.labelInput);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    cancelInlineLabelEdit(inp.dataset.labelInput);
+  }
+});
+
+$('task-tbody').addEventListener('mousedown', (e) => {
+  if (e.target.closest('.label-act')) {
+    e.preventDefault();
+  }
+});
+
+$('task-tbody').addEventListener('focusout', (e) => {
+  const inp = e.target.closest('[data-label-input]');
+  if (!inp || !inlineLabelEdit || inlineLabelEdit.taskId !== inp.dataset.labelInput) return;
+  const editor = inp.closest('[data-label-editor]');
+  if (e.relatedTarget && editor && editor.contains(e.relatedTarget)) return;
+  commitInlineLabelEdit(inp.dataset.labelInput);
+});
+
 $('task-tbody').addEventListener('change', async (e) => {
   const sel = e.target.closest('[data-set-server]');
   if (!sel) return;
@@ -1257,6 +1470,21 @@ $('task-tbody').addEventListener('change', async (e) => {
 });
 
 $('task-tbody').addEventListener('click', async (e) => {
+  const labelSaveBtn = e.target.closest('[data-label-save]');
+  if (labelSaveBtn) {
+    await commitInlineLabelEdit(labelSaveBtn.dataset.labelSave);
+    return;
+  }
+  const labelCancelBtn = e.target.closest('[data-label-cancel]');
+  if (labelCancelBtn) {
+    cancelInlineLabelEdit(labelCancelBtn.dataset.labelCancel);
+    return;
+  }
+  const labelEditBtn = e.target.closest('[data-label-edit]');
+  if (labelEditBtn) {
+    startInlineLabelEdit(labelEditBtn.dataset.labelEdit);
+    return;
+  }
   const reloginBtn = e.target.closest('[data-relogin-srv]');
   if (reloginBtn) {
     await triggerReloginExpired({
