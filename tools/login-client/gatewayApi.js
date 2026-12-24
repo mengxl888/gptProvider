@@ -5,6 +5,8 @@
 //     （/state + /accounts + PATCH /accounts/:id + /login + /login-callback + /cancel-login + DELETE），
 //     同样支持按邮箱去重，无需先升级远端即可立刻使用。
 
+import { maskProxyUrl, normalizeProxyUrl, parseProxyUrl } from './proxyBridge.js';
+
 function normalizeEmail(email) {
   return typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : null;
 }
@@ -44,7 +46,7 @@ export class GatewayApiClient {
     this.fetch = fetchImpl;
   }
 
-  async #request(method, apiPath, body = undefined, { timeoutMs = 60_000 } = {}) {
+  async #request(method, apiPath, body = undefined, { timeoutMs = 60_000, signal = null } = {}) {
     if (!this.baseUrl) throw new Error('请先填写远端 gptProvider 服务地址');
     if (!this.adminToken) throw new Error('请先填写远端 gptProvider 管理口令');
 
@@ -59,15 +61,21 @@ export class GatewayApiClient {
       payload = JSON.stringify(body);
     }
 
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([timeoutSignal, signal])
+      : (signal || timeoutSignal);
+
     let res;
     try {
       res = await this.fetch(url, {
         method,
         headers,
         body: payload,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: combinedSignal,
       });
     } catch (err) {
+      if (signal?.aborted) throw signal.reason || err;
       throw new Error(`无法连接远端 gptProvider（${this.baseUrl}）：${err?.message || err}`);
     }
 
@@ -91,6 +99,71 @@ export class GatewayApiClient {
 
   async getState() {
     return this.#request('GET', '/admin/api/state', undefined, { timeoutMs: 15_000 });
+  }
+
+  async #testProxyOnce(canonicalProxy, proxyProtocol, { signal = null } = {}) {
+    try {
+      const data = await this.#request('POST', '/admin/api/accounts/proxy-test', {
+        proxy: canonicalProxy,
+        proxyProtocol,
+      }, { timeoutMs: 22_000, signal });
+      return data?.check || null;
+    } catch (err) {
+      if (isUnknownRouteError(err)) {
+        err.code = 'remote_proxy_test_unsupported';
+      }
+      throw err;
+    }
+  }
+
+  async testProxy({ proxy, proxyProtocol = 'socks5', autoDetectProtocol = true, signal = null } = {}) {
+    const canonical = normalizeProxyUrl(proxy, { defaultProtocol: proxyProtocol });
+    if (!canonical) throw new Error('请先填写代理地址');
+    const originalProto = parseProxyUrl(canonical).protocol;
+    const isSocks5 = originalProto === 'socks5' || originalProto === 'socks5h';
+
+    const formatResult = (check, resolvedUrl, autoSwitchedFrom = null) => {
+      const resolvedProto = parseProxyUrl(resolvedUrl).protocol;
+      return {
+        ok: Boolean(check?.ok),
+        via: 'remote',
+        proxy: check?.proxy?.masked || maskProxyUrl(resolvedUrl),
+        resolvedProxyUrl: resolvedUrl,
+        detectedProtocol: check?.proxy?.protocol || resolvedProto,
+        ...(autoSwitchedFrom ? { autoSwitchedFrom } : {}),
+        ip: check?.ip || null,
+        loc: check?.loc || null,
+        colo: check?.colo || null,
+        latencyMs: check?.latencyMs ?? null,
+        ...(check?.ok ? {} : { error: check?.error || '远端代理检测失败' }),
+      };
+    };
+
+    const first = await this.#testProxyOnce(canonical, originalProto, { signal });
+    if (first?.ok) return formatResult(first, canonical);
+    if (signal?.aborted) throw signal.reason || new Error('代理检测已取消');
+
+    let firstErr = first?.error || '远端代理检测失败';
+    if (autoDetectProtocol && isSocks5 && /超时|HTTP 代理|协议不匹配|非 SOCKS5|407/i.test(firstErr)) {
+      const altHttp = canonical.replace(/^socks5h?:\/\//i, 'http://');
+      try {
+        const alt = await this.#testProxyOnce(altHttp, 'http', { signal });
+        if (alt?.ok) return formatResult(alt, altHttp, originalProto);
+        if (alt?.error && /407/.test(alt.error)) firstErr = alt.error;
+      } catch (altErr) {
+        if (signal?.aborted) throw altErr;
+      }
+    } else if (autoDetectProtocol && originalProto === 'http' && /无效响应|SOCKS5|超时|关闭|断开/i.test(firstErr)) {
+      const altSocks = canonical.replace(/^http:\/\//i, 'socks5://');
+      try {
+        const alt = await this.#testProxyOnce(altSocks, 'socks5', { signal });
+        if (alt?.ok) return formatResult(alt, altSocks, originalProto);
+      } catch (altErr) {
+        if (signal?.aborted) throw altErr;
+      }
+    }
+
+    return formatResult({ ...(first || {}), ok: false, error: firstErr }, canonical);
   }
 
   async startPipelineLogin({ email, label, proxy, proxyProtocol = 'socks5', onDuplicate = 'update' }) {

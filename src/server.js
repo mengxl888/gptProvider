@@ -5,6 +5,7 @@ import path from 'node:path';
 import { handleAdmin } from './admin/routes.js';
 import { AlertMonitor } from './alerts.js';
 import { AccountManager, httpError } from './codex/accounts.js';
+import { handleProxyTunnelUpgrade } from './codex/proxyTunnel.js';
 import { CodexRuntime } from './codex/runtime.js';
 import { ItemReferenceCache } from './codex/itemReferenceCache.js';
 import { CodexResponsesProxy } from './codex/responsesProxy.js';
@@ -103,6 +104,16 @@ const server = http.createServer((req, res) => {
   const rejection = requestBodyRejection(req);
   if (rejection) return sendError(res, rejection);
   route(req, res).catch((err) => sendError(res, err));
+});
+
+server.on('upgrade', (req, socket, head) => {
+  handleProxyTunnelUpgrade(req, socket, head, {
+    isAllowedHost: (hostHeader) => isAllowedHostHeader(hostHeader),
+    verifyAdminToken: (token) => safeEqual(token, store.data.adminToken),
+    allowPrivateTargets: !exposedBeyondLoopback(),
+  }).catch(() => {
+    try { socket.destroy(); } catch {}
+  });
 });
 
 async function route(req, res) {

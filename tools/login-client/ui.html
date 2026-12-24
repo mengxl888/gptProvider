@@ -396,6 +396,10 @@
         </select>
       </div>
       <div class="field">
+        <label for="cfg-upstream-proxy">本地前置代理（可选，本机连不上海外代理时串联本机 Clash / sing-box 端口）</label>
+        <input id="cfg-upstream-proxy" class="input mono" autocomplete="off" spellcheck="false" placeholder="留空自动处理，例 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808">
+      </div>
+      <div class="field">
         <label for="cfg-browser">本地浏览器路径（留空自动探测 Chrome / Edge）</label>
         <input id="cfg-browser" class="input mono" list="browser-candidates" placeholder="留空自动探测本机 Chrome / Edge">
         <datalist id="browser-candidates"></datalist>
@@ -412,7 +416,7 @@
     <div class="checks">
       <label><input id="cfg-auto-sync" type="checkbox" checked> 开启定时自动同步远端登录状态（默认每 5 分钟）</label>
       <label><input id="cfg-auto-relogin" type="checkbox"> 定时同步检测到掉登录时，自动调用浏览器重登（仅本地已有凭据账号）</label>
-      <label><input id="cfg-probe" type="checkbox" checked> 登录前本地探测代理连通性与出口 IP（自动识别 HTTP / SOCKS5 协议）</label>
+      <label><input id="cfg-probe" type="checkbox" checked> 登录前探测代理连通性与出口 IP（本机无法直连时自动回退目标服务器校验）</label>
       <label><input id="cfg-backup" type="checkbox"> 成功后导出授权 JSON 备份到本地目录（多服务器按名称分目录）</label>
       <input id="cfg-backup-dir" class="input mono small" style="max-width:340px" placeholder="本地授权 JSON 备份目录">
     </div>
@@ -738,6 +742,7 @@ function collectConfigForm() {
     dispatchStrategy: $('cfg-dispatch').value,
     onDuplicate: $('cfg-dedupe').value,
     proxyProtocol: $('cfg-proto').value,
+    localUpstreamProxy: $('cfg-upstream-proxy').value.trim(),
     browserPath: $('cfg-browser').value.trim(),
     loginTimeoutSec: Number($('cfg-timeout').value) || 240,
     autoSyncEnabled: $('cfg-auto-sync').checked,
@@ -754,6 +759,7 @@ function fillConfigForm(cfg, browsers) {
   $('cfg-dispatch').value = cfg.dispatchStrategy || 'default';
   $('cfg-dedupe').value = cfg.onDuplicate || 'update';
   $('cfg-proto').value = cfg.proxyProtocol || 'socks5';
+  $('cfg-upstream-proxy').value = cfg.localUpstreamProxy || '';
   $('cfg-browser').value = cfg.browserPath || '';
   $('cfg-timeout').value = cfg.loginTimeoutSec || 240;
   $('cfg-auto-sync').checked = cfg.autoSyncEnabled !== false;
@@ -1219,7 +1225,7 @@ function render(s) {
   renderLogs(s.logs);
 }
 
-for (const id of ['cfg-dispatch', 'cfg-dedupe', 'cfg-proto', 'cfg-browser', 'cfg-timeout', 'cfg-sync-interval', 'cfg-auto-sync', 'cfg-auto-relogin', 'cfg-probe', 'cfg-backup', 'cfg-backup-dir']) {
+for (const id of ['cfg-dispatch', 'cfg-dedupe', 'cfg-proto', 'cfg-upstream-proxy', 'cfg-browser', 'cfg-timeout', 'cfg-sync-interval', 'cfg-auto-sync', 'cfg-auto-relogin', 'cfg-probe', 'cfg-backup', 'cfg-backup-dir']) {
   $(id).addEventListener('input', () => { configDirty = true; });
   $(id).addEventListener('change', () => { configDirty = true; });
 }
@@ -1591,18 +1597,25 @@ $('edit-proxy-test').onclick = async () => {
   btn.disabled = true;
   msg.hidden = false;
   msg.style.color = 'var(--muted)';
-  msg.textContent = '正在探测代理连通性与出口 IP（自动兼容 HTTP / SOCKS5）…';
+  msg.textContent = '正在探测代理连通性与出口 IP（本机不可达时自动改由目标服务器校验）…';
   try {
+    const editServerId = $('edit-server-id').value;
     const res = await api('POST', '/api/proxy/test', {
       taskId: editingTaskId,
       proxy: $('edit-clear-proxy').checked ? '' : $('edit-proxy').value.trim(),
       proxyProtocol: $('edit-proxy-proto').value,
+      serverId: editServerId === 'auto' ? null : editServerId,
     });
     const c = res.check || {};
     if (c.ok) {
       msg.style.color = 'var(--ok)';
       const switched = c.autoSwitchedFrom ? `（已自动识别为 ${(c.detectedProtocol || '').toUpperCase()} 代理）` : '';
-      msg.textContent = `代理可用${switched} · 出口 IP：${c.ip || '已连通'}${c.loc ? ` (${c.loc})` : ''} · ${c.latencyMs}ms`;
+      const viaNote = c.via === 'remote'
+        ? `（远端「${c.serverName || '目标服'}」校验通过，本机无法直连，登录时将自动中转或回退本机网络打开授权页）`
+        : c.via === 'local-upstream'
+          ? '（经本地前置代理连通）'
+          : '';
+      msg.textContent = `代理可用${switched}${viaNote} · 出口 IP：${c.ip || '已连通'}${c.loc ? ` (${c.loc})` : ''} · ${c.latencyMs ?? '?'}ms`;
       if (c.autoSwitchedFrom && c.proxy) {
         $('edit-proxy').value = c.proxy;
         if (c.detectedProtocol) $('edit-proxy-proto').value = c.detectedProtocol;

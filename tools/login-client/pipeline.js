@@ -10,7 +10,13 @@ import { assistOAuthLogin, detectBrowserCandidates, launchIsolatedBrowser } from
 import { parseExpectedOAuthCallback, startLocalCallbackServer } from './callbackServer.js';
 import { GatewayApiClient, normalizeBaseUrl } from './gatewayApi.js';
 import { parseAccountsInput } from './parser.js';
-import { maskProxyUrl, normalizeProxyUrl, probeProxy, startLocalProxyBridge } from './proxyBridge.js';
+import {
+  maskProxyUrl,
+  normalizeProxyUrl,
+  probeProxy,
+  probeRemoteGatewayTunnel,
+  startLocalProxyBridge,
+} from './proxyBridge.js';
 import { generateTotp, validateTotpSecret } from './totp.js';
 
 const CLIENT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -26,6 +32,7 @@ const DEFAULT_CONFIG = {
   dispatchStrategy: 'default',
   onDuplicate: 'update',
   proxyProtocol: 'socks5',
+  localUpstreamProxy: '',
   probeProxyBeforeLogin: true,
   saveLocalBackup: false,
   backupDir: DEFAULT_BACKUP_DIR,
@@ -142,6 +149,7 @@ export class LoginPipelineManager {
     this._autoSyncActive = false;
     this._autoSyncTimer = null;
     this._knownExpiredKeys = new Set();
+    this._remoteTunnelSupport = new Map(); // cacheKey -> { supported, checkedAt }
   }
 
   #ensureStorageKey() {
@@ -299,6 +307,15 @@ export class LoginPipelineManager {
     const syncMin = Number(cfg.autoSyncIntervalMin);
     cfg.autoSyncIntervalMin = Number.isFinite(syncMin) && syncMin >= 1 && syncMin <= 1440 ? Math.round(syncMin) : 5;
     cfg.autoReloginExpired = Boolean(cfg.autoReloginExpired);
+    if (typeof cfg.localUpstreamProxy === 'string' && cfg.localUpstreamProxy.trim()) {
+      try {
+        cfg.localUpstreamProxy = normalizeProxyUrl(cfg.localUpstreamProxy.trim(), { defaultProtocol: 'http' }) || '';
+      } catch {
+        cfg.localUpstreamProxy = '';
+      }
+    } else {
+      cfg.localUpstreamProxy = '';
+    }
     delete cfg.baseUrl;
     delete cfg.adminToken;
     return cfg;
@@ -509,6 +526,7 @@ export class LoginPipelineManager {
         dispatchStrategy: this.config.dispatchStrategy,
         onDuplicate: this.config.onDuplicate,
         proxyProtocol: this.config.proxyProtocol,
+        localUpstreamProxy: this.config.localUpstreamProxy ? maskProxyUrl(this.config.localUpstreamProxy) : '',
         probeProxyBeforeLogin: this.config.probeProxyBeforeLogin,
         saveLocalBackup: this.config.saveLocalBackup,
         backupDir: this.config.backupDir,
@@ -741,7 +759,12 @@ export class LoginPipelineManager {
     if (patch.setDefault) {
       this.config.defaultServerId = server.id;
     }
-    if (urlChanged) this.serverStates.delete(server.id);
+    if (urlChanged) {
+      this.serverStates.delete(server.id);
+      for (const k of [...this._remoteTunnelSupport.keys()]) {
+        if (k.startsWith(`${server.id}|`)) this._remoteTunnelSupport.delete(k);
+      }
+    }
     this.#saveConfig();
     this.#emitState();
     return this.#publicServer(server);
@@ -826,6 +849,15 @@ export class LoginPipelineManager {
     }
     if ('proxyProtocol' in patch && ['socks5', 'socks5h', 'http', 'https', 'socks4'].includes(patch.proxyProtocol)) {
       next.proxyProtocol = patch.proxyProtocol;
+    }
+    if ('localUpstreamProxy' in patch) {
+      const rawUpstream = String(patch.localUpstreamProxy || '').trim();
+      next.localUpstreamProxy = rawUpstream
+        ? (normalizeProxyUrl(rawUpstream, {
+            defaultProtocol: 'http',
+            existingProxy: this.config.localUpstreamProxy || null,
+          }) || '')
+        : '';
     }
     if ('probeProxyBeforeLogin' in patch) next.probeProxyBeforeLogin = Boolean(patch.probeProxyBeforeLogin);
     if ('saveLocalBackup' in patch) next.saveLocalBackup = Boolean(patch.saveLocalBackup);
@@ -1447,7 +1479,137 @@ export class LoginPipelineManager {
     return this.#publicTask(task);
   }
 
-  async testTaskProxy(taskId, { proxy = '', proxyProtocol = '' } = {}) {
+  #effectiveLocalUpstreamProxy() {
+    if (this.config.localUpstreamProxy) return this.config.localUpstreamProxy;
+    const envRaw = String(process.env.LOGIN_CLIENT_UPSTREAM_PROXY || '').trim();
+    if (!envRaw) return null;
+    try {
+      return normalizeProxyUrl(envRaw, { defaultProtocol: 'http' });
+    } catch {
+      return null;
+    }
+  }
+
+  async #resolveRemoteTunnel(server, proxyUrl, { signal = null } = {}) {
+    if (!server?.baseUrl || !server?.adminToken || !proxyUrl) return null;
+    const appVersion = this.serverStates.get(server.id)?.appVersion || '';
+    const cacheKey = `${server.id}|${server.baseUrl}|${appVersion}`;
+    const cached = this._remoteTunnelSupport.get(cacheKey);
+    if (cached) {
+      if (cached.supported) {
+        return { baseUrl: server.baseUrl, adminToken: server.adminToken };
+      }
+      if (Date.now() - cached.checkedAt < 10 * 60_000) {
+        return null;
+      }
+    }
+    const probe = await probeRemoteGatewayTunnel({
+      baseUrl: server.baseUrl,
+      adminToken: server.adminToken,
+      proxyUrl,
+      timeoutMs: 6_000,
+      signal,
+    });
+    if (!probe.supported) {
+      this._remoteTunnelSupport.set(cacheKey, { supported: false, checkedAt: Date.now() });
+      return null;
+    }
+    if (probe.ok) {
+      this._remoteTunnelSupport.set(cacheKey, { supported: true, checkedAt: Date.now() });
+      return { baseUrl: server.baseUrl, adminToken: server.adminToken };
+    }
+    return null;
+  }
+
+  async probeProxyWithFallback(proxyUrl, {
+    server = null,
+    timeoutMs = 15_000,
+    probeUrl = undefined,
+    autoDetectProtocol = true,
+    signal = null,
+  } = {}) {
+    const canonical = normalizeProxyUrl(proxyUrl, { defaultProtocol: this.config.proxyProtocol || 'socks5' });
+    if (!canonical) throw new Error('请先输入要测试的代理地址');
+    const viaProxyUrl = this.#effectiveLocalUpstreamProxy();
+    const canFallbackRemote = Boolean(server?.baseUrl && server?.adminToken);
+
+    // 当存在远端目标服务器可兜底校验时，缩短本机超时（避免被本地 TUN / 防火墙黑洞拖满 20 秒）
+    const localTimeoutMs = canFallbackRemote
+      ? (viaProxyUrl ? Math.min(timeoutMs, 10_000) : Math.min(timeoutMs, 5_500))
+      : timeoutMs;
+    const localGreetMs = canFallbackRemote
+      ? (viaProxyUrl ? 4_500 : 3_000)
+      : 0;
+
+    const localRes = await probeProxy(canonical, {
+      ...(probeUrl ? { probeUrl } : {}),
+      timeoutMs: localTimeoutMs,
+      greetTimeoutMs: localGreetMs,
+      autoDetectProtocol,
+      viaProxyUrl,
+      signal,
+    });
+    if (signal?.aborted) throw signal.reason || new Error('代理检测已取消');
+    if (localRes.ok) {
+      return {
+        ...localRes,
+        localReachable: true,
+        via: viaProxyUrl ? 'local-upstream' : 'local',
+        serverId: null,
+        serverName: null,
+      };
+    }
+
+    if (!canFallbackRemote) {
+      return {
+        ...localRes,
+        localReachable: false,
+        via: viaProxyUrl ? 'local-upstream' : 'local',
+      };
+    }
+
+    try {
+      const remoteRes = await this.#gatewayFor(server).testProxy({
+        proxy: canonical,
+        proxyProtocol: this.config.proxyProtocol || 'socks5',
+        autoDetectProtocol,
+        signal,
+      });
+      if (remoteRes.ok) {
+        return {
+          ...remoteRes,
+          ok: true,
+          localReachable: false,
+          remoteReachable: true,
+          via: 'remote',
+          serverId: server.id,
+          serverName: server.name,
+          localError: localRes.error || null,
+        };
+      }
+      return {
+        ...remoteRes,
+        ok: false,
+        localReachable: false,
+        remoteReachable: false,
+        via: 'remote',
+        serverId: server.id,
+        serverName: server.name,
+        localError: localRes.error || null,
+        remoteError: remoteRes.error || null,
+        error: `本机与目标服务器「${server.name}」均无法连通该代理（远端：${remoteRes.error || '连接失败'}；本机：${localRes.error || '连接失败'}）`,
+      };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return {
+        ...localRes,
+        localReachable: false,
+        via: viaProxyUrl ? 'local-upstream' : 'local',
+      };
+    }
+  }
+
+  async testTaskProxy(taskId, { proxy = '', proxyProtocol = '', serverId = null } = {}) {
     const task = taskId ? this.tasks.find((t) => t.id === taskId) : null;
     const raw = String(proxy || '').trim();
     const target = raw
@@ -1457,7 +1619,13 @@ export class LoginPipelineManager {
         })
       : (task?.proxy || null);
     if (!target) throw new Error('请先输入要测试的代理地址');
-    return probeProxy(target, { timeoutMs: 15_000, autoDetectProtocol: true });
+    const explicitServer = serverId && serverId !== 'auto' ? this.#findServer(serverId) : null;
+    const server = explicitServer
+      || (task?.serverId ? this.#findServer(task.serverId) : null)
+      || this.#defaultServer()
+      || this.#enabledServers()[0]
+      || null;
+    return this.probeProxyWithFallback(target, { server, timeoutMs: 15_000, autoDetectProtocol: true });
   }
 
   setTaskServer(taskId, serverId) {
@@ -1779,13 +1947,20 @@ export class LoginPipelineManager {
       gateway = this.#gatewayFor(server);
       const tag = `[${server.name}][${task.email}]`;
 
-      // 1. 代理测活（可选，自动识别 SOCKS5 / HTTP 协议并无缝切换）
+      // 1. 代理测活（本机优先；若本机被 TUN / 防火墙拦截无法直连海外代理，自动改由目标服务器测活并识别 HTTP/SOCKS5 协议）
+      let proxyLocalReachable = false;
+      const localUpstreamProxy = this.#effectiveLocalUpstreamProxy();
       if (task.proxy && this.config.probeProxyBeforeLogin) {
         this.#setTaskState(task, 'checking_proxy', `正在测试代理连通性（目标：${server.name}）…`, { error: null });
-        this.log('info', `${tag} 测试本地代理 ${task.proxyMasked}`);
-        const probe = await probeProxy(task.proxy, { timeoutMs: 15_000, autoDetectProtocol: true });
+        this.log('info', `${tag} 测试代理 ${task.proxyMasked}${localUpstreamProxy ? '（经本地前置代理）' : ''}`);
+        const probe = await this.probeProxyWithFallback(task.proxy, {
+          server,
+          timeoutMs: 15_000,
+          autoDetectProtocol: true,
+          signal: ctrl.signal,
+        });
         if (!probe.ok) {
-          throw new Error(`本地代理不可用：${probe.error}`);
+          throw new Error(`代理不可用：${probe.error}`);
         }
         if (probe.resolvedProxyUrl && probe.resolvedProxyUrl !== task.proxy) {
           const fromProto = (probe.autoSwitchedFrom || task.proxy.split('://')[0]).toUpperCase();
@@ -1796,7 +1971,28 @@ export class LoginPipelineManager {
         }
         task.exitIp = probe.ip;
         task.exitLoc = probe.loc;
-        this.log('info', `${tag} 代理连通：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs}ms`);
+        proxyLocalReachable = Boolean(probe.localReachable);
+        if (probe.via === 'remote') {
+          this.log(
+            'warn',
+            `${tag} 本机网络无法直连该代理（${probe.localError || '握手超时'}），已由目标服务器「${server.name}」验证连通：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs ?? '?'}ms`,
+          );
+        } else {
+          this.log(
+            'info',
+            `${tag} 代理连通${probe.via === 'local-upstream' ? '（经本地前置代理）' : ''}：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs ?? '?'}ms`,
+          );
+        }
+      } else if (task.proxy) {
+        const quickLocal = await probeProxy(task.proxy, {
+          timeoutMs: 4_500,
+          greetTimeoutMs: 2_500,
+          autoDetectProtocol: false,
+          viaProxyUrl: localUpstreamProxy,
+          signal: ctrl.signal,
+        }).catch(() => ({ ok: false }));
+        if (ctrl.signal.aborted) throw ctrl.signal.reason;
+        proxyLocalReachable = Boolean(quickLocal?.ok);
       }
 
       if (ctrl.signal.aborted) throw ctrl.signal.reason;
@@ -1846,10 +2042,25 @@ export class LoginPipelineManager {
       });
       this.log('info', `${tag} 本机已监听回调 127.0.0.1:${expected.port}${expected.pathname}`);
 
-      // 4. 启动本机代理桥供本地浏览器使用
+      // 4. 启动本机代理桥供本地浏览器使用：
+      //    - 本机可达：直连（或经本地前置代理链）接入账号专属代理；
+      //    - 本机不可达但远端可达：优先经目标服务器 proxy-tunnel 中转；若远端未升级，本地浏览器改走本机网络完成授权（远端账号仍严格绑定专属代理）。
       if (task.proxy) {
-        proxyBridge = await startLocalProxyBridge(task.proxy);
-        this.log('info', `${tag} 本地代理桥已就绪 ${proxyBridge.url} → ${task.proxyMasked}`);
+        if (proxyLocalReachable) {
+          proxyBridge = await startLocalProxyBridge(task.proxy, { viaProxyUrl: localUpstreamProxy });
+          this.log('info', `${tag} 本地代理桥已就绪 ${proxyBridge.url} → ${task.proxyMasked}${localUpstreamProxy ? '（经本地前置代理）' : ''}`);
+        } else {
+          const remoteTunnel = await this.#resolveRemoteTunnel(server, task.proxy, { signal: ctrl.signal });
+          if (remoteTunnel) {
+            proxyBridge = await startLocalProxyBridge(task.proxy, { remoteTunnel });
+            this.log('info', `${tag} 本地代理桥已启用远端中转 ${proxyBridge.url} → 「${server.name}」 → ${task.proxyMasked}`);
+          } else if (localUpstreamProxy) {
+            proxyBridge = await startLocalProxyBridge(localUpstreamProxy);
+            this.log('warn', `${tag} 本机无法直连 ${task.proxyMasked} 且「${server.name}」尚未启用远端隧道，本地浏览器将经本地前置代理完成授权（远端账号与令牌换取仍严格绑定 ${task.proxyMasked}）`);
+          } else {
+            this.log('warn', `${tag} 本机无法直连 ${task.proxyMasked} 且「${server.name}」尚未启用远端隧道，本地浏览器将使用本机网络完成授权（远端账号与令牌换取仍严格绑定 ${task.proxyMasked}）`);
+          }
+        }
       }
 
       // 5. 启动独立隔离的可见本地浏览器打开 ChatGPT OAuth 授权页

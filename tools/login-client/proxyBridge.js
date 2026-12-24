@@ -240,6 +240,43 @@ function connectRawSocket(host, port, { useTls = false, timeoutMs = DEFAULT_CONN
   });
 }
 
+function upgradeSocketToTls(socket, host, { timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      try { socket.destroy(); } catch {}
+      return reject(signal.reason || new Error('连接已取消'));
+    }
+    let settled = false;
+    const tlsSock = tls.connect({
+      socket,
+      servername: net.isIP(host) ? undefined : host,
+    });
+    const done = (err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      tlsSock.off('error', onErr);
+      tlsSock.off('secureConnect', onSecure);
+      if (err) {
+        try { tlsSock.destroy(); } catch {}
+        reject(err);
+      } else {
+        resolve(res);
+      }
+    };
+    const onErr = (err) => done(err);
+    const onSecure = () => done(null, tlsSock);
+    const onAbort = () => done(signal.reason || new Error('代理连接已取消'));
+    const timer = setTimeout(() => done(new Error(`HTTPS 代理 TLS 握手超时（${timeoutMs}ms）`)), timeoutMs);
+    timer.unref?.();
+
+    tlsSock.once('error', onErr);
+    tlsSock.once('secureConnect', onSecure);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
 function encodeSocks5Address(host) {
   const ipType = net.isIP(host);
   if (ipType === 4) {
@@ -367,8 +404,9 @@ async function handshakeSocks4(socket, proxy, targetHost, targetPort) {
   }
 }
 
-async function handshakeHttpConnect(socket, proxy, targetHost, targetPort) {
+async function handshakeHttpConnect(socket, proxy, targetHost, targetPort, { greetTimeoutMs = 0 } = {}) {
   const reader = createSocketReader(socket);
+  let greetTimer = null;
   try {
     const authority = `${formatHost(targetHost)}:${targetPort}`;
     const lines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`, 'Proxy-Connection: Keep-Alive'];
@@ -377,7 +415,16 @@ async function handshakeHttpConnect(socket, proxy, targetHost, targetPort) {
       lines.push(`Proxy-Authorization: Basic ${token}`);
     }
     socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+    if (greetTimeoutMs > 0) {
+      greetTimer = setTimeout(() => {
+        const err = new Error(`HTTP 代理握手响应超时（${greetTimeoutMs}ms）`);
+        err.code = 'http_greet_timeout';
+        try { socket.destroy(err); } catch {}
+      }, greetTimeoutMs);
+      greetTimer.unref?.();
+    }
     const rawHeader = (await reader.readUntil('\r\n\r\n')).toString('latin1');
+    if (greetTimer) { clearTimeout(greetTimer); greetTimer = null; }
     const statusLine = rawHeader.split('\r\n')[0] || '';
     const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(statusLine);
     const status = match ? Number(match[1]) : 0;
@@ -390,16 +437,32 @@ async function handshakeHttpConnect(socket, proxy, targetHost, targetPort) {
     reader.detach();
     return socket;
   } catch (err) {
+    if (greetTimer) clearTimeout(greetTimer);
     reader.detach();
     try { socket.destroy(); } catch {}
     throw err;
   }
 }
 
-export async function connectThroughProxy(proxyUrl, targetHost, targetPort, { timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, greetTimeoutMs = 0, signal } = {}) {
+export async function connectThroughProxy(proxyUrl, targetHost, targetPort, {
+  timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+  greetTimeoutMs = 0,
+  viaProxyUrl = null,
+  signal,
+} = {}) {
   const proxy = parseProxyUrl(proxyUrl);
   const useTls = proxy.protocol === 'https';
-  const socket = await connectRawSocket(proxy.host, proxy.port, { useTls, timeoutMs, signal });
+  let socket;
+  const canonicalVia = viaProxyUrl ? normalizeProxyUrl(viaProxyUrl) : null;
+  if (canonicalVia && canonicalVia !== formatCanonicalProxyUrl(proxy)) {
+    const carrier = await connectThroughProxy(canonicalVia, proxy.host, proxy.port, {
+      timeoutMs,
+      signal,
+    });
+    socket = useTls ? await upgradeSocketToTls(carrier, proxy.host, { timeoutMs, signal }) : carrier;
+  } else {
+    socket = await connectRawSocket(proxy.host, proxy.port, { useTls, timeoutMs, signal });
+  }
   socket.setNoDelay?.(true);
 
   const handshakeTimer = setTimeout(() => {
@@ -413,37 +476,209 @@ export async function connectThroughProxy(proxyUrl, targetHost, targetPort, { ti
     if (proxy.protocol === 'socks4' || proxy.protocol === 'socks4a') {
       return await handshakeSocks4(socket, proxy, targetHost, targetPort);
     }
-    return await handshakeHttpConnect(socket, proxy, targetHost, targetPort);
+    return await handshakeHttpConnect(socket, proxy, targetHost, targetPort, { greetTimeoutMs });
   } finally {
     clearTimeout(handshakeTimer);
   }
 }
 
+export function connectThroughRemoteGatewayTunnel({
+  baseUrl,
+  adminToken,
+  proxyUrl,
+  targetHost,
+  targetPort,
+  timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+  signal,
+} = {}) {
+  const canonicalProxy = normalizeProxyUrl(proxyUrl);
+  if (!canonicalProxy) return Promise.reject(badProxy('代理地址不能为空'));
+  const gatewayUrl = new URL(`${String(baseUrl || '').replace(/\/+$/, '')}/admin/api/accounts/proxy-tunnel`);
+  const isSecure = gatewayUrl.protocol === 'https:';
+  const mod = isSecure ? https : http;
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error('连接已取消'));
+    let settled = false;
+    const req = mod.request({
+      protocol: gatewayUrl.protocol,
+      hostname: gatewayUrl.hostname.startsWith('[') && gatewayUrl.hostname.endsWith(']')
+        ? gatewayUrl.hostname.slice(1, -1)
+        : gatewayUrl.hostname,
+      port: Number(gatewayUrl.port) || (isSecure ? 443 : 80),
+      path: `${gatewayUrl.pathname}${gatewayUrl.search}`,
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${String(adminToken || '').trim()}`,
+        connection: 'Upgrade',
+        upgrade: 'gptprovider-proxy-tunnel',
+        'x-proxy-url': Buffer.from(canonicalProxy, 'utf8').toString('base64'),
+        'x-target-host': String(targetHost || ''),
+        'x-target-port': String(targetPort || ''),
+      },
+    });
+
+    const done = (err, sock) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      if (err) {
+        try { req.destroy(); } catch {}
+        try { sock?.destroy(); } catch {}
+        reject(err);
+      } else {
+        resolve(sock);
+      }
+    };
+
+    const onAbort = () => done(signal.reason || new Error('远端隧道连接已取消'));
+    const timer = setTimeout(() => done(new Error(`远端代理中转连接超时（${timeoutMs}ms）`)), timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+
+    req.once('upgrade', (res, socket, head) => {
+      if ((res.statusCode || 0) !== 101) {
+        const err = new Error(`远端代理中转握手失败（HTTP ${res.statusCode || 0}）`);
+        err.status = res.statusCode || 502;
+        return done(err, socket);
+      }
+      socket.setNoDelay?.(true);
+      if (head && head.length > 0) socket.unshift(head);
+      done(null, socket);
+    });
+
+    req.once('response', (res) => {
+      const chunks = [];
+      res.on('data', (c) => {
+        if (chunks.length < 16) chunks.push(c);
+      });
+      res.on('end', () => {
+        const rawText = Buffer.concat(chunks).toString('utf8').trim();
+        let detail = rawText;
+        try {
+          const parsed = JSON.parse(rawText);
+          detail = parsed?.error?.message || parsed?.message || rawText;
+        } catch {}
+        const status = res.statusCode || 502;
+        const err = new Error(detail || `远端代理中转返回 HTTP ${status}`);
+        err.status = status;
+        if (status === 404 || status === 405 || status === 501) {
+          err.code = 'remote_tunnel_unsupported';
+        }
+        done(err);
+      });
+      res.on('error', (err) => done(err));
+    });
+
+    req.once('error', (err) => done(err));
+    req.end();
+  });
+}
+
+export async function probeRemoteGatewayTunnel({
+  baseUrl,
+  adminToken,
+  proxyUrl,
+  targetHost = 'chatgpt.com',
+  targetPort = 443,
+  timeoutMs = 8_000,
+  signal,
+} = {}) {
+  try {
+    const sock = await connectThroughRemoteGatewayTunnel({
+      baseUrl,
+      adminToken,
+      proxyUrl,
+      targetHost,
+      targetPort,
+      timeoutMs,
+      signal,
+    });
+    try { sock.destroy(); } catch {}
+    return { supported: true, ok: true };
+  } catch (err) {
+    const msg = String(err?.message || '');
+    const unsupported = err?.code === 'remote_tunnel_unsupported'
+      || err?.code === 'ECONNRESET'
+      || [404, 405, 426, 501].includes(err?.status)
+      || /socket hang up|ECONNRESET|client network socket disconnected/i.test(msg);
+    if (unsupported) {
+      return { supported: false, ok: false, error: msg };
+    }
+    return { supported: true, ok: false, error: msg };
+  }
+}
+
 function makeTunnelAgent(tunnel, isSecure, servername) {
+  const cleanHost = String(servername || '').replace(/^\[|\]$/g, '');
   const AgentCtor = isSecure ? https.Agent : http.Agent;
   const agent = new AgentCtor({ keepAlive: false });
   agent.createConnection = (_opts, cb) => {
-    const sock = isSecure
-      ? tls.connect({ socket: tunnel, servername: net.isIP(servername) ? undefined : servername })
-      : tunnel;
-    if (typeof cb === 'function') cb(null, sock);
-    return sock;
+    if (isSecure) {
+      const tlsSock = tls.connect({
+        socket: tunnel,
+        servername: net.isIP(cleanHost) ? undefined : cleanHost,
+        ALPNProtocols: ['http/1.1'],
+      });
+      tlsSock.once('secureConnect', () => {
+        if (!tlsSock.destroyed) tlsSock.emit('connect');
+      });
+      if (typeof cb === 'function') cb(null, tlsSock);
+      return tlsSock;
+    }
+    queueMicrotask(() => {
+      if (!tunnel.destroyed) tunnel.emit('connect');
+    });
+    if (typeof cb === 'function') cb(null, tunnel);
+    return tunnel;
   };
   return agent;
 }
 
-export async function proxiedRequest(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, greetTimeoutMs = 0, signal } = {}, proxyUrl) {
+export async function proxiedRequest(targetUrl, {
+  method = 'GET',
+  headers = {},
+  body = null,
+  timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+  greetTimeoutMs = 0,
+  viaProxyUrl = null,
+  remoteTunnel = null,
+  signal,
+} = {}, proxyUrl) {
   const url = typeof targetUrl === 'string' ? new URL(targetUrl) : targetUrl;
   const isSecure = url.protocol === 'https:';
   const targetPort = Number(url.port) || (isSecure ? 443 : 80);
   const host = url.hostname.startsWith('[') && url.hostname.endsWith(']') ? url.hostname.slice(1, -1) : url.hostname;
-  const tunnel = await connectThroughProxy(proxyUrl, host, targetPort, { timeoutMs, greetTimeoutMs, signal });
+  const tunnel = remoteTunnel
+    ? await connectThroughRemoteGatewayTunnel({
+        baseUrl: remoteTunnel.baseUrl,
+        adminToken: remoteTunnel.adminToken,
+        proxyUrl,
+        targetHost: host,
+        targetPort,
+        timeoutMs,
+        signal,
+      })
+    : await connectThroughProxy(proxyUrl, host, targetPort, { timeoutMs, greetTimeoutMs, viaProxyUrl, signal });
 
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      try { tunnel.destroy(); } catch {}
+      return reject(signal.reason || new Error('代理请求已取消'));
+    }
+    let settled = false;
     const mod = isSecure ? https : http;
     const reqHeaders = { ...headers };
     delete reqHeaders['proxy-connection'];
     delete reqHeaders['proxy-authorization'];
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener?.('abort', onAbort);
+      if (err) reject(err);
+      else resolve(val);
+    };
     const req = mod.request({
       protocol: url.protocol,
       hostname: host,
@@ -456,30 +691,39 @@ export async function proxiedRequest(targetUrl, { method = 'GET', headers = {}, 
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
-        resolve({
+        finish(null, {
           status: res.statusCode || 0,
           headers: res.headers,
           body: Buffer.concat(chunks),
         });
       });
-      res.on('error', reject);
+      res.on('error', (err) => finish(err));
     });
+    const onAbort = () => {
+      const reason = signal.reason || new Error('代理请求已取消');
+      try { req.destroy(reason); } catch {}
+      try { tunnel.destroy(reason); } catch {}
+      finish(reason);
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error(`代理请求超时（${timeoutMs}ms）`));
     });
-    req.on('error', reject);
+    req.on('error', (err) => finish(err));
     if (body) req.write(body);
     req.end();
   });
 }
 
-async function probeSingleProtocol(canonicalUrl, { probeUrl, timeoutMs, greetTimeoutMs = 0 }) {
+async function probeSingleProtocol(canonicalUrl, { probeUrl, timeoutMs, greetTimeoutMs = 0, viaProxyUrl = null, signal = null }) {
   const startedAt = Date.now();
   const res = await proxiedRequest(probeUrl, {
     method: 'GET',
     headers: { 'user-agent': 'curl/8.7.1', accept: 'text/plain' },
     timeoutMs,
     greetTimeoutMs,
+    viaProxyUrl,
+    signal,
   }, canonicalUrl);
   const latencyMs = Date.now() - startedAt;
   if (res.status < 200 || res.status >= 300) {
@@ -509,17 +753,32 @@ async function probeSingleProtocol(canonicalUrl, { probeUrl, timeoutMs, greetTim
 export async function probeProxy(proxyUrl, {
   probeUrl = 'https://chatgpt.com/cdn-cgi/trace',
   timeoutMs = 12_000,
+  greetTimeoutMs = 0,
   autoDetectProtocol = true,
+  viaProxyUrl = null,
+  signal = null,
 } = {}) {
   const canonical = normalizeProxyUrl(proxyUrl);
   const originalProto = parseProxyUrl(canonical).protocol;
   const startedAt = Date.now();
   const isSocks5 = originalProto === 'socks5' || originalProto === 'socks5h';
-  const greetTimeoutMs = autoDetectProtocol && isSocks5 ? Math.min(timeoutMs, 4500) : 0;
+  const effectiveSocksGreetMs = greetTimeoutMs > 0
+    ? Math.min(timeoutMs, greetTimeoutMs)
+    : (autoDetectProtocol && isSocks5 ? Math.min(timeoutMs, 4500) : 0);
+  const effectiveHttpGreetMs = greetTimeoutMs > 0
+    ? Math.min(timeoutMs, Math.max(greetTimeoutMs, 3500))
+    : (autoDetectProtocol && originalProto === 'http' ? Math.min(timeoutMs, 6500) : 0);
 
   try {
-    return await probeSingleProtocol(canonical, { probeUrl, timeoutMs, greetTimeoutMs });
+    return await probeSingleProtocol(canonical, {
+      probeUrl,
+      timeoutMs,
+      greetTimeoutMs: isSocks5 ? effectiveSocksGreetMs : effectiveHttpGreetMs,
+      viaProxyUrl,
+      signal,
+    });
   } catch (err) {
+    if (signal?.aborted) throw err;
     let errorMsg = err?.message || String(err);
 
     // 若 SOCKS5 握手首包超时或协议不匹配，很多代理商端口实际是 HTTP CONNECT（如 gost / squid）在等待 \r\n\r\n；
@@ -530,10 +789,19 @@ export async function probeProxy(proxyUrl, {
       || /超时|非 SOCKS5/.test(errorMsg)
     )) {
       const altHttp = canonical.replace(/^socks5h?:\/\//i, 'http://');
+      const altTimeoutMs = Math.min(timeoutMs, 6500);
+      const altGreetMs = Math.min(altTimeoutMs, greetTimeoutMs > 0 ? Math.max(greetTimeoutMs, 3500) : 5500);
       try {
-        const altRes = await probeSingleProtocol(altHttp, { probeUrl, timeoutMs });
+        const altRes = await probeSingleProtocol(altHttp, {
+          probeUrl,
+          timeoutMs: altTimeoutMs,
+          greetTimeoutMs: altGreetMs,
+          viaProxyUrl,
+          signal,
+        });
         return { ...altRes, autoSwitchedFrom: originalProto };
       } catch (altErr) {
+        if (signal?.aborted) throw altErr;
         const altMsg = altErr?.message || String(altErr);
         if (altErr?.code === 'http_proxy_auth_required' || /HTTP\/[\d.]+\s+407|HTTP 407/i.test(altMsg)) {
           errorMsg = 'SOCKS5 握手超时：检测到该端口实际是 HTTP 代理（返回 HTTP 407 认证失败），请核对代理用户名/密码并将协议改为 HTTP / HTTPS';
@@ -541,13 +809,23 @@ export async function probeProxy(proxyUrl, {
       }
     } else if (autoDetectProtocol && originalProto === 'http' && (
       err?.code === 'http_protocol_mismatch'
+      || err?.code === 'http_greet_timeout'
       || /意外关闭|响应无效|超时/.test(errorMsg)
     )) {
       const altSocks = canonical.replace(/^http:\/\//i, 'socks5://');
+      const altTimeoutMs = Math.min(timeoutMs, 6000);
       try {
-        const altRes = await probeSingleProtocol(altSocks, { probeUrl, timeoutMs, greetTimeoutMs: Math.min(timeoutMs, 4500) });
+        const altRes = await probeSingleProtocol(altSocks, {
+          probeUrl,
+          timeoutMs: altTimeoutMs,
+          greetTimeoutMs: Math.min(altTimeoutMs, 3000),
+          viaProxyUrl,
+          signal,
+        });
         return { ...altRes, autoSwitchedFrom: originalProto };
-      } catch {}
+      } catch (altErr) {
+        if (signal?.aborted) throw altErr;
+      }
     }
 
     return {
@@ -565,8 +843,10 @@ export async function probeProxy(proxyUrl, {
 }
 
 // 启动一个单账号专属的本地 HTTP CONNECT 代理桥，供 Chrome/Edge 的 --proxy-server 使用。
-export async function startLocalProxyBridge(proxyUrl) {
+// 支持三种出站路径：本机直连上游代理、经本机前置代理链（viaProxyUrl）、或经远端 gptProvider 隧道中转（remoteTunnel）。
+export async function startLocalProxyBridge(proxyUrl, { viaProxyUrl = null, remoteTunnel = null } = {}) {
   const canonical = normalizeProxyUrl(proxyUrl);
+  const canonicalVia = viaProxyUrl ? normalizeProxyUrl(viaProxyUrl) : null;
   const activeSockets = new Set();
   const track = (s) => {
     if (!s) return;
@@ -592,6 +872,8 @@ export async function startLocalProxyBridge(proxyUrl) {
         method: req.method,
         headers: req.headers,
         body: chunks.length ? Buffer.concat(chunks) : null,
+        viaProxyUrl: canonicalVia,
+        remoteTunnel,
       }, canonical);
       const outHeaders = { ...upstream.headers };
       delete outHeaders['transfer-encoding'];
@@ -612,13 +894,27 @@ export async function startLocalProxyBridge(proxyUrl) {
     let upstreamSocket = null;
     clientSocket.on('error', () => { try { upstreamSocket?.destroy(); } catch {} });
     try {
-      upstreamSocket = await connectThroughProxy(canonical, host, port, { timeoutMs: DEFAULT_CONNECT_TIMEOUT_MS });
+      upstreamSocket = remoteTunnel
+        ? await connectThroughRemoteGatewayTunnel({
+            baseUrl: remoteTunnel.baseUrl,
+            adminToken: remoteTunnel.adminToken,
+            proxyUrl: canonical,
+            targetHost: host,
+            targetPort: port,
+            timeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
+          })
+        : await connectThroughProxy(canonical, host, port, {
+            timeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
+            viaProxyUrl: canonicalVia,
+          });
       track(upstreamSocket);
       if (clientSocket.destroyed) {
         upstreamSocket.destroy();
         return;
       }
       upstreamSocket.on('error', () => { try { clientSocket.destroy(); } catch {} });
+      clientSocket.once('close', () => { if (!upstreamSocket.destroyed) { try { upstreamSocket.destroy(); } catch {} } });
+      upstreamSocket.once('close', () => { if (!clientSocket.destroyed) { try { clientSocket.destroy(); } catch {} } });
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head && head.length > 0) upstreamSocket.write(head);
       upstreamSocket.pipe(clientSocket);
@@ -649,6 +945,7 @@ export async function startLocalProxyBridge(proxyUrl) {
     port,
     url: `http://127.0.0.1:${port}`,
     proxyUrl: canonical,
+    mode: remoteTunnel ? 'remote-tunnel' : (canonicalVia ? 'local-upstream' : 'local'),
     close() {
       for (const sock of activeSockets) {
         try { sock.destroy(); } catch {}

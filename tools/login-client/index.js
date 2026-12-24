@@ -8,7 +8,6 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { LoginPipelineManager } from './pipeline.js';
-import { probeProxy } from './proxyBridge.js';
 import { validateTotpSecret } from './totp.js';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -272,9 +271,11 @@ async function handleRequest(req, res, pipeline) {
 
   if (method === 'POST' && pathname === '/api/proxy/test') {
     const body = await readJsonBody(req);
-    const check = body?.taskId
-      ? await pipeline.testTaskProxy(body.taskId, { proxy: body?.proxy, proxyProtocol: body?.proxyProtocol })
-      : await probeProxy(body?.proxy || '', { autoDetectProtocol: true });
+    const check = await pipeline.testTaskProxy(body?.taskId || null, {
+      proxy: body?.proxy,
+      proxyProtocol: body?.proxyProtocol,
+      serverId: body?.serverId || null,
+    });
     return sendJson(res, 200, { ok: true, check });
   }
 

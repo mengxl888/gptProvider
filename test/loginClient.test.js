@@ -6,13 +6,20 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { handleProxyTunnelUpgrade } from '../src/codex/proxyTunnel.js';
 import { buildFillInputScript } from '../tools/login-client/browserCdp.js';
 import { parseExpectedOAuthCallback, startLocalCallbackServer } from '../tools/login-client/callbackServer.js';
 import { GatewayApiClient } from '../tools/login-client/gatewayApi.js';
 import { createClientServer } from '../tools/login-client/index.js';
 import { parseAccountsInput } from '../tools/login-client/parser.js';
 import { isRemoteAccountExpired, LoginPipelineManager } from '../tools/login-client/pipeline.js';
-import { maskProxyUrl, normalizeProxyUrl, probeProxy, startLocalProxyBridge } from '../tools/login-client/proxyBridge.js';
+import {
+  maskProxyUrl,
+  normalizeProxyUrl,
+  probeProxy,
+  probeRemoteGatewayTunnel,
+  startLocalProxyBridge,
+} from '../tools/login-client/proxyBridge.js';
 import { generateTotp, parseTotpInput, validateTotpSecret } from '../tools/login-client/totp.js';
 
 test('RFC 6238 TOTP generator matches standard test vectors and otpauth URI parsing', () => {
@@ -1053,4 +1060,269 @@ test('auto-sync scheduler updates nextSyncAt and autoReloginExpired respects fai
 
   pipeline.updateTask(pipeline.tasks[0].id, { password: 'FixedPassword!' });
   assert.equal(pipeline.tasks[0].consecutiveAutoReloginFails, 0);
+});
+
+test('local proxy bridge supports 2-hop viaProxyUrl chaining and remote gptProvider proxy-tunnel with auth/SSRF checks', async (t) => {
+  // 1. 模拟目标 HTTP 服务
+  const targetServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end(`tunneled-ok:${req.url}`);
+  });
+  await new Promise((r) => targetServer.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => targetServer.close(r)));
+  const targetPort = targetServer.address().port;
+
+  // 2. 模拟内层 HTTP CONNECT 代理（账号专属代理）与外层 HTTP CONNECT 代理（本地前置代理）
+  const hops = [];
+  const makeConnectProxy = (name, expectedAuth = null) => {
+    const srv = http.createServer((_req, res) => { res.writeHead(400); res.end(); });
+    srv.on('connect', (req, clientSock, head) => {
+      if (expectedAuth && req.headers['proxy-authorization'] !== expectedAuth) {
+        clientSock.end('HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      hops.push(`${name}:${req.url}`);
+      const [h, p] = String(req.url).split(':');
+      const up = net.connect(Number(p), h, () => {
+        clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head?.length) up.write(head);
+        up.pipe(clientSock);
+        clientSock.pipe(up);
+      });
+      up.on('error', () => clientSock.destroy());
+      clientSock.on('error', () => up.destroy());
+    });
+    return srv;
+  };
+
+  const innerAuth = `Basic ${Buffer.from('accUser:accPass').toString('base64')}`;
+  const innerProxy = makeConnectProxy('inner', innerAuth);
+  const outerProxy = makeConnectProxy('outer', null);
+  await Promise.all([
+    new Promise((r) => innerProxy.listen(0, '127.0.0.1', r)),
+    new Promise((r) => outerProxy.listen(0, '127.0.0.1', r)),
+  ]);
+  t.after(() => Promise.all([
+    new Promise((r) => innerProxy.close(r)),
+    new Promise((r) => outerProxy.close(r)),
+  ]));
+
+  const innerProxyUrl = `http://accUser:accPass@127.0.0.1:${innerProxy.address().port}`;
+  const outerProxyUrl = `http://127.0.0.1:${outerProxy.address().port}`;
+
+  const fetchViaBridge = (bridgePort, reqPath) => new Promise((resolve, reject) => {
+    const client = net.connect(bridgePort, '127.0.0.1', () => {
+      client.write(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`);
+    });
+    let raw = '';
+    let established = false;
+    client.on('data', (chunk) => {
+      raw += chunk.toString('utf8');
+      if (!established && raw.includes('\r\n\r\n')) {
+        established = true;
+        assert.match(raw, /^HTTP\/1\.1 200 Connection Established/);
+        raw = '';
+        client.write(`GET ${reqPath} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nConnection: close\r\n\r\n`);
+      }
+    });
+    client.on('end', () => resolve(raw));
+    client.on('error', reject);
+  });
+
+  // 3. 验证二级代理链：bridge -> outerProxy (本地前置代理) -> innerProxy (账号专属代理) -> target
+  const chainBridge = await startLocalProxyBridge(innerProxyUrl, { viaProxyUrl: outerProxyUrl });
+  t.after(() => chainBridge.close());
+  assert.equal(chainBridge.mode, 'local-upstream');
+  const chainRes = await fetchViaBridge(chainBridge.port, '/via-chain');
+  assert.match(chainRes, /tunneled-ok:\/via-chain/);
+  assert.ok(hops.includes(`outer:127.0.0.1:${innerProxy.address().port}`));
+  assert.ok(hops.includes(`inner:127.0.0.1:${targetPort}`));
+
+  // 4. 验证远端 gptProvider proxy-tunnel（鉴权、SSRF 防护、101 隧道透传）
+  const gatewayTunnel = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  gatewayTunnel.on('upgrade', (req, socket, head) => {
+    handleProxyTunnelUpgrade(req, socket, head, {
+      verifyAdminToken: (tok) => tok === 'adm-tunnel-secret',
+      allowPrivateTargets: true,
+    });
+  });
+  await new Promise((r) => gatewayTunnel.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => gatewayTunnel.close(r)));
+  const gwBase = `http://127.0.0.1:${gatewayTunnel.address().port}`;
+
+  // 鉴权失败被 401 拒绝
+  const badAuth = await probeRemoteGatewayTunnel({
+    baseUrl: gwBase,
+    adminToken: 'wrong-token',
+    proxyUrl: innerProxyUrl,
+    targetHost: '127.0.0.1',
+    targetPort,
+  });
+  assert.equal(badAuth.ok, false);
+  assert.equal(badAuth.supported, true);
+
+  // 公网模式下默认禁止回环/内网目标（防 SSRF）
+  const strictGateway = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  strictGateway.on('upgrade', (req, socket, head) => {
+    handleProxyTunnelUpgrade(req, socket, head, {
+      verifyAdminToken: (tok) => tok === 'adm-tunnel-secret',
+      allowPrivateTargets: false,
+    });
+  });
+  await new Promise((r) => strictGateway.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => strictGateway.close(r)));
+  const ssrfBlocked = await probeRemoteGatewayTunnel({
+    baseUrl: `http://127.0.0.1:${strictGateway.address().port}`,
+    adminToken: 'adm-tunnel-secret',
+    proxyUrl: innerProxyUrl,
+    targetHost: '127.0.0.1',
+    targetPort,
+  });
+  assert.equal(ssrfBlocked.ok, false);
+  assert.match(ssrfBlocked.error, /禁止.*回环或内网/);
+
+  // 正确口令通过远端隧道中转
+  const tunnelProbe = await probeRemoteGatewayTunnel({
+    baseUrl: gwBase,
+    adminToken: 'adm-tunnel-secret',
+    proxyUrl: innerProxyUrl,
+    targetHost: '127.0.0.1',
+    targetPort,
+  });
+  assert.equal(tunnelProbe.supported, true);
+  assert.equal(tunnelProbe.ok, true);
+
+  const remoteBridge = await startLocalProxyBridge(innerProxyUrl, {
+    remoteTunnel: { baseUrl: gwBase, adminToken: 'adm-tunnel-secret' },
+  });
+  t.after(() => remoteBridge.close());
+  assert.equal(remoteBridge.mode, 'remote-tunnel');
+  const remoteRes = await fetchViaBridge(remoteBridge.port, '/via-remote-tunnel');
+  assert.match(remoteRes, /tunneled-ok:\/via-remote-tunnel/);
+
+  // 5. 模拟旧版 v1.7.14（未注册 upgrade 事件）：probeRemoteGatewayTunnel 自动识别 supported: false
+  const legacyNoUpgrade = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  await new Promise((r) => legacyNoUpgrade.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => legacyNoUpgrade.close(r)));
+  const legacyProbe = await probeRemoteGatewayTunnel({
+    baseUrl: `http://127.0.0.1:${legacyNoUpgrade.address().port}`,
+    adminToken: 'adm-tunnel-secret',
+    proxyUrl: innerProxyUrl,
+    targetHost: '127.0.0.1',
+    targetPort,
+  });
+  assert.equal(legacyProbe.supported, false);
+  assert.equal(legacyProbe.ok, false);
+});
+
+test('probeProxyWithFallback and POST /api/proxy/test fall back to target remote server when local TUN/network blackholes proxy', async (t) => {
+  // 1. 模拟本机 TUN 黑洞端口：TCP 1ms 秒连，但绝不回包（复现 singbox_tun 拦截海外住宅代理握手超时）
+  const blackholeSockets = new Set();
+  const blackhole = net.createServer((sock) => {
+    blackholeSockets.add(sock);
+    sock.once('close', () => blackholeSockets.delete(sock));
+  });
+  await new Promise((r) => blackhole.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    for (const s of blackholeSockets) { try { s.destroy(); } catch {} }
+    return new Promise((r) => blackhole.close(r));
+  });
+  const blackholePort = blackhole.address().port;
+
+  // 2. 模拟远端 T3 服务器：/admin/api/accounts/proxy-test 对 socks5 返回「实际是 HTTP 代理」，对 http 返回连通成功
+  let remoteMode = 'auto_switch_http';
+  const remoteProxyCalls = [];
+  const remoteT3 = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.method === 'POST' && req.url === '/admin/api/accounts/proxy-test') {
+      remoteProxyCalls.push(body);
+      if (remoteMode === 'both_fail') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ check: { ok: false, latencyMs: 120, error: '远端代理认证失败' } }));
+        return;
+      }
+      if (String(body.proxy || '').startsWith('socks5://')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          check: { ok: false, latencyMs: 410, error: 'SOCKS5 握手超时：检测到该端口实际是 HTTP 代理' },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        check: {
+          ok: true,
+          proxy: { protocol: 'http', masked: `http://u1:***@127.0.0.1:${blackholePort}` },
+          ip: '66.167.81.91',
+          loc: 'US',
+          colo: 'IAD',
+          latencyMs: 225,
+        },
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => remoteT3.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => remoteT3.close(r)));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-remote-proxy-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const pipeline = new LoginPipelineManager({ configFile: path.join(tmpDir, 'cfg.json') });
+  const srv = pipeline.addServer({
+    name: 'T3',
+    baseUrl: `http://127.0.0.1:${remoteT3.address().port}`,
+    adminToken: 'adm-t3',
+  });
+  pipeline.addTasksFromText(`bumbler@example.test----Pass1----JBSWY3DPEHPK3PXP----socks5://u1:secretPass@127.0.0.1:${blackholePort}`, {
+    assignMode: 'server',
+    serverId: srv.id,
+  });
+
+  // 验证 localUpstreamProxy 配置持久化且在 /api/state 中脱敏
+  pipeline.updateConfig({ localUpstreamProxy: 'http://localu:superSecret@127.0.0.1:7890' });
+  assert.equal(pipeline.snapshot().config.localUpstreamProxy, 'http://localu:***@127.0.0.1:7890');
+  pipeline.updateConfig({ localUpstreamProxy: '' });
+  assert.equal(pipeline.snapshot().config.localUpstreamProxy, '');
+
+  const { server } = createClientServer({ pipeline });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const clientBase = `http://127.0.0.1:${server.address().port}`;
+
+  // 3. 本地黑洞端口超时后自动回退到远端 T3，并自动从 socks5 切换识别为 http 返回出口 IP
+  const testRes = await fetch(`${clientBase}/api/proxy/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ taskId: pipeline.tasks[0].id }),
+  });
+  assert.equal(testRes.status, 200);
+  const { check } = await testRes.json();
+  assert.equal(check.ok, true);
+  assert.equal(check.via, 'remote');
+  assert.equal(check.localReachable, false);
+  assert.equal(check.remoteReachable, true);
+  assert.equal(check.serverName, 'T3');
+  assert.equal(check.detectedProtocol, 'http');
+  assert.equal(check.autoSwitchedFrom, 'socks5');
+  assert.equal(check.resolvedProxyUrl, `http://u1:secretPass@127.0.0.1:${blackholePort}`);
+  assert.equal(check.ip, '66.167.81.91');
+  assert.equal(check.loc, 'US');
+  assert.equal(remoteProxyCalls.length, 2);
+
+  // 4. 若本机与远端 T3 均不可达，返回同时包含远端与本机原因的清晰报错
+  remoteMode = 'both_fail';
+  const failRes = await fetch(`${clientBase}/api/proxy/test`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ taskId: pipeline.tasks[0].id }),
+  });
+  assert.equal(failRes.status, 200);
+  const { check: failCheck } = await failRes.json();
+  assert.equal(failCheck.ok, false);
+  assert.match(failCheck.error, /本机与目标服务器「T3」均无法连通/);
+  assert.match(failCheck.error, /远端代理认证失败/);
 });
