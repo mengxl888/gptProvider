@@ -299,6 +299,7 @@ test('login client UI inline JS compiles cleanly and server protects loopback ho
   const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
   assert.ok(scriptMatch, 'ui.html should contain an inline <script> block');
   assert.doesNotThrow(() => new Function(scriptMatch[1]));
+  assert.match(scriptMatch[1], /const delBtn = e\.target\.closest\('\[data-del\]'\);[\s\S]*?if \(!confirm\([\s\S]*?api\('DELETE', `\/api\/tasks\/\$\{encodeURIComponent\(taskId\)\}`\)/);
 
   // 模拟远端 gptProvider 服务
   const fakeGateway = http.createServer((req, res) => {

@@ -1516,8 +1516,15 @@ $('task-tbody').addEventListener('click', async (e) => {
   }
   const delBtn = e.target.closest('[data-del]');
   if (delBtn) {
-    try { await api('DELETE', `/api/tasks/${encodeURIComponent(delBtn.dataset.del)}`); }
-    catch (err) { showToast(err.message, 'err'); }
+    const taskId = delBtn.dataset.del;
+    const task = (state?.tasks || []).find((x) => x.id === taskId);
+    const labelNote = task?.label && task.label !== task.email ? `（备注：${task.label}）` : '';
+    const displayName = task ? `「${task.email}」${labelNote}` : `「${taskId}」`;
+    if (!confirm(`确定删除本地队列中的账号 ${displayName} 吗？删除后本机保存的密码、2FA 与代理配置也会同步移除（不影响远端服务器已导入账号）。`)) return;
+    try {
+      await api('DELETE', `/api/tasks/${encodeURIComponent(taskId)}`);
+      showToast(`已删除账号 ${task?.email || taskId}`);
+    } catch (err) { showToast(err.message, 'err'); }
   }
 });
 
