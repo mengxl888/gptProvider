@@ -143,7 +143,7 @@ async function handleRequest(req, res, pipeline) {
     return sendJson(res, 200, { ok: true, ...result });
   }
 
-  const serverMatch = /^\/api\/servers\/([^/]+?)(?:\/(test))?$/.exec(pathname);
+  const serverMatch = /^\/api\/servers\/([^/]+?)(?:\/(test|admin-login-url|open-admin))?$/.exec(pathname);
   if (serverMatch) {
     const serverId = decodeURIComponent(serverMatch[1]);
     const action = serverMatch[2];
@@ -159,6 +159,20 @@ async function handleRequest(req, res, pipeline) {
     if (method === 'POST' && action === 'test') {
       const server = await pipeline.syncServer(serverId);
       return sendJson(res, 200, { ok: true, server });
+    }
+    if (method === 'POST' && action === 'admin-login-url') {
+      const info = pipeline.getServerAdminLoginUrl(serverId);
+      return sendJson(res, 200, { ok: true, ...info });
+    }
+    if (method === 'POST' && action === 'open-admin') {
+      const info = pipeline.getServerAdminLoginUrl(serverId);
+      openBrowserUrl(info.url);
+      return sendJson(res, 200, {
+        ok: true,
+        serverId: info.serverId,
+        serverName: info.serverName,
+        hasAdminToken: info.hasAdminToken,
+      });
     }
   }
 
@@ -290,7 +304,7 @@ async function handleRequest(req, res, pipeline) {
 function openBrowserUrl(url) {
   try {
     if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true }).unref();
+      spawn('rundll32', ['url.dll,FileProtocolHandler', url], { stdio: 'ignore', detached: true }).unref();
     } else if (process.platform === 'darwin') {
       spawn('open', [url], { stdio: 'ignore', detached: true }).unref();
     } else {

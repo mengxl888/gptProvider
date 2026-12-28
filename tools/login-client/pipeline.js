@@ -862,6 +862,22 @@ export class LoginPipelineManager {
     this.#emitState();
   }
 
+  getServerAdminLoginUrl(id) {
+    const server = this.#findServer(id);
+    if (!server) throw new Error('目标服务器不存在');
+    if (!server.baseUrl) throw new Error(`服务器「${server.name}」未配置服务地址`);
+    const base = server.baseUrl.replace(/\/+$/, '').replace(/\/admin$/i, '');
+    const hasAdminToken = Boolean(server.adminToken);
+    return {
+      serverId: server.id,
+      serverName: server.name,
+      hasAdminToken,
+      url: hasAdminToken
+        ? `${base}/admin#login=${encodeURIComponent(server.adminToken)}`
+        : `${base}/admin`,
+    };
+  }
+
   matchServerByHint(hint) {
     const raw = String(hint || '').trim();
     if (!raw) return null;

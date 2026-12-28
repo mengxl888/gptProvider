@@ -108,8 +108,26 @@
     box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.28), 0 8px 24px rgba(14, 165, 233, 0.12);
   }
   .srv-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .srv-top-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .srv-name { font-weight: 650; font-size: 14px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .srv-url { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
+  .srv-url-link {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    text-align: left;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    word-break: break-all;
+    transition: color .15s;
+  }
+  .srv-url-link:hover { color: var(--accent); text-decoration: underline; }
+  .srv-url-link:focus-visible { outline: 1px solid var(--accent); border-radius: 4px; }
   .srv-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
   .srv-foot { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 
@@ -275,6 +293,41 @@
   .totp-box { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); }
   .totp-code { font-weight: 700; letter-spacing: 0.08em; color: var(--accent); font-size: 13.5px; }
   .totp-sec { font-size: 11px; color: var(--muted); }
+
+  .email-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .email-text {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .copy-btn {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 2px 7px;
+    font: inherit;
+    font-size: 11px;
+    line-height: 1.4;
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+  .copy-btn:hover {
+    color: var(--text);
+    border-color: rgba(56, 189, 248, 0.55);
+    background: rgba(56, 189, 248, 0.14);
+  }
+  .copy-btn.is-copied {
+    color: var(--ok);
+    border-color: rgba(52, 211, 153, 0.55);
+    background: var(--ok-bg);
+  }
 
   .label-cell { min-width: 112px; max-width: 180px; }
   .label-view {
@@ -812,6 +865,8 @@ let editingTaskId = null;
 let inlineLabelEdit = null;
 let tbodyRenderDeferred = false;
 let toastTimer = null;
+let copiedEmailState = null;
+let copiedEmailTimer = null;
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -824,6 +879,73 @@ function showToast(msg, kind = 'ok') {
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.hidden = true; }, 4500);
+}
+
+async function copyTextToClipboard(text) {
+  const value = String(text ?? '');
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {}
+  }
+  const ta = document.createElement('textarea');
+  ta.value = value;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  ta.style.pointerEvents = 'none';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  ta.remove();
+  return ok;
+}
+
+async function copyAccountEmail(email, btnEl = null) {
+  if (!email) return;
+  const ok = await copyTextToClipboard(email);
+  if (!ok) {
+    showToast('复制失败，请检查浏览器剪贴板权限', 'err');
+    return;
+  }
+  copiedEmailState = { email, until: Date.now() + 1500 };
+  clearTimeout(copiedEmailTimer);
+  if (btnEl) {
+    btnEl.classList.add('is-copied');
+    btnEl.textContent = '已复制 ✓';
+  }
+  copiedEmailTimer = setTimeout(() => {
+    copiedEmailState = null;
+    if (state && !inlineLabelEdit) renderTaskRows(state);
+    else if (btnEl && btnEl.isConnected) {
+      btnEl.classList.remove('is-copied');
+      btnEl.textContent = '复制';
+    }
+  }, 1500);
+  showToast(`已复制邮箱：${email}`);
+}
+
+async function openServerAdmin(serverId) {
+  const win = window.open('about:blank', '_blank');
+  try {
+    const res = await api('POST', `/api/servers/${encodeURIComponent(serverId)}/admin-login-url`);
+    if (win && !win.closed) {
+      try { win.opener = null; } catch {}
+      win.location.replace(res.url);
+    } else {
+      await api('POST', `/api/servers/${encodeURIComponent(serverId)}/open-admin`);
+    }
+    showToast(res.hasAdminToken
+      ? `已在新标签页打开「${res.serverName}」后台并自动登录`
+      : `已在新标签页打开「${res.serverName}」后台（未配置管理口令）`);
+  } catch (err) {
+    if (win && !win.closed) {
+      try { win.close(); } catch {}
+    }
+    showToast(err.message, 'err');
+  }
 }
 
 async function api(method, url, body) {
@@ -1180,9 +1302,14 @@ function renderServers(servers, buckets) {
           ${isFiltered ? '<span class="pill accent">当前筛选</span>' : ''}
           ${s.enabled ? '' : '<span class="pill warn">已停用</span>'}
         </div>
-        <button class="btn sm" data-srv-test="${esc(s.id)}">同步状态</button>
+        <div class="srv-top-actions">
+          <button type="button" class="btn sm" data-srv-open-admin="${esc(s.id)}" title="${s.hasAdminToken ? `在新标签页打开「${esc(s.name)}」后台并自动附带口令登录` : `在新标签页打开「${esc(s.name)}」后台`}">打开后台 ↗</button>
+          <button type="button" class="btn sm" data-srv-test="${esc(s.id)}">同步状态</button>
+        </div>
       </div>
-      <div class="srv-url">${esc(s.baseUrl)}</div>
+      <div class="srv-url">
+        <button type="button" class="srv-url-link" data-srv-open-admin="${esc(s.id)}" title="点击在新标签页自动登录打开「${esc(s.name)}」后台"><span>${esc(s.baseUrl)}</span><span aria-hidden="true">↗</span></button>
+      </div>
       <div class="srv-meta">${connPill}${expPill}${queuePill}${syncTime}</div>
       ${s.error ? `<div class="small" style="color:var(--err);word-break:break-word">${esc(s.error)}</div>` : ''}
       <div class="srv-foot">
@@ -1354,9 +1481,13 @@ function renderTaskRows(s) {
       ? `<button class="btn sm warn" data-relogin-srv="${esc(firstExpSrv.serverId)}" data-relogin-email="${esc(t.email)}" data-relogin-acc="${esc(firstExpSrv.accountId || '')}" ${isActive ? 'disabled' : ''}>重新登录</button>`
       : `<button class="btn sm" data-run="${esc(t.id)}" ${s.running ? 'disabled' : ''}>单独运行</button>`;
 
+    const isCopied = Boolean(copiedEmailState && copiedEmailState.email === t.email && copiedEmailState.until > Date.now());
     return `<tr class="${isActive ? 'active-row' : (isExpired ? 'expired-row' : '')}">
       <td>
-        <div class="mono" style="font-weight:600;overflow-wrap:anywhere">${esc(t.email)}</div>
+        <div class="email-row">
+          <span class="mono email-text">${esc(t.email)}</span>
+          <button type="button" class="copy-btn ${isCopied ? 'is-copied' : ''}" data-copy-email="${esc(t.email)}" title="一键复制邮箱" aria-label="复制邮箱 ${esc(t.email)}">${isCopied ? '已复制 ✓' : '复制'}</button>
+        </div>
       </td>
       ${renderTaskLabelCell(t, isActive)}
       <td>${renderTaskServerCell(t, s.servers, isActive)}</td>
@@ -1707,6 +1838,11 @@ $('expired-list').addEventListener('click', async (e) => {
 });
 
 $('server-grid').addEventListener('click', async (e) => {
+  const openAdminBtn = e.target.closest('[data-srv-open-admin]');
+  if (openAdminBtn) {
+    await openServerAdmin(openAdminBtn.dataset.srvOpenAdmin);
+    return;
+  }
   const filterBtn = e.target.closest('[data-srv-filter]');
   if (filterBtn) {
     const sid = filterBtn.dataset.srvFilter;
@@ -1858,6 +1994,11 @@ $('task-tbody').addEventListener('change', async (e) => {
 });
 
 $('task-tbody').addEventListener('click', async (e) => {
+  const copyEmailBtn = e.target.closest('[data-copy-email]');
+  if (copyEmailBtn) {
+    await copyAccountEmail(copyEmailBtn.dataset.copyEmail, copyEmailBtn);
+    return;
+  }
   const emptyClearBtn = e.target.closest('[data-empty-clear-filter]');
   if (emptyClearBtn) {
     setServerFilter('all');

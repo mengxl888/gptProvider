@@ -299,6 +299,8 @@ test('login client UI inline JS compiles cleanly and server protects loopback ho
   assert.match(html, /id="queue-filter-bar"/);
   assert.match(html, /id="server-filter-tabs"/);
   assert.match(html, /data-srv-filter=/);
+  assert.match(html, /data-srv-open-admin=/);
+  assert.match(html, /data-copy-email=/);
   const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
   assert.ok(scriptMatch, 'ui.html should contain an inline <script> block');
   assert.doesNotThrow(() => new Function(scriptMatch[1]));
@@ -1536,4 +1538,40 @@ test('masked *** proxy password resolves from matching saved queue proxy, reject
   const reloaded = new LoginPipelineManager({ configFile: cfgPath });
   const repaired = reloaded.tasks.find((x) => x.email === 'broken@example.test');
   assert.equal(repaired.proxy, 'http://1LFVrUTNekUn:RealSecret12@198.65.14.48:45409');
+});
+
+test('POST /api/servers/:id/admin-login-url builds /admin#login= auto-login URL while keeping /api/state token masked', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-admin-url-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+
+  const pipeline = new LoginPipelineManager({ configFile: cfgPath });
+  const srv = pipeline.addServer({
+    name: 'T1',
+    baseUrl: 'http://216.167.117.168:8787/admin/',
+    adminToken: 'adm-secret+123/xyz',
+  });
+
+  const { server } = createClientServer({ pipeline });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // /api/state 仍然不得泄露明文 adminToken
+  const stateText = await (await fetch(`${baseUrl}/api/state`)).text();
+  assert.equal(stateText.includes('adm-secret+123/xyz'), false);
+
+  // POST /api/servers/:id/admin-login-url 返回带 URL 编码 #login= 的自动登录地址（自动去掉多余 /admin 后缀）
+  const urlRes = await fetch(`${baseUrl}/api/servers/${srv.id}/admin-login-url`, { method: 'POST' });
+  assert.equal(urlRes.status, 200);
+  const urlJson = await urlRes.json();
+  assert.equal(urlJson.ok, true);
+  assert.equal(urlJson.serverId, srv.id);
+  assert.equal(urlJson.serverName, 'T1');
+  assert.equal(urlJson.hasAdminToken, true);
+  assert.equal(urlJson.url, 'http://216.167.117.168:8787/admin#login=adm-secret%2B123%2Fxyz');
+
+  // 未知服务器返回 400
+  const badRes = await fetch(`${baseUrl}/api/servers/srv_missing/admin-login-url`, { method: 'POST' });
+  assert.equal(badRes.status, 400);
 });
