@@ -296,6 +296,9 @@ test('login client UI inline JS compiles cleanly and server protects loopback ho
   assert.match(html, /<th>账号邮箱<\/th>\s*<th>备注<\/th>/);
   assert.match(html, /colspan="8"/);
   assert.equal(html.includes('colspan="7"'), false);
+  assert.match(html, /id="queue-filter-bar"/);
+  assert.match(html, /id="server-filter-tabs"/);
+  assert.match(html, /data-srv-filter=/);
   const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
   assert.ok(scriptMatch, 'ui.html should contain an inline <script> block');
   assert.doesNotThrow(() => new Function(scriptMatch[1]));
@@ -1326,4 +1329,154 @@ test('probeProxyWithFallback and POST /api/proxy/test fall back to target remote
   assert.equal(failCheck.ok, false);
   assert.match(failCheck.error, /本机与目标服务器「T3」均无法连通/);
   assert.match(failCheck.error, /远端代理认证失败/);
+});
+
+test('server filter computes filterServerId accurately and scopes retry-failed, clear-completed, clear-all, assign-server, and pipeline/start', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-filter-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+
+  const executed = [];
+  const pipeline = new LoginPipelineManager({
+    configFile: cfgPath,
+    taskExecutor: async (task) => {
+      executed.push({ email: task.email, serverId: task.serverId });
+      task.status = 'success';
+      task.resolvedServerId = task.serverId;
+      task.stepMessage = 'mock ok';
+    },
+  });
+
+  const srv1 = pipeline.addServer({ name: 'T1', remark: '主服', baseUrl: 'http://127.0.0.1:8787', adminToken: 'adm-1', setDefault: true });
+  const srv2 = pipeline.addServer({ name: 'T2', remark: '备服', baseUrl: 'http://127.0.0.1:8788', adminToken: 'adm-2' });
+  const srv3 = pipeline.addServer({ name: 'T3', baseUrl: 'http://127.0.0.1:8789', adminToken: 'adm-3' });
+
+  // 导入到 T1、T2、T3 与自动分配
+  pipeline.addTasksFromText([
+    't1-pending@example.test----P1',
+    't1-failed@example.test----P2',
+    't1-done@example.test----P3',
+  ].join('\n'), { assignMode: 'server', serverId: srv1.id });
+  pipeline.addTasksFromText([
+    't2-pending@example.test----P4',
+    't2-failed@example.test----P5',
+    't2-done@example.test----P6',
+  ].join('\n'), { assignMode: 'server', serverId: srv2.id });
+  pipeline.addTasksFromText('t3-done@example.test----P7', { assignMode: 'server', serverId: srv3.id });
+  pipeline.addTasksFromText('auto-task@example.test----P8', { assignMode: 'auto' });
+
+  const byEmail = (email) => pipeline.tasks.find((x) => x.email === email);
+  byEmail('t1-failed@example.test').status = 'failed';
+  byEmail('t1-failed@example.test').resolvedServerId = srv1.id;
+  byEmail('t1-done@example.test').status = 'success';
+  byEmail('t1-done@example.test').resolvedServerId = srv1.id;
+  byEmail('t2-failed@example.test').status = 'failed';
+  byEmail('t2-failed@example.test').resolvedServerId = srv2.id;
+  byEmail('t2-done@example.test').status = 'success';
+  byEmail('t2-done@example.test').resolvedServerId = srv2.id;
+  byEmail('t3-done@example.test').status = 'success';
+  byEmail('t3-done@example.test').resolvedServerId = srv3.id;
+
+  const { server } = createClientServer({ pipeline });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // 1. 默认分配策略为 default（默认服 T1），auto-task 归属 T1；切为 least_accounts 后归属 __auto__
+  let st = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(st.tasks.find((x) => x.email === 'auto-task@example.test').filterServerId, srv1.id);
+  pipeline.updateConfig({ dispatchStrategy: 'least_accounts' });
+  st = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(st.tasks.find((x) => x.email === 'auto-task@example.test').filterServerId, '__auto__');
+
+  // 2. 删除 T3 后，曾在 T3 上完成的任务归属 __other__
+  pipeline.removeServer(srv3.id);
+  st = await (await fetch(`${baseUrl}/api/state`)).json();
+  assert.equal(st.tasks.find((x) => x.email === 't3-done@example.test').filterServerId, '__other__');
+
+  // 3. 失败任务改派服务器时，立即清除旧 resolvedServerId 并更新 filterServerId / targetServerId
+  const t2FailedId = byEmail('t2-failed@example.test').id;
+  const moveRes = await fetch(`${baseUrl}/api/tasks/${t2FailedId}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: srv1.id }),
+  });
+  assert.equal(moveRes.status, 200);
+  const movedJson = await moveRes.json();
+  assert.equal(movedJson.task.filterServerId, srv1.id);
+  assert.equal(movedJson.task.targetServerId, srv1.id);
+  assert.equal(movedJson.task.resolvedServerId, null);
+  // 改回 T2 以继续测试分服批量操作
+  await fetch(`${baseUrl}/api/tasks/${t2FailedId}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: srv2.id }),
+  });
+
+  // 4. POST /api/tasks/retry-failed 带 serverId=T1 仅重置 T1 的失败任务，不影响 T2
+  const retryRes = await fetch(`${baseUrl}/api/tasks/retry-failed`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: srv1.id }),
+  });
+  assert.equal(retryRes.status, 200);
+  assert.equal((await retryRes.json()).reset, 1);
+  assert.equal(byEmail('t1-failed@example.test').status, 'pending');
+  assert.equal(byEmail('t2-failed@example.test').status, 'failed');
+
+  // 5. POST /api/pipeline/start 带 serverId=T1 仅运行 T1 的待执行任务，不触发 T2 和 __auto__
+  const startRes = await fetch(`${baseUrl}/api/pipeline/start`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: srv1.id }),
+  });
+  assert.equal(startRes.status, 200);
+  assert.equal((await startRes.json()).queued, 2);
+  for (let i = 0; i < 40 && pipeline.running; i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.deepEqual(executed.map((x) => x.email), ['t1-pending@example.test', 't1-failed@example.test']);
+  assert.equal(byEmail('t2-pending@example.test').status, 'pending');
+  assert.equal(byEmail('auto-task@example.test').status, 'pending');
+
+  // 6. POST /api/tasks/assign-server 带 filterServerId=__auto__ 仅重分配 __auto__ 下的任务
+  const assignRes = await fetch(`${baseUrl}/api/tasks/assign-server`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'server', serverId: srv2.id, scope: 'pending', filterServerId: '__auto__' }),
+  });
+  assert.equal(assignRes.status, 200);
+  assert.equal((await assignRes.json()).updated, 1);
+  assert.equal(byEmail('auto-task@example.test').serverId, srv2.id);
+
+  // 7. POST /api/tasks/clear-completed 带 serverId=T1 仅清理 T1 的已完成任务，保留 T2 与 __other__
+  const clearDoneRes = await fetch(`${baseUrl}/api/tasks/clear-completed`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: srv1.id }),
+  });
+  assert.equal(clearDoneRes.status, 200);
+  assert.equal((await clearDoneRes.json()).removed, 3);
+  assert.equal(Boolean(byEmail('t1-done@example.test')), false);
+  assert.equal(Boolean(byEmail('t2-done@example.test')), true);
+  assert.equal(Boolean(byEmail('t3-done@example.test')), true);
+
+  // 8. POST /api/tasks/clear-all 带无效 serverId 必须报错 400，不得误清空
+  const badClearRes = await fetch(`${baseUrl}/api/tasks/clear-all`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: 'srv_nonexistent' }),
+  });
+  assert.equal(badClearRes.status, 400);
+  assert.equal(pipeline.tasks.length, 5);
+
+  // 9. POST /api/tasks/clear-all 带 serverId=T2 仅清空 T2 下的全部 4 条任务，保留 __other__ 的 t3-done
+  const clearT2Res = await fetch(`${baseUrl}/api/tasks/clear-all`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: srv2.id }),
+  });
+  assert.equal(clearT2Res.status, 200);
+  assert.equal((await clearT2Res.json()).removed, 4);
+  assert.deepEqual(pipeline.tasks.map((x) => x.email), ['t3-done@example.test']);
 });

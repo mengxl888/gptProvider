@@ -177,22 +177,26 @@ async function handleRequest(req, res, pipeline) {
       mode: body?.mode || 'server',
       serverId: body?.serverId || null,
       scope: body?.scope || 'pending',
+      filterServerId: body?.filterServerId || null,
     });
     return sendJson(res, 200, { ok: true, ...result });
   }
 
   if (method === 'POST' && pathname === '/api/tasks/clear-completed') {
-    pipeline.clearCompleted();
-    return sendJson(res, 200, { ok: true });
+    const body = await readJsonBody(req);
+    const result = pipeline.clearCompleted({ serverId: body?.serverId || null });
+    return sendJson(res, 200, { ok: true, ...result });
   }
 
   if (method === 'POST' && pathname === '/api/tasks/clear-all') {
-    const result = pipeline.clearAllTasks();
+    const body = await readJsonBody(req);
+    const result = pipeline.clearAllTasks({ serverId: body?.serverId || null });
     return sendJson(res, 200, { ok: true, ...result });
   }
 
   if (method === 'POST' && pathname === '/api/tasks/retry-failed') {
-    const result = pipeline.retryFailed();
+    const body = await readJsonBody(req);
+    const result = pipeline.retryFailed({ serverId: body?.serverId || null });
     return sendJson(res, 200, { ok: true, ...result });
   }
 
@@ -240,8 +244,9 @@ async function handleRequest(req, res, pipeline) {
   }
 
   if (method === 'POST' && pathname === '/api/pipeline/start') {
-    pipeline.startQueue();
-    return sendJson(res, 200, { ok: true });
+    const body = await readJsonBody(req);
+    const result = pipeline.startQueue({ serverId: body?.serverId || null });
+    return sendJson(res, 200, { ok: true, ...result });
   }
 
   if (method === 'POST' && pathname === '/api/pipeline/pause') {

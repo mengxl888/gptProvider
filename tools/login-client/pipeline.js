@@ -600,13 +600,56 @@ export class LoginPipelineManager {
   }
 
   #previewTargetServer(task) {
-    if (task.resolvedServerId) {
+    const locked = task.id === this.currentTaskId || ['success', 'skipped'].includes(task.status);
+    if (locked && task.resolvedServerId) {
       const resolved = this.#findServer(task.resolvedServerId);
       if (resolved) return resolved;
     }
     if (task.serverId) return this.#findServer(task.serverId);
     if (this.config.dispatchStrategy === 'default') return this.#defaultServer();
     return null;
+  }
+
+  #taskFilterKey(task) {
+    const locked = task.id === this.currentTaskId || ['success', 'skipped'].includes(task.status);
+    if (locked) {
+      if (task.resolvedServerId) {
+        return this.#findServer(task.resolvedServerId) ? task.resolvedServerId : '__other__';
+      }
+      if (task.serverId) {
+        return this.#findServer(task.serverId) ? task.serverId : '__other__';
+      }
+      if (this.config.dispatchStrategy === 'default') {
+        const def = this.#defaultServer();
+        if (def) return def.id;
+      }
+      return '__other__';
+    }
+    if (task.serverId && this.#findServer(task.serverId)) {
+      return task.serverId;
+    }
+    if (this.config.dispatchStrategy === 'default') {
+      const def = this.#defaultServer();
+      if (def) return def.id;
+    }
+    return '__auto__';
+  }
+
+  #normalizeFilterServerId(serverId) {
+    if (!serverId || serverId === 'all') return null;
+    if (serverId === '__auto__' || serverId === '__other__') return serverId;
+    const srv = this.#findServer(serverId);
+    if (!srv) throw new Error('所选筛选服务器不存在');
+    return srv.id;
+  }
+
+  #filterServerLabel(filterKey) {
+    if (!filterKey) return '全部服务器';
+    if (filterKey === '__auto__') return '自动分配';
+    if (filterKey === '__other__') return '已删服务器';
+    const srv = this.#findServer(filterKey);
+    if (!srv) return filterKey;
+    return srv.remark ? `${srv.name} [${srv.remark}]` : srv.name;
   }
 
   #publicTask(task, nowMs = Date.now()) {
@@ -678,6 +721,7 @@ export class LoginPipelineManager {
       proxyMasked: task.proxyMasked,
       hasProxy: Boolean(task.proxy),
       serverId: explicitServer ? explicitServer.id : null,
+      filterServerId: this.#taskFilterKey(task),
       targetServerId: targetServer?.id || null,
       targetServerName: targetServer?.name || null,
       targetServerRemark: targetServer?.remark || '',
@@ -1460,7 +1504,12 @@ export class LoginPipelineManager {
       task.exitIp = null;
       task.exitLoc = null;
     }
+    const serverChanged = nextServerId !== task.serverId;
     task.serverId = nextServerId;
+    if (serverChanged && !['success', 'skipped'].includes(task.status)) {
+      task.resolvedServerId = null;
+      task.resolvedServerName = null;
+    }
     const isLabelOnly = Object.keys(patch).every((k) => k === 'label');
     if (!isLabelOnly) {
       task.consecutiveAutoReloginFails = 0;
@@ -1640,9 +1689,11 @@ export class LoginPipelineManager {
     return this.updateTask(taskId, { serverId });
   }
 
-  assignTasksToServers({ mode = 'server', serverId = null, scope = 'pending' } = {}) {
+  assignTasksToServers({ mode = 'server', serverId = null, scope = 'pending', filterServerId = null } = {}) {
+    const filterKey = this.#normalizeFilterServerId(filterServerId);
     const targets = this.tasks.filter((t) => {
       if (t.id === this.currentTaskId) return false;
+      if (filterKey && this.#taskFilterKey(t) !== filterKey) return false;
       if (scope === 'not_done') return !['success', 'skipped'].includes(t.status);
       return t.status === 'pending';
     });
@@ -1651,6 +1702,8 @@ export class LoginPipelineManager {
     if (mode === 'auto') {
       for (const t of targets) {
         t.serverId = null;
+        t.resolvedServerId = null;
+        t.resolvedServerName = null;
         t.updatedAt = new Date().toISOString();
       }
       this.#saveTasks();
@@ -1664,6 +1717,8 @@ export class LoginPipelineManager {
       if (!srv) throw new Error('请选择有效的目标服务器');
       for (const t of targets) {
         t.serverId = srv.id;
+        t.resolvedServerId = null;
+        t.resolvedServerName = null;
         t.updatedAt = new Date().toISOString();
       }
       this.#saveTasks();
@@ -1677,7 +1732,11 @@ export class LoginPipelineManager {
         throw new Error('没有已启用的远端服务器，请先添加并启用服务器');
       }
       // 先清空这些待分配任务原有的 serverId，使均衡计数从干净基准重新计算
-      for (const t of targets) t.serverId = null;
+      for (const t of targets) {
+        t.serverId = null;
+        t.resolvedServerId = null;
+        t.resolvedServerName = null;
+      }
       const distribution = new Map();
       for (const t of targets) {
         const picked = this.#pickServerByStrategy(mode);
@@ -1705,27 +1764,57 @@ export class LoginPipelineManager {
     this.#emitState();
   }
 
-  clearCompleted() {
-    this.tasks = this.tasks.filter((t) => !['success', 'skipped'].includes(t.status));
-    this.#saveTasks();
-    this.#emitState();
-  }
-
-  clearAllTasks() {
-    if (this.running || this.currentTaskId) {
-      throw new Error('当前有任务正在运行中，请先暂停或跳过后再清空列表');
+  clearCompleted({ serverId = null } = {}) {
+    const filterKey = this.#normalizeFilterServerId(serverId);
+    const before = this.tasks.length;
+    this.tasks = this.tasks.filter((t) => {
+      if (!['success', 'skipped'].includes(t.status)) return true;
+      if (filterKey && this.#taskFilterKey(t) !== filterKey) return true;
+      return false;
+    });
+    const removed = before - this.tasks.length;
+    if (removed > 0) {
+      this.#saveTasks();
+      const scopeDesc = filterKey ? `「${this.#filterServerLabel(filterKey)}」下的 ` : '';
+      this.log('info', `已清理 ${scopeDesc}${removed} 条完成/跳过任务`);
     }
-    const removed = this.tasks.length;
-    this.tasks = [];
-    this.#saveTasks();
-    if (removed > 0) this.log('warn', `已清空全部队列任务（共 ${removed} 条）`);
     this.#emitState();
     return { removed };
   }
 
-  retryFailed() {
+  clearAllTasks({ serverId = null } = {}) {
+    const filterKey = this.#normalizeFilterServerId(serverId);
+    if (!filterKey) {
+      if (this.running || this.currentTaskId) {
+        throw new Error('当前有任务正在运行中，请先暂停或跳过后再清空列表');
+      }
+      const removed = this.tasks.length;
+      this.tasks = [];
+      this.#saveTasks();
+      if (removed > 0) this.log('warn', `已清空全部队列任务（共 ${removed} 条）`);
+      this.#emitState();
+      return { removed };
+    }
+    const matched = this.tasks.filter((t) => this.#taskFilterKey(t) === filterKey);
+    if (matched.some((t) => t.id === this.currentTaskId)) {
+      throw new Error('当前筛选服务器有任务正在运行中，请先暂停或跳过后再清空');
+    }
+    const matchedIds = new Set(matched.map((t) => t.id));
+    this.tasks = this.tasks.filter((t) => !matchedIds.has(t.id));
+    const removed = matched.length;
+    if (removed > 0) {
+      this.#saveTasks();
+      this.log('warn', `已清空「${this.#filterServerLabel(filterKey)}」下的队列任务（共 ${removed} 条）`);
+    }
+    this.#emitState();
+    return { removed };
+  }
+
+  retryFailed({ serverId = null } = {}) {
+    const filterKey = this.#normalizeFilterServerId(serverId);
     let count = 0;
     for (const t of this.tasks) {
+      if (filterKey && this.#taskFilterKey(t) !== filterKey) continue;
       if (t.status === 'failed' || t.status === 'cancelled') {
         t.status = 'pending';
         t.error = null;
@@ -1738,13 +1827,41 @@ export class LoginPipelineManager {
     }
     if (count > 0) {
       this.#saveTasks();
-      this.log('info', `已重置 ${count} 条失败/取消任务为待执行`);
+      const scopeDesc = filterKey ? `「${this.#filterServerLabel(filterKey)}」下的 ` : '';
+      this.log('info', `已重置 ${scopeDesc}${count} 条失败/取消任务为待执行`);
     }
     this.#emitState();
     return { reset: count };
   }
 
-  startQueue() {
+  startQueue({ serverId = null } = {}) {
+    const filterKey = this.#normalizeFilterServerId(serverId);
+    if (filterKey) {
+      if (this.running) {
+        throw new Error('流水线正在运行中，请先等待完成或暂停队列');
+      }
+      const targetTasks = this.tasks.filter(
+        (t) => t.status === 'pending' && this.#taskFilterKey(t) === filterKey,
+      );
+      if (targetTasks.length === 0) {
+        throw new Error(`「${this.#filterServerLabel(filterKey)}」下没有待执行的账号任务`);
+      }
+      if (filterKey !== '__auto__' && filterKey !== '__other__') {
+        const srv = this.#findServer(filterKey);
+        if (!srv || !srv.baseUrl || !srv.adminToken) {
+          throw new Error('所选目标服务器缺少地址或管理口令');
+        }
+      } else if (this.#enabledServers().length === 0) {
+        throw new Error('请先添加并启用至少一台远端 gptProvider 服务器');
+      }
+      this.runTargetIds = new Set(targetTasks.map((t) => t.id));
+      this.paused = false;
+      this.log('info', `已启动定向流水线：仅运行「${this.#filterServerLabel(filterKey)}」下的 ${targetTasks.length} 条待执行任务`);
+      this.#runLoop().catch((err) => {
+        this.log('error', `流水线调度异常：${err?.message || err}`);
+      });
+      return { queued: targetTasks.length, serverId: filterKey };
+    }
     if (this.#enabledServers().length === 0 && !this.tasks.some((t) => t.serverId && this.#findServer(t.serverId))) {
       throw new Error('请先添加并启用至少一台远端 gptProvider 服务器');
     }
@@ -1757,6 +1874,7 @@ export class LoginPipelineManager {
     } else {
       this.#emitState();
     }
+    return { queued: this.tasks.filter((t) => t.status === 'pending').length };
   }
 
   pauseQueue() {

@@ -103,6 +103,10 @@
   }
   .srv-card.disabled { opacity: 0.58; }
   .srv-card.is-default { border-color: rgba(56, 189, 248, 0.55); }
+  .srv-card.is-filtered {
+    border-color: rgba(56, 189, 248, 0.9);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.28), 0 8px 24px rgba(14, 165, 233, 0.12);
+  }
   .srv-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .srv-name { font-weight: 650; font-size: 14px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .srv-url { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
@@ -167,6 +171,98 @@
   .pill.err { background: var(--err-bg); color: var(--err); }
 
   .stats { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  .queue-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: rgba(15, 23, 42, 0.58);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+  }
+  .filter-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .filter-label {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .filter-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .filter-tab {
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 4px 10px;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+  .filter-tab:hover {
+    border-color: rgba(148, 163, 184, 0.45);
+    background: #203052;
+  }
+  .filter-tab.is-muted { opacity: 0.72; }
+  .filter-tab.is-active {
+    opacity: 1;
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.72);
+    color: #e0f2fe;
+    font-weight: 600;
+  }
+  .filter-count {
+    font-size: 11px;
+    line-height: 1.3;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.16);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .filter-tab.is-active .filter-count {
+    background: rgba(56, 189, 248, 0.28);
+    color: #bae6fd;
+  }
+  .filter-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .filter-dot.err { background: var(--err); }
+  .filter-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 10px;
+  }
 
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -444,6 +540,17 @@
         <button id="btn-clear-all" class="btn sm danger">清空全部</button>
       </div>
     </div>
+    <div id="queue-filter-bar" class="queue-filter-bar" hidden>
+      <div class="filter-group">
+        <span class="filter-label">服务器筛选</span>
+        <div id="server-filter-tabs" class="filter-tabs" role="tablist" aria-label="按服务器筛选账号"></div>
+      </div>
+      <div id="filter-meta" class="filter-meta" hidden>
+        <span id="filter-meta-text" class="small muted"></span>
+        <button id="btn-run-filtered" type="button" class="btn ok sm" hidden>运行本服待执行</button>
+        <button id="btn-clear-filter" type="button" class="btn sm">显示全部</button>
+      </div>
+    </div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -579,6 +686,9 @@ bob@example.com----MyPass456----5.6.7.8:1080:u2:p2"></textarea>
       <label for="assign-server-id">目标服务器</label>
       <select id="assign-server-id" class="select"></select>
     </div>
+    <label id="assign-filter-scope-row" class="small" style="display:inline-flex;align-items:center;gap:7px;cursor:pointer" hidden>
+      <input id="assign-only-filtered" type="checkbox" checked> 仅作用于当前筛选范围（<span id="assign-filter-scope-name"></span>）
+    </label>
   </div>
   <div class="dlg-foot">
     <button class="btn" id="assign-cancel">取消</button>
@@ -676,7 +786,23 @@ bob@example.com----MyPass456----5.6.7.8:1080:u2:p2"></textarea>
 
 <script>
 const $ = (id) => document.getElementById(id);
+const SERVER_FILTER_STORAGE_KEY = 'gptprovider_login_client_server_filter';
+function loadSavedServerFilter() {
+  try {
+    const v = window.localStorage.getItem(SERVER_FILTER_STORAGE_KEY);
+    return v && typeof v === 'string' ? v : 'all';
+  } catch {
+    return 'all';
+  }
+}
+function saveServerFilter(val) {
+  try {
+    if (!val || val === 'all') window.localStorage.removeItem(SERVER_FILTER_STORAGE_KEY);
+    else window.localStorage.setItem(SERVER_FILTER_STORAGE_KEY, val);
+  } catch {}
+}
 let state = null;
+let selectedServerFilter = loadSavedServerFilter();
 let configDirty = false;
 let editingServerId = null;
 let editingTaskId = null;
@@ -714,6 +840,104 @@ async function api(method, url, body) {
 function serverDisplayName(srv) {
   if (!srv) return '';
   return srv.remark ? `${srv.name} [${srv.remark}]` : srv.name;
+}
+
+function getTaskFilterKey(task, s = state) {
+  if (task?.filterServerId) return task.filterServerId;
+  const locked = task.id === s?.currentTaskId || ['success', 'skipped'].includes(task.status);
+  const servers = s?.servers || [];
+  const hasSrv = (id) => Boolean(id && servers.some((x) => x.id === id));
+  if (locked) {
+    if (task.resolvedServerId) return hasSrv(task.resolvedServerId) ? task.resolvedServerId : '__other__';
+    if (task.serverId) return hasSrv(task.serverId) ? task.serverId : '__other__';
+    if (s?.config?.dispatchStrategy === 'default') {
+      const def = servers.find((x) => x.isDefault) || servers[0];
+      if (def) return def.id;
+    }
+    return '__other__';
+  }
+  if (task.serverId && hasSrv(task.serverId)) return task.serverId;
+  if (s?.config?.dispatchStrategy === 'default') {
+    const def = servers.find((x) => x.isDefault) || servers[0];
+    if (def) return def.id;
+  }
+  return '__auto__';
+}
+
+function isRealServerFilter(filterVal, servers = state?.servers || []) {
+  return Boolean(
+    filterVal
+    && filterVal !== 'all'
+    && filterVal !== '__auto__'
+    && filterVal !== '__other__'
+    && servers.some((x) => x.id === filterVal),
+  );
+}
+
+function filterDisplayLabel(filterVal, servers = state?.servers || []) {
+  if (!filterVal || filterVal === 'all') return '全部服务器';
+  if (filterVal === '__auto__') return '自动分配';
+  if (filterVal === '__other__') return '已删服务器';
+  const srv = servers.find((x) => x.id === filterVal);
+  return srv ? serverDisplayName(srv) : filterVal;
+}
+
+function summarizeTaskList(tasks) {
+  const sum = { total: tasks.length, pending: 0, running: 0, success: 0, skipped: 0, failed: 0 };
+  for (const t of tasks) {
+    if (t.status === 'pending') sum.pending += 1;
+    else if (t.status === 'success') sum.success += 1;
+    else if (t.status === 'skipped') sum.skipped += 1;
+    else if (t.status === 'failed' || t.status === 'cancelled') sum.failed += 1;
+    else sum.running += 1;
+  }
+  return sum;
+}
+
+function buildFilterBuckets(s) {
+  const counts = new Map();
+  const byKey = new Map();
+  for (const t of s?.tasks || []) {
+    const key = getTaskFilterKey(t, s);
+    counts.set(key, (counts.get(key) || 0) + 1);
+    let arr = byKey.get(key);
+    if (!arr) {
+      arr = [];
+      byKey.set(key, arr);
+    }
+    arr.push(t);
+  }
+  return { counts, byKey };
+}
+
+function syncValidServerFilter(s, buckets) {
+  if (selectedServerFilter === 'all') return;
+  const servers = s?.servers || [];
+  if (selectedServerFilter === '__auto__' || selectedServerFilter === '__other__') {
+    if (!(buckets.counts.get(selectedServerFilter) > 0)) {
+      selectedServerFilter = 'all';
+      saveServerFilter('all');
+    }
+    return;
+  }
+  if (!servers.some((x) => x.id === selectedServerFilter)) {
+    selectedServerFilter = 'all';
+    saveServerFilter('all');
+  }
+}
+
+function getVisibleTasks(s = state) {
+  const all = s?.tasks || [];
+  if (!selectedServerFilter || selectedServerFilter === 'all') return all;
+  return all.filter((t) => getTaskFilterKey(t, s) === selectedServerFilter);
+}
+
+function setServerFilter(nextFilter) {
+  const next = nextFilter || 'all';
+  if (selectedServerFilter === next) return;
+  selectedServerFilter = next;
+  saveServerFilter(next);
+  if (state) render(state);
 }
 
 function serverOptionLabel(srv) {
@@ -920,7 +1144,7 @@ function renderExpiredBanner(sync, isRunning) {
   updateSyncCountdown();
 }
 
-function renderServers(servers) {
+function renderServers(servers, buckets) {
   const grid = $('server-grid');
   const empty = $('server-empty');
   if (!servers || !servers.length) {
@@ -930,6 +1154,8 @@ function renderServers(servers) {
   }
   empty.hidden = true;
   grid.innerHTML = servers.map((s) => {
+    const queueCount = buckets?.counts?.get(s.id) || 0;
+    const isFiltered = selectedServerFilter === s.id;
     const connPill = s.connected
       ? `<span class="pill ok">已连接 v${esc(s.appVersion || '?')} · ${esc(s.totalAccounts ?? 0)} 账号（就绪 ${esc(s.readyAccounts ?? 0)}）</span>`
       : (s.error
@@ -942,12 +1168,13 @@ function renderServers(servers) {
       ? `<span class="pill accent">队列指派 ${esc(s.assignedPending)}</span>`
       : '';
     const syncTime = s.syncedAt ? `<span class="small muted">同步于 ${esc(fmtLocalTime(s.syncedAt))}</span>` : '';
-    return `<div class="srv-card ${s.enabled ? '' : 'disabled'} ${s.isDefault ? 'is-default' : ''}">
+    return `<div class="srv-card ${s.enabled ? '' : 'disabled'} ${s.isDefault ? 'is-default' : ''} ${isFiltered ? 'is-filtered' : ''}">
       <div class="srv-top">
         <div class="srv-name">
           <span>${esc(s.name)}</span>
           ${s.remark ? `<span class="pill ok" title="备注标识">${esc(s.remark)}</span>` : ''}
           ${s.isDefault ? '<span class="pill accent">默认</span>' : ''}
+          ${isFiltered ? '<span class="pill accent">当前筛选</span>' : ''}
           ${s.enabled ? '' : '<span class="pill warn">已停用</span>'}
         </div>
         <button class="btn sm" data-srv-test="${esc(s.id)}">同步状态</button>
@@ -956,6 +1183,7 @@ function renderServers(servers) {
       <div class="srv-meta">${connPill}${expPill}${queuePill}${syncTime}</div>
       ${s.error ? `<div class="small" style="color:var(--err);word-break:break-word">${esc(s.error)}</div>` : ''}
       <div class="srv-foot">
+        <button class="btn sm ${isFiltered ? 'primary' : ''}" data-srv-filter="${esc(s.id)}">${isFiltered ? `已筛选 (${queueCount}) ✓` : `筛选账号 (${queueCount})`}</button>
         ${s.connected && s.expiredAccounts > 0 ? `<button class="btn sm warn" data-srv-relogin="${esc(s.id)}">重登掉线 (${esc(s.expiredAccounts)})</button>` : ''}
         ${s.isDefault ? '' : `<button class="btn sm" data-srv-default="${esc(s.id)}">设为默认</button>`}
         <button class="btn sm" data-srv-toggle="${esc(s.id)}" data-enabled="${s.enabled ? '1' : '0'}">${s.enabled ? '停用' : '启用'}</button>
@@ -964,6 +1192,85 @@ function renderServers(servers) {
       </div>
     </div>`;
   }).join('');
+}
+
+function renderServerFilterBar(s, buckets, visibleTasks, visSummary) {
+  const bar = $('queue-filter-bar');
+  const tabsEl = $('server-filter-tabs');
+  const servers = s.servers || [];
+  const allCount = (s.tasks || []).length;
+  if (!servers.length && !allCount) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+
+  const tabItems = [{
+    key: 'all',
+    label: '全部服务器',
+    count: allCount,
+    title: `显示全部服务器的账号（共 ${allCount} 条）`,
+    hasAlert: false,
+    muted: false,
+  }];
+
+  for (const srv of servers) {
+    const list = buckets.byKey.get(srv.id) || [];
+    const sum = summarizeTaskList(list);
+    const detail = `队列 ${list.length} 条（待执行 ${sum.pending} · 成功 ${sum.success} · 失败 ${sum.failed}）`;
+    tabItems.push({
+      key: srv.id,
+      label: serverDisplayName(srv),
+      count: list.length,
+      title: `${serverDisplayName(srv)}${srv.isDefault ? '（默认）' : ''}${srv.enabled ? '' : '（已停用）'} · ${detail}`,
+      hasAlert: Boolean(srv.connected && srv.expiredAccounts > 0),
+      muted: !srv.enabled,
+    });
+  }
+
+  const autoCount = buckets.counts.get('__auto__') || 0;
+  if (autoCount > 0) {
+    tabItems.push({
+      key: '__auto__',
+      label: '自动分配',
+      count: autoCount,
+      title: `未指定固定服务器、将在运行时按策略自动分配的账号（${autoCount} 条）`,
+      hasAlert: false,
+      muted: false,
+    });
+  }
+
+  const otherCount = buckets.counts.get('__other__') || 0;
+  if (otherCount > 0) {
+    tabItems.push({
+      key: '__other__',
+      label: '已删服务器',
+      count: otherCount,
+      title: `原目标服务器已被删除的历史记录（${otherCount} 条）`,
+      hasAlert: false,
+      muted: true,
+    });
+  }
+
+  tabsEl.innerHTML = tabItems.map((item) => {
+    const active = selectedServerFilter === item.key;
+    return `<button type="button" role="tab" aria-selected="${active ? 'true' : 'false'}" class="filter-tab ${active ? 'is-active' : ''} ${item.muted ? 'is-muted' : ''}" data-filter-server="${esc(item.key)}" title="${esc(item.title)}">${item.hasAlert ? '<span class="filter-dot err" aria-hidden="true"></span>' : ''}<span>${esc(item.label)}</span><span class="filter-count">${item.count}</span></button>`;
+  }).join('');
+
+  const isFiltered = selectedServerFilter !== 'all';
+  const metaEl = $('filter-meta');
+  metaEl.hidden = !isFiltered;
+  if (isFiltered) {
+    const label = filterDisplayLabel(selectedServerFilter, servers);
+    $('filter-meta-text').textContent = `当前仅显示「${label}」· ${visibleTasks.length} / ${allCount} 条`;
+    const runFilteredBtn = $('btn-run-filtered');
+    const canRunFiltered = visSummary.pending > 0;
+    runFilteredBtn.hidden = !canRunFiltered;
+    runFilteredBtn.disabled = Boolean(s.running);
+    runFilteredBtn.textContent = isRealServerFilter(selectedServerFilter, servers)
+      ? `运行本服待执行 (${visSummary.pending})`
+      : `运行当前筛选 (${visSummary.pending})`;
+  }
 }
 
 function renderTaskServerCell(task, servers, isActive) {
@@ -1009,11 +1316,19 @@ function renderTaskLabelCell(task, isActive) {
 
 function renderTaskRows(s) {
   const tbody = $('task-tbody');
-  if (!s.tasks || !s.tasks.length) {
+  const allTasks = s.tasks || [];
+  if (!allTasks.length) {
     tbody.innerHTML = '<tr><td colspan="8" class="empty">队列为空，请点击「批量导入账号列表」添加 GPT 账号、密码、谷歌 2FA 与代理。</td></tr>';
     return;
   }
-  tbody.innerHTML = s.tasks.map((t) => {
+  const visibleTasks = getVisibleTasks(s);
+  if (!visibleTasks.length) {
+    const label = filterDisplayLabel(selectedServerFilter, s.servers || []);
+    const canImportToSrv = isRealServerFilter(selectedServerFilter, s.servers || []);
+    tbody.innerHTML = `<tr><td colspan="8" class="empty"><div>「${esc(label)}」下暂无账号（全部队列共 ${allTasks.length} 条）</div><div class="empty-actions">${canImportToSrv ? `<button type="button" class="btn primary sm" data-empty-import-srv="${esc(selectedServerFilter)}">导入账号到「${esc(label)}」</button>` : ''}<button type="button" class="btn sm" data-empty-clear-filter="1">查看全部服务器</button></div></td></tr>`;
+    return;
+  }
+  tbody.innerHTML = visibleTasks.map((t) => {
     const isActive = t.id === s.currentTaskId;
     const isExpired = Boolean(t.remoteExpired);
     const firstExpSrv = t.remoteExpiredServers?.[0] || null;
@@ -1137,9 +1452,16 @@ function renderLogs(logs) {
 
 function render(s) {
   state = s;
+  const buckets = buildFilterBuckets(s);
+  syncValidServerFilter(s, buckets);
+  const visibleTasks = getVisibleTasks(s);
+  const visSummary = summarizeTaskList(visibleTasks);
+  const isFiltered = selectedServerFilter !== 'all';
+
   fillConfigForm(s.config, s.detectedBrowsers);
   renderExpiredBanner(s.sync, s.running);
-  renderServers(s.servers);
+  renderServers(s.servers, buckets);
+  renderServerFilterBar(s, buckets, visibleTasks, visSummary);
   updateSyncCountdown();
 
   // 更新所有弹窗里的服务器下拉框（仅在未手动展开选择冲突时刷新选项）
@@ -1201,19 +1523,42 @@ function render(s) {
   }
 
   const sum = s.summary || {};
-  $('stat-total').textContent = `总计 ${sum.total || 0}`;
-  $('stat-pending').textContent = `待执行 ${sum.pending || 0}`;
-  $('stat-ok').textContent = `成功 ${sum.success || 0}`;
-  $('stat-skip').textContent = `去重跳过 ${sum.skipped || 0}`;
-  $('stat-fail').textContent = `失败 ${sum.failed || 0}`;
-  $('stat-expired').hidden = totalExpired === 0;
-  $('stat-expired').textContent = `远端掉登录 ${totalExpired}`;
+  const servers = s.servers || [];
+  const realFilteredServer = isRealServerFilter(selectedServerFilter, servers) ? selectedServerFilter : null;
+  $('stat-total').className = isFiltered ? 'pill accent' : 'pill';
+  $('stat-total').textContent = isFiltered
+    ? `当前 ${visSummary.total} / 总计 ${sum.total || 0}`
+    : `总计 ${sum.total || 0}`;
+  $('stat-pending').textContent = `待执行 ${visSummary.pending}`;
+  $('stat-ok').textContent = `成功 ${visSummary.success}`;
+  $('stat-skip').textContent = `去重跳过 ${visSummary.skipped}`;
+  $('stat-fail').textContent = `失败 ${visSummary.failed}`;
+
+  const scopedExpiredItems = realFilteredServer
+    ? (s.sync?.expiredAccounts || []).filter((x) => x.serverId === realFilteredServer)
+    : (isFiltered ? [] : (s.sync?.expiredAccounts || []));
+  const scopedExpiredCount = isFiltered
+    ? (realFilteredServer ? scopedExpiredItems.length : visibleTasks.filter((t) => t.remoteExpired).length)
+    : totalExpired;
+  const scopedReloginable = realFilteredServer
+    ? scopedExpiredItems.filter((x) => x.canAutoRelogin).length
+    : (isFiltered ? 0 : reloginableExpired);
+
+  $('stat-expired').hidden = scopedExpiredCount === 0;
+  $('stat-expired').textContent = realFilteredServer
+    ? `本服掉登录 ${scopedExpiredCount}`
+    : `远端掉登录 ${scopedExpiredCount}`;
+
   const btnReloginExp = $('btn-relogin-expired');
-  btnReloginExp.hidden = totalExpired === 0;
-  btnReloginExp.disabled = reloginableExpired === 0;
-  btnReloginExp.textContent = reloginableExpired > 0
-    ? `一键重登掉线账号 (${reloginableExpired})`
-    : `掉线账号缺凭据 (${totalExpired})`;
+  btnReloginExp.hidden = isFiltered ? (!realFilteredServer || scopedExpiredCount === 0) : (totalExpired === 0);
+  btnReloginExp.disabled = scopedReloginable === 0;
+  btnReloginExp.textContent = scopedReloginable > 0
+    ? (realFilteredServer ? `重登本服掉线 (${scopedReloginable})` : `一键重登掉线账号 (${scopedReloginable})`)
+    : `掉线账号缺凭据 (${scopedExpiredCount})`;
+
+  $('btn-retry-failed').textContent = isFiltered ? (realFilteredServer ? '重试本服失败' : '重试筛选失败') : '重试失败';
+  $('btn-clear-done').textContent = isFiltered ? (realFilteredServer ? '清理本服已完成' : '清理筛选已完成') : '清理已完成';
+  $('btn-clear-all').textContent = isFiltered ? (realFilteredServer ? '清空本服队列' : '清空筛选队列') : '清空全部';
 
   // 行内编辑备注期间暂停重建表格，避免 SSE / 轮询打断输入与中文输入法
   if (inlineLabelEdit) {
@@ -1313,7 +1658,25 @@ async function triggerReloginExpired({ serverId = null, email = null, accountId 
 }
 
 $('btn-sync-all').onclick = $('btn-sync-top').onclick = $('btn-expired-sync').onclick = triggerSyncAll;
-$('btn-relogin-all').onclick = $('btn-relogin-expired').onclick = () => triggerReloginExpired();
+$('btn-relogin-all').onclick = () => triggerReloginExpired();
+$('btn-relogin-expired').onclick = () => {
+  const sid = isRealServerFilter(selectedServerFilter, state?.servers || []) ? selectedServerFilter : null;
+  return triggerReloginExpired(sid ? { serverId: sid } : {});
+};
+
+$('server-filter-tabs').addEventListener('click', (e) => {
+  const tab = e.target.closest('[data-filter-server]');
+  if (tab) setServerFilter(tab.dataset.filterServer);
+});
+$('btn-clear-filter').onclick = () => setServerFilter('all');
+$('btn-run-filtered').onclick = async () => {
+  if (selectedServerFilter === 'all') return;
+  try {
+    if (configDirty) { await api('PUT', '/api/config', collectConfigForm()); configDirty = false; }
+    const res = await api('POST', '/api/pipeline/start', { serverId: selectedServerFilter });
+    showToast(`已启动「${filterDisplayLabel(selectedServerFilter)}」下的 ${res.queued || 0} 条待执行任务`);
+  } catch (err) { showToast(err.message, 'err'); }
+};
 
 $('expired-list').addEventListener('click', async (e) => {
   const reloginBtn = e.target.closest('[data-relogin-srv]');
@@ -1333,18 +1696,20 @@ $('expired-list').addEventListener('click', async (e) => {
   }
   const impBtn = e.target.closest('[data-import-expired-srv]');
   if (impBtn) {
-    $('import-errors').hidden = true;
-    populateServerSelect($('import-server-id'), state?.servers || [], impBtn.dataset.importExpiredSrv || null);
-    $('import-assign-mode').value = 'server';
-    syncImportServerField();
-    if (impBtn.dataset.importExpiredEmail) {
-      $('import-text').value = `${impBtn.dataset.importExpiredEmail}----`;
-    }
-    dlg.showModal();
+    openImportDialog({
+      presetServerId: impBtn.dataset.importExpiredSrv || null,
+      presetText: impBtn.dataset.importExpiredEmail ? `${impBtn.dataset.importExpiredEmail}----` : null,
+    });
   }
 });
 
 $('server-grid').addEventListener('click', async (e) => {
+  const filterBtn = e.target.closest('[data-srv-filter]');
+  if (filterBtn) {
+    const sid = filterBtn.dataset.srvFilter;
+    setServerFilter(selectedServerFilter === sid ? 'all' : sid);
+    return;
+  }
   const reloginSrvBtn = e.target.closest('[data-srv-relogin]');
   if (reloginSrvBtn) {
     await triggerReloginExpired({ serverId: reloginSrvBtn.dataset.srvRelogin });
@@ -1410,22 +1775,33 @@ $('btn-skip').onclick = $('btn-manual-skip').onclick = async () => {
 };
 $('btn-retry-failed').onclick = async () => {
   try {
-    const r = await api('POST', '/api/tasks/retry-failed');
-    showToast(r.reset ? `已重置 ${r.reset} 条任务` : '没有可重试的失败任务');
+    const isFiltered = selectedServerFilter !== 'all';
+    const r = await api('POST', '/api/tasks/retry-failed', isFiltered ? { serverId: selectedServerFilter } : {});
+    const scope = isFiltered ? `「${filterDisplayLabel(selectedServerFilter)}」下 ` : '';
+    showToast(r.reset ? `已重置 ${scope}${r.reset} 条任务` : `${scope}没有可重试的失败任务`);
   } catch (err) { showToast(err.message, 'err'); }
 };
 $('btn-clear-done').onclick = async () => {
   try {
-    await api('POST', '/api/tasks/clear-completed');
-    showToast('已清理完成/跳过任务');
+    const isFiltered = selectedServerFilter !== 'all';
+    const r = await api('POST', '/api/tasks/clear-completed', isFiltered ? { serverId: selectedServerFilter } : {});
+    const scope = isFiltered ? `「${filterDisplayLabel(selectedServerFilter)}」下 ` : '';
+    showToast(r.removed ? `已清理 ${scope}${r.removed} 条完成/跳过任务` : `${scope}没有可清理的已完成任务`);
   } catch (err) { showToast(err.message, 'err'); }
 };
 $('btn-clear-all').onclick = async () => {
-  if (!state?.tasks?.length) return showToast('当前队列已经是空的');
-  if (!confirm(`确定清空全部 ${state.tasks.length} 条账号任务吗？清空后本地持久化的队列记录也会同步删除。`)) return;
+  const visible = getVisibleTasks(state);
+  const isFiltered = selectedServerFilter !== 'all';
+  if (!visible.length) return showToast(isFiltered ? '当前筛选服务器下没有账号任务' : '当前队列已经是空的');
+  const label = filterDisplayLabel(selectedServerFilter);
+  const otherCount = (state?.tasks?.length || 0) - visible.length;
+  const confirmMsg = isFiltered
+    ? `确定清空「${label}」下的全部 ${visible.length} 条账号任务吗？清空后本地持久化的这些队列记录也会同步删除${otherCount > 0 ? `（不影响其他服务器的 ${otherCount} 条任务）` : ''}。`
+    : `确定清空全部 ${visible.length} 条账号任务吗？清空后本地持久化的队列记录也会同步删除。`;
+  if (!confirm(confirmMsg)) return;
   try {
-    const r = await api('POST', '/api/tasks/clear-all');
-    showToast(`已清空全部队列（共 ${r.removed || 0} 条）`);
+    const r = await api('POST', '/api/tasks/clear-all', isFiltered ? { serverId: selectedServerFilter } : {});
+    showToast(isFiltered ? `已清空「${label}」下的队列（共 ${r.removed || 0} 条）` : `已清空全部队列（共 ${r.removed || 0} 条）`);
   } catch (err) { showToast(err.message, 'err'); }
 };
 
@@ -1466,16 +1842,29 @@ $('task-tbody').addEventListener('focusout', (e) => {
 $('task-tbody').addEventListener('change', async (e) => {
   const sel = e.target.closest('[data-set-server]');
   if (!sel) return;
+  const nextServerId = sel.value === 'auto' ? null : sel.value;
   try {
     await api('PATCH', `/api/tasks/${encodeURIComponent(sel.dataset.setServer)}`, {
-      serverId: sel.value === 'auto' ? null : sel.value,
+      serverId: nextServerId,
     });
+    const label = nextServerId ? filterDisplayLabel(nextServerId) : '自动分配';
+    showToast(`目标服务器已改为「${label}」`);
   } catch (err) {
     showToast(err.message, 'err');
   }
 });
 
 $('task-tbody').addEventListener('click', async (e) => {
+  const emptyClearBtn = e.target.closest('[data-empty-clear-filter]');
+  if (emptyClearBtn) {
+    setServerFilter('all');
+    return;
+  }
+  const emptyImportBtn = e.target.closest('[data-empty-import-srv]');
+  if (emptyImportBtn) {
+    openImportDialog({ presetServerId: emptyImportBtn.dataset.emptyImportSrv || null });
+    return;
+  }
   const labelSaveBtn = e.target.closest('[data-label-save]');
   if (labelSaveBtn) {
     await commitInlineLabelEdit(labelSaveBtn.dataset.labelSave);
@@ -1674,12 +2063,17 @@ const syncImportServerField = () => {
   $('import-server-field').hidden = $('import-assign-mode').value !== 'server';
 };
 $('import-assign-mode').addEventListener('change', syncImportServerField);
-$('btn-open-import').onclick = () => {
+function openImportDialog({ presetServerId = null, presetText = null } = {}) {
   $('import-errors').hidden = true;
-  populateServerSelect($('import-server-id'), state?.servers || []);
+  const servers = state?.servers || [];
+  const targetSid = presetServerId || (isRealServerFilter(selectedServerFilter, servers) ? selectedServerFilter : null);
+  populateServerSelect($('import-server-id'), servers, targetSid);
+  $('import-assign-mode').value = targetSid ? 'server' : 'auto';
   syncImportServerField();
+  if (presetText !== null) $('import-text').value = presetText;
   dlg.showModal();
-};
+}
+$('btn-open-import').onclick = () => openImportDialog();
 $('dlg-close').onclick = $('dlg-cancel').onclick = () => dlg.close();
 $('btn-upload-txt').onclick = () => $('account-file-input').click();
 $('account-file-input').onchange = async (e) => {
@@ -1715,8 +2109,16 @@ const syncAssignServerField = () => {
 };
 $('assign-mode').addEventListener('change', syncAssignServerField);
 $('btn-open-assign').onclick = () => {
-  populateServerSelect($('assign-server-id'), state?.servers || []);
+  const servers = state?.servers || [];
+  const presetSid = isRealServerFilter(selectedServerFilter, servers) ? selectedServerFilter : null;
+  populateServerSelect($('assign-server-id'), servers, presetSid);
   syncAssignServerField();
+  const isFiltered = selectedServerFilter !== 'all';
+  $('assign-filter-scope-row').hidden = !isFiltered;
+  $('assign-only-filtered').checked = isFiltered;
+  if (isFiltered) {
+    $('assign-filter-scope-name').textContent = filterDisplayLabel(selectedServerFilter, servers);
+  }
   assignDlg.showModal();
 };
 $('assign-close').onclick = $('assign-cancel').onclick = () => assignDlg.close();
@@ -1724,8 +2126,11 @@ $('assign-submit').onclick = async () => {
   const mode = $('assign-mode').value;
   const serverId = mode === 'server' ? $('assign-server-id').value : null;
   const scope = $('assign-scope').value;
+  const filterServerId = (selectedServerFilter !== 'all' && $('assign-only-filtered').checked)
+    ? selectedServerFilter
+    : null;
   try {
-    const res = await api('POST', '/api/tasks/assign-server', { mode, serverId, scope });
+    const res = await api('POST', '/api/tasks/assign-server', { mode, serverId, scope, filterServerId });
     assignDlg.close();
     showToast(res.updated ? `已重新分配 ${res.updated} 条任务` : '没有符合条件的待分配任务');
   } catch (err) { showToast(err.message, 'err'); }
@@ -1735,7 +2140,8 @@ $('assign-submit').onclick = async () => {
 const bundleDlg = $('bundle-dialog');
 $('btn-push-bundles').onclick = () => {
   if (!state?.servers?.length) return showToast('请先添加至少一台远端服务器', 'err');
-  populateServerSelect($('bundle-server-id'), state.servers);
+  const presetSid = isRealServerFilter(selectedServerFilter, state.servers) ? selectedServerFilter : null;
+  populateServerSelect($('bundle-server-id'), state.servers, presetSid);
   bundleDlg.showModal();
 };
 $('bundle-close').onclick = $('bundle-cancel').onclick = () => bundleDlg.close();
