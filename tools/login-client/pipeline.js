@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { assistOAuthLogin, detectBrowserCandidates, launchIsolatedBrowser } from './browserCdp.js';
-import { parseExpectedOAuthCallback, startLocalCallbackServer } from './callbackServer.js';
+import { createCallbackHub, parseExpectedOAuthCallback } from './callbackServer.js';
 import { GatewayApiClient, normalizeBaseUrl } from './gatewayApi.js';
 import { parseAccountsInput } from './parser.js';
 import {
@@ -125,12 +125,24 @@ function decryptSecret(encoded, key) {
 }
 
 export class LoginPipelineManager {
-  constructor({ configFile = DEFAULT_CONFIG_FILE, tasksFile = null, keyFile = null, taskExecutor = null } = {}) {
+  constructor({
+    configFile = DEFAULT_CONFIG_FILE,
+    tasksFile = null,
+    keyFile = null,
+    taskExecutor = null,
+    browserLauncher = null,
+    oauthAssistant = null,
+  } = {}) {
     this.configFile = configFile;
     const baseDir = path.dirname(configFile);
     this.tasksFile = tasksFile || path.join(baseDir, '.client-tasks.json');
     this.keyFile = keyFile || path.join(baseDir, '.client-key');
     this._taskExecutor = typeof taskExecutor === 'function' ? taskExecutor : null;
+    this._browserLauncher = typeof browserLauncher === 'function' ? browserLauncher : launchIsolatedBrowser;
+    this._oauthAssistant = typeof oauthAssistant === 'function' ? oauthAssistant : assistOAuthLogin;
+    this.callbackHub = createCallbackHub();
+    this.persistentSessions = new Map(); // taskId -> session object
+    this._currentExecHandle = null;
     this.serverStates = new Map(); // serverId -> { connected, appVersion, codexVersion, totalAccounts, readyAccounts, expiredAccounts, syncedAt, error, accounts: [], emails: Map }
     this.rrCursor = 0;
     this.config = this.#loadConfig();
@@ -415,7 +427,11 @@ export class LoginPipelineManager {
           : null;
         const hasLocalCredentials = Boolean(matchedTask && matchedTask.password);
         const inFlight = Boolean(
-          matchedTask && (this.currentTaskId === matchedTask.id || IN_FLIGHT_STATUSES.has(matchedTask.status)),
+          matchedTask && (
+            this.currentTaskId === matchedTask.id
+            || this.persistentSessions.has(matchedTask.id)
+            || IN_FLIGHT_STATUSES.has(matchedTask.status)
+          ),
         );
         items.push({
           serverId: srv.id,
@@ -460,6 +476,10 @@ export class LoginPipelineManager {
 
   dispose() {
     this.stopAutoSync();
+    for (const session of [...this.persistentSessions.values()]) {
+      this.#cleanupPersistentSession(session, { closeBrowser: true, reason: '客户端正在关闭' }).catch(() => {});
+    }
+    this.callbackHub.closeAll().catch(() => {});
   }
 
   #scheduleNextAutoSync() {
@@ -604,10 +624,41 @@ export class LoginPipelineManager {
       running: this.running,
       paused: this.paused,
       currentTaskId: this.currentTaskId,
+      canDetachCurrent: Boolean(this._currentExecHandle?.canDetach?.()),
       manualPrompt: this.manualPrompt,
+      persistentSessions: [...this.persistentSessions.values()].map((s) => this.#publicPersistentSession(s, now)),
       summary: this.#summary(),
       tasks: this.tasks.map((t) => this.#publicTask(t, now)),
       logs: this.logs.slice(-120),
+    };
+  }
+
+  #publicPersistentSession(session, nowMs = Date.now()) {
+    const task = this.tasks.find((t) => t.id === session.taskId) || null;
+    let totpPreview = null;
+    if (task?.totp) {
+      try {
+        const g = generateTotp(task.totp, { nowMs });
+        totpPreview = { code: g.code, remainingSeconds: g.remainingSeconds, period: g.period };
+      } catch {}
+    }
+    return {
+      taskId: session.taskId,
+      email: task?.email || session.email,
+      label: task?.label || session.label,
+      serverId: session.serverId,
+      serverName: session.serverName,
+      serverRemark: session.serverRemark || '',
+      phase: session.phase,
+      message: session.message || '',
+      manualReason: session.manualReason || null,
+      error: session.error || null,
+      loginCompleted: Boolean(session.loginCompleted),
+      canReauth: Boolean(session.browser && !session.browser.exited && session.phase !== 'launching' && session.phase !== 'submitting_callback'),
+      canFocus: Boolean(session.browser && !session.browser.exited),
+      startedAt: session.startedAt,
+      completedAt: session.completedAt || null,
+      totpPreview,
     };
   }
 
@@ -767,6 +818,9 @@ export class LoginPipelineManager {
       otherServerMatches,
       remoteExpired: expiredServers.length > 0,
       remoteExpiredServers: expiredServers,
+      persistentSession: this.persistentSessions.has(task.id)
+        ? this.#publicPersistentSession(this.persistentSessions.get(task.id), nowMs)
+        : null,
       updatedAt: task.updatedAt,
     };
   }
@@ -845,6 +899,11 @@ export class LoginPipelineManager {
     const activeTask = this.currentTaskId ? this.tasks.find((t) => t.id === this.currentTaskId) : null;
     if (activeTask && (activeTask.resolvedServerId === id || activeTask.serverId === id)) {
       throw new Error(`服务器「${server.name}」正在执行任务，请先等待完成或跳过当前任务后再删除`);
+    }
+    for (const ps of this.persistentSessions.values()) {
+      if (ps.serverId === id) {
+        throw new Error(`服务器「${server.name}」存在打开中的常驻浏览器登录会话（${ps.email}），请先关闭浏览器后再删除`);
+      }
     }
     this.config.servers = this.config.servers.filter((s) => s.id !== id);
     this.serverStates.delete(id);
@@ -1458,6 +1517,12 @@ export class LoginPipelineManager {
     if (this.currentTaskId === taskId) {
       throw new Error('该任务正在运行中，无法编辑');
     }
+    if (this.persistentSessions.has(taskId)) {
+      const keys = patch && typeof patch === 'object' ? Object.keys(patch) : [];
+      if (!(keys.length === 1 && keys[0] === 'label')) {
+        throw new Error('该账号正在常驻浏览器会话中，请先关闭常驻浏览器后再编辑');
+      }
+    }
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) throw new Error('任务不存在');
     if (!patch || typeof patch !== 'object') return this.#publicTask(task);
@@ -1750,7 +1815,7 @@ export class LoginPipelineManager {
   assignTasksToServers({ mode = 'server', serverId = null, scope = 'pending', filterServerId = null } = {}) {
     const filterKey = this.#normalizeFilterServerId(filterServerId);
     const targets = this.tasks.filter((t) => {
-      if (t.id === this.currentTaskId) return false;
+      if (t.id === this.currentTaskId || this.persistentSessions.has(t.id)) return false;
       if (filterKey && this.#taskFilterKey(t) !== filterKey) return false;
       if (scope === 'not_done') return !['success', 'skipped'].includes(t.status);
       return t.status === 'pending';
@@ -1817,6 +1882,9 @@ export class LoginPipelineManager {
     if (this.currentTaskId === id) {
       throw new Error('该任务正在运行中，请先跳过或中止后再删除');
     }
+    if (this.persistentSessions.has(id)) {
+      throw new Error('该账号有常驻浏览器正在运行，请先关闭浏览器后再删除');
+    }
     this.tasks = this.tasks.filter((t) => t.id !== id);
     this.#saveTasks();
     this.#emitState();
@@ -1826,6 +1894,7 @@ export class LoginPipelineManager {
     const filterKey = this.#normalizeFilterServerId(serverId);
     const before = this.tasks.length;
     this.tasks = this.tasks.filter((t) => {
+      if (this.persistentSessions.has(t.id)) return true;
       if (!['success', 'skipped'].includes(t.status)) return true;
       if (filterKey && this.#taskFilterKey(t) !== filterKey) return true;
       return false;
@@ -1846,6 +1915,9 @@ export class LoginPipelineManager {
       if (this.running || this.currentTaskId) {
         throw new Error('当前有任务正在运行中，请先暂停或跳过后再清空列表');
       }
+      if (this.persistentSessions.size > 0) {
+        throw new Error('当前有常驻浏览器窗口正在运行，请先关闭常驻浏览器后再清空列表');
+      }
       const removed = this.tasks.length;
       this.tasks = [];
       this.#saveTasks();
@@ -1856,6 +1928,9 @@ export class LoginPipelineManager {
     const matched = this.tasks.filter((t) => this.#taskFilterKey(t) === filterKey);
     if (matched.some((t) => t.id === this.currentTaskId)) {
       throw new Error('当前筛选服务器有任务正在运行中，请先暂停或跳过后再清空');
+    }
+    if (matched.some((t) => this.persistentSessions.has(t.id))) {
+      throw new Error('当前筛选服务器存在常驻浏览器窗口，请先关闭常驻浏览器后再清空');
     }
     const matchedIds = new Set(matched.map((t) => t.id));
     this.tasks = this.tasks.filter((t) => !matchedIds.has(t.id));
@@ -1872,6 +1947,7 @@ export class LoginPipelineManager {
     const filterKey = this.#normalizeFilterServerId(serverId);
     let count = 0;
     for (const t of this.tasks) {
+      if (this.persistentSessions.has(t.id)) continue;
       if (filterKey && this.#taskFilterKey(t) !== filterKey) continue;
       if (t.status === 'failed' || t.status === 'cancelled') {
         t.status = 'pending';
@@ -1899,7 +1975,7 @@ export class LoginPipelineManager {
         throw new Error('流水线正在运行中，请先等待完成或暂停队列');
       }
       const targetTasks = this.tasks.filter(
-        (t) => t.status === 'pending' && this.#taskFilterKey(t) === filterKey,
+        (t) => t.status === 'pending' && !this.persistentSessions.has(t.id) && this.#taskFilterKey(t) === filterKey,
       );
       if (targetTasks.length === 0) {
         throw new Error(`「${this.#filterServerLabel(filterKey)}」下没有待执行的账号任务`);
@@ -1950,6 +2026,7 @@ export class LoginPipelineManager {
 
   async runSingleTask(id, { serverId = null, forceUpdate = false } = {}) {
     if (this.running) throw new Error('已有任务正在执行，请等待完成或先暂停队列');
+    if (this.persistentSessions.has(id)) throw new Error('该账号已打开常驻浏览器，请直接在常驻会话中操作或先关闭浏览器');
     const task = this.tasks.find((t) => t.id === id);
     if (!task) throw new Error('任务不存在');
     if (serverId) {
@@ -2054,8 +2131,8 @@ export class LoginPipelineManager {
       }
       while (!this.paused) {
         const next = this.runTargetIds
-          ? this.tasks.find((t) => this.runTargetIds.has(t.id) && t.status === 'pending')
-          : this.tasks.find((t) => t.status === 'pending');
+          ? this.tasks.find((t) => this.runTargetIds.has(t.id) && t.status === 'pending' && !this.persistentSessions.has(t.id))
+          : this.tasks.find((t) => t.status === 'pending' && !this.persistentSessions.has(t.id));
         if (!next) break;
         if (this.runTargetIds) this.runTargetIds.delete(next.id);
         await this.#runOneTask(next);
@@ -2094,6 +2171,581 @@ export class LoginPipelineManager {
     return picked;
   }
 
+  async #prepareBrowserProxy(task, server, { tag, signal, onStep = null } = {}) {
+    let proxyLocalReachable = false;
+    const localUpstreamProxy = this.#effectiveLocalUpstreamProxy();
+    if (task.proxy && this.config.probeProxyBeforeLogin) {
+      onStep?.('checking_proxy', `正在测试代理连通性（目标：${server.name}）…`);
+      this.log('info', `${tag} 测试代理 ${task.proxyMasked}${localUpstreamProxy ? '（经本地前置代理）' : ''}`);
+      const probe = await this.probeProxyWithFallback(task.proxy, {
+        server,
+        timeoutMs: 15_000,
+        autoDetectProtocol: true,
+        signal,
+      });
+      if (!probe.ok) {
+        throw new Error(`代理不可用：${probe.error}`);
+      }
+      if (probe.resolvedProxyUrl && probe.resolvedProxyUrl !== task.proxy) {
+        const fromProto = (probe.autoSwitchedFrom || task.proxy.split('://')[0]).toUpperCase();
+        const toProto = (probe.detectedProtocol || probe.resolvedProxyUrl.split('://')[0]).toUpperCase();
+        task.proxy = probe.resolvedProxyUrl;
+        task.proxyMasked = maskProxyUrl(probe.resolvedProxyUrl);
+        this.log('warn', `${tag} 检测到该代理端口实际为 ${toProto} 代理（原按 ${fromProto} 解析），已自动切换为 ${task.proxyMasked}`);
+      }
+      task.exitIp = probe.ip;
+      task.exitLoc = probe.loc;
+      proxyLocalReachable = Boolean(probe.localReachable);
+      if (probe.via === 'remote') {
+        this.log(
+          'warn',
+          `${tag} 本机网络无法直连该代理（${probe.localError || '握手超时'}），已由目标服务器「${server.name}」验证连通：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs ?? '?'}ms`,
+        );
+      } else {
+        this.log(
+          'info',
+          `${tag} 代理连通${probe.via === 'local-upstream' ? '（经本地前置代理）' : ''}：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs ?? '?'}ms`,
+        );
+      }
+    } else if (task.proxy) {
+      const quickLocal = await probeProxy(task.proxy, {
+        timeoutMs: 4_500,
+        greetTimeoutMs: 2_500,
+        autoDetectProtocol: false,
+        viaProxyUrl: localUpstreamProxy,
+        signal,
+      }).catch(() => ({ ok: false }));
+      if (signal?.aborted) throw signal.reason;
+      proxyLocalReachable = Boolean(quickLocal?.ok);
+    }
+
+    if (signal?.aborted) throw signal.reason;
+    return { proxyLocalReachable, localUpstreamProxy };
+  }
+
+  async #startBrowserProxyBridge(task, server, { tag, proxyLocalReachable, localUpstreamProxy, signal } = {}) {
+    if (!task.proxy) return null;
+    if (proxyLocalReachable) {
+      const proxyBridge = await startLocalProxyBridge(task.proxy, { viaProxyUrl: localUpstreamProxy });
+      this.log('info', `${tag} 本地代理桥已就绪 ${proxyBridge.url} → ${task.proxyMasked}${localUpstreamProxy ? '（经本地前置代理）' : ''}`);
+      return proxyBridge;
+    }
+    const remoteTunnel = await this.#resolveRemoteTunnel(server, task.proxy, { signal });
+    if (remoteTunnel) {
+      const proxyBridge = await startLocalProxyBridge(task.proxy, { remoteTunnel });
+      this.log('info', `${tag} 本地代理桥已启用远端中转 ${proxyBridge.url} → 「${server.name}」 → ${task.proxyMasked}`);
+      return proxyBridge;
+    }
+    if (localUpstreamProxy) {
+      const proxyBridge = await startLocalProxyBridge(localUpstreamProxy);
+      this.log('warn', `${tag} 本机无法直连 ${task.proxyMasked} 且「${server.name}」尚未启用远端隧道，本地浏览器将经本地前置代理完成授权（远端账号与令牌换取仍严格绑定 ${task.proxyMasked}）`);
+      return proxyBridge;
+    }
+    this.log('warn', `${tag} 本机无法直连 ${task.proxyMasked} 且「${server.name}」尚未启用远端隧道，本地浏览器将使用本机网络完成授权（远端账号与令牌换取仍严格绑定 ${task.proxyMasked}）`);
+    return null;
+  }
+
+  async #finalizeOAuthCallback(task, {
+    server,
+    gateway,
+    remoteAccountId,
+    isNewRemoteAccount,
+    effectiveOnDuplicate,
+    callbackResult,
+    tag,
+  }) {
+    if (!callbackResult || !callbackResult.callbackUrl) {
+      throw new Error('未捕获到 OAuth 回调地址');
+    }
+    if (callbackResult.hasError) {
+      throw new Error(`OpenAI OAuth 返回错误：${callbackResult.errorDescription || callbackResult.error}`);
+    }
+
+    this.#setTaskState(task, 'submitting_callback', `已捕获回调，正在提交至「${server.name}」并按邮箱去重入库…`);
+    this.log('info', `${tag} 已捕获回调 URL，提交至目标服务器验证`);
+    const done = await gateway.submitLoginCallback(remoteAccountId, {
+      callbackUrl: callbackResult.callbackUrl,
+      dedupeByEmail: true,
+      onDuplicate: effectiveOnDuplicate,
+      isNew: isNewRemoteAccount,
+    });
+
+    const finalAccount = done.account || {};
+    const finalEmail = finalAccount.email || task.email;
+    const finalAction = done.action || (isNewRemoteAccount ? 'created' : 'updated');
+
+    // 更新该服务器的本地邮箱缓存与计数（同时清除已失效标记）
+    const st = this.serverStates.get(server.id);
+    if (st && finalEmail) {
+      const updatedSummary = summarizeRemoteAccount({
+        ...finalAccount,
+        id: finalAccount.id || remoteAccountId,
+        email: finalEmail,
+        status: finalAccount.status || 'ready',
+        label: finalAccount.label || task.label,
+        planType: finalAccount.planType || null,
+        error: null,
+      });
+      const key = updatedSummary.normalizedEmail;
+      const hadEmail = st.emails.has(key);
+      st.emails.set(key, updatedSummary);
+      if (Array.isArray(st.accounts)) {
+        const idx = st.accounts.findIndex((a) => a.id === updatedSummary.id || (key && a.normalizedEmail === key));
+        if (idx >= 0) st.accounts[idx] = updatedSummary;
+        else st.accounts.push(updatedSummary);
+        st.totalAccounts = st.accounts.length;
+        st.readyAccounts = st.accounts.filter((a) => a.status === 'ready').length;
+        st.expiredAccounts = st.accounts.filter((a) => a.isExpired).length;
+      } else if (!hadEmail && finalAction === 'created') {
+        st.totalAccounts = (st.totalAccounts || 0) + 1;
+        st.readyAccounts = (st.readyAccounts || 0) + 1;
+      }
+      this._knownExpiredKeys.delete(`${server.id}:${updatedSummary.id}`);
+    }
+
+    // 可选：导出授权 JSON 备份到本地（多服务器时按服务器名分目录保存）
+    let backupPath = null;
+    if (this.config.saveLocalBackup && finalAccount.id) {
+      try {
+        const exported = await gateway.exportAccount(finalAccount.id);
+        const baseDir = path.resolve(this.config.backupDir || DEFAULT_BACKUP_DIR);
+        const dir = this.config.servers.length > 1
+          ? path.join(baseDir, safeFilename(server.name))
+          : baseDir;
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `codex-account-${safeFilename(finalEmail)}.json`);
+        fs.writeFileSync(file, `${JSON.stringify(exported, null, 2)}\n`, { mode: 0o600 });
+        backupPath = file;
+        this.log('info', `${tag} 已保存本地授权文件备份：${file}`);
+      } catch (exportErr) {
+        this.log('warn', `${tag} 导入成功，但保存本地备份失败：${exportErr?.message || exportErr}`);
+      }
+    }
+
+    const actionText = finalAction === 'updated'
+      ? `已按邮箱去重并更新至「${server.name}」`
+      : finalAction === 'skipped'
+        ? `在「${server.name}」按邮箱去重跳过`
+        : `已新增导入「${server.name}」`;
+
+    this.#setTaskState(task, finalAction === 'skipped' ? 'skipped' : 'success', actionText, {
+      action: finalAction,
+      deduplicated: Boolean(done.deduplicated || !isNewRemoteAccount),
+      remoteAccountId: finalAccount.id || remoteAccountId,
+      planType: finalAccount.planType || null,
+      backupPath,
+      forceUpdateOnDuplicate: false,
+      autoReloginTriggered: false,
+      consecutiveAutoReloginFails: 0,
+      lastAutoReloginFailAt: null,
+      error: null,
+    });
+    this.log('info', `[${server.name}][${finalEmail}] 完成：${actionText}（套餐：${finalAccount.planType || '未知'}）`);
+    await this.syncServer(server.id, { quiet: true, source: 'post-login' }).catch(() => {});
+    return { finalAction, actionText, finalAccount };
+  }
+
+  // ---- 常驻浏览器自动登录（不设超时、不会自动关闭窗口，适合需要邮箱接码 / 长时间人工验证的账号）----
+
+  async startPersistentLogin(taskId, { serverId = null, forceUpdate = true } = {}) {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error('任务不存在');
+    if (this.currentTaskId === taskId) {
+      throw new Error('该账号正在流水线中运行，可点击顶部「转为常驻（不关浏览器）」继续操作');
+    }
+    const existing = this.persistentSessions.get(taskId);
+    if (existing) {
+      await existing.browser?.bringToFront?.().catch(() => {});
+      return { alreadyOpen: true, session: this.#publicPersistentSession(existing) };
+    }
+    if (serverId) {
+      const explicit = this.#findServer(serverId);
+      if (!explicit) throw new Error('目标服务器不存在');
+      task.serverId = explicit.id;
+    }
+    const server = this.#resolveExecutionServer(task);
+    const setupAbort = new AbortController();
+    const session = {
+      taskId: task.id,
+      email: task.email,
+      label: task.label,
+      serverId: server.id,
+      serverName: server.name,
+      serverRemark: server.remark || '',
+      phase: 'launching',
+      message: `正在启动常驻浏览器登录（目标：${server.name}）…`,
+      manualReason: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+      completedAt: null,
+      remoteAccountId: null,
+      isNewRemoteAccount: false,
+      effectiveOnDuplicate: 'update',
+      loginCompleted: false,
+      gateway: null,
+      server,
+      browser: null,
+      proxyBridge: null,
+      callbackHandle: null,
+      attemptCtrl: null,
+      setupAbort,
+      closing: false,
+    };
+
+    task.resolvedServerId = server.id;
+    task.resolvedServerName = server.name;
+    task.error = null;
+    task.consecutiveAutoReloginFails = 0;
+    task.lastAutoReloginFailAt = null;
+    task.autoReloginTriggered = false;
+    this.persistentSessions.set(task.id, session);
+    this.#setTaskState(task, 'logging_in', session.message, { error: null });
+
+    this.#bootstrapPersistentSession(task, session, { forceUpdate }).catch((err) => {
+      if (session.closing || setupAbort.signal.aborted) return;
+      const msg = err?.message || String(err);
+      this.log('error', `[常驻][${server.name}][${task.email}] 启动失败：${msg}`);
+      this.#setTaskState(task, 'failed', '常驻登录启动失败', { error: msg });
+      this.#cleanupPersistentSession(session, { closeBrowser: true, reason: msg, keepTaskError: true }).catch(() => {});
+    });
+
+    return { alreadyOpen: false, session: this.#publicPersistentSession(session) };
+  }
+
+  async #bootstrapPersistentSession(task, session, { forceUpdate = true } = {}) {
+    const server = session.server;
+    const gateway = this.#gatewayFor(server);
+    session.gateway = gateway;
+    const tag = `[常驻][${server.name}][${task.email}]`;
+    const signal = session.setupAbort.signal;
+
+    const { proxyLocalReachable, localUpstreamProxy } = await this.#prepareBrowserProxy(task, server, {
+      tag,
+      signal,
+      onStep: (st, msg) => {
+        session.message = msg;
+        this.#setTaskState(task, st, msg, { error: null });
+      },
+    });
+
+    const effectiveOnDuplicate = forceUpdate
+      ? (this.config.onDuplicate === 'create' ? 'create' : 'update')
+      : this.resolveEffectiveOnDuplicate(task, server.id);
+    session.effectiveOnDuplicate = effectiveOnDuplicate;
+    session.message = `正在向「${server.name}」申请 OAuth 登录链接…`;
+    this.#setTaskState(task, 'starting_oauth', session.message);
+
+    const started = await gateway.startPipelineLogin({
+      email: task.email,
+      label: task.label,
+      proxy: task.proxy,
+      proxyProtocol: this.config.proxyProtocol,
+      onDuplicate: effectiveOnDuplicate,
+    });
+    if (signal.aborted || session.closing) {
+      if (started?.account?.id) {
+        await gateway.abortPipelineLogin(started.account.id, { cleanupIfNew: Boolean(started.isNew) }).catch(() => {});
+      }
+      return;
+    }
+
+    const remoteAccountId = started.account?.id;
+    const isNewRemoteAccount = Boolean(started.isNew);
+    const authUrl = started.login?.authUrl;
+    if (!remoteAccountId || !authUrl) {
+      throw new Error(`服务器「${server.name}」未返回有效的 OAuth 登录链接`);
+    }
+    session.remoteAccountId = remoteAccountId;
+    session.isNewRemoteAccount = isNewRemoteAccount;
+    this.log('info', `${tag} 远端已启动 OAuth（${isNewRemoteAccount ? '新建账号' : '更新已有账号'} ${remoteAccountId}）`);
+
+    const expected = parseExpectedOAuthCallback(authUrl);
+    const callbackHandle = await this.callbackHub.register({
+      port: expected.port,
+      pathname: expected.pathname,
+      expectedState: expected.state,
+      keepBrowserOpen: true,
+    });
+    if (signal.aborted || session.closing) {
+      await callbackHandle.close().catch(() => {});
+      return;
+    }
+    session.callbackHandle = callbackHandle;
+    this.log('info', `${tag} 已注册常驻回调路由 127.0.0.1:${expected.port}${expected.pathname}（不设超时、不会自动关窗）`);
+
+    const proxyBridge = await this.#startBrowserProxyBridge(task, server, {
+      tag,
+      proxyLocalReachable,
+      localUpstreamProxy,
+      signal,
+    });
+    if (signal.aborted || session.closing) {
+      await proxyBridge?.close?.().catch(() => {});
+      return;
+    }
+    session.proxyBridge = proxyBridge;
+
+    session.message = `正在打开常驻浏览器窗口（目标：${server.name}）…`;
+    this.#setTaskState(task, 'logging_in', session.message);
+    const browser = await this._browserLauncher({
+      executablePath: this.config.browserPath,
+      proxyBridgeUrl: proxyBridge?.url || null,
+      startUrl: authUrl,
+      signal,
+    });
+    if (signal.aborted || session.closing) {
+      await browser.close().catch(() => {});
+      return;
+    }
+    session.browser = browser;
+    this.log('info', `${tag} 常驻浏览器已启动，开始自动填表登录（如需接码或人工验证，窗口将一直保持打开直到手动关闭）`);
+
+    this.#bindPersistentBrowserExit(session);
+    this.#attachPersistentOAuthAttempt(task, session, {
+      remoteAccountId,
+      isNewRemoteAccount,
+      effectiveOnDuplicate,
+      callbackHandle,
+    });
+  }
+
+  #bindPersistentBrowserExit(session) {
+    if (!session.browser || session._exitBound) return;
+    session._exitBound = true;
+    session.browser.waitForExit().then(() => {
+      if (session.closing) return;
+      this.log(
+        'info',
+        `[常驻][${session.serverName}][${session.email}] 检测到常驻浏览器窗口已手动关闭${session.loginCompleted ? '（授权已完成）' : '（未完成授权）'}`,
+      );
+      this.#cleanupPersistentSession(session, {
+        closeBrowser: true,
+        reason: '常驻浏览器窗口已手动关闭',
+      }).catch(() => {});
+    }).catch(() => {});
+  }
+
+  #attachPersistentOAuthAttempt(task, session, {
+    remoteAccountId,
+    isNewRemoteAccount,
+    effectiveOnDuplicate,
+    callbackHandle,
+  }) {
+    const attemptCtrl = new AbortController();
+    session.attemptCtrl = attemptCtrl;
+    session.remoteAccountId = remoteAccountId;
+    session.isNewRemoteAccount = isNewRemoteAccount;
+    session.effectiveOnDuplicate = effectiveOnDuplicate;
+    session.callbackHandle = callbackHandle;
+    session.phase = 'logging_in';
+    session.error = null;
+    session.manualReason = null;
+    session.message = `常驻浏览器自动登录中（目标：${session.serverName}，不会自动关闭窗口）…`;
+    this.#setTaskState(task, 'logging_in', session.message, { error: null });
+
+    const tag = `[常驻][${session.serverName}][${task.email}]`;
+    const assistPromise = this._oauthAssistant({
+      cdp: session.browser.cdp,
+      account: task,
+      signal: attemptCtrl.signal,
+      onLog: (msg) => {
+        if (session.attemptCtrl !== attemptCtrl || session.closing) return;
+        this.log('info', `${tag} ${msg}`);
+        if (session.phase === 'logging_in') {
+          session.message = msg;
+          this.#setTaskState(task, 'logging_in', msg);
+        }
+      },
+      onManualRequired: (reason) => {
+        if (session.attemptCtrl !== attemptCtrl || session.closing) return;
+        session.phase = 'manual_required';
+        session.manualReason = reason;
+        session.message = `${reason}（常驻模式不会超时关闭浏览器）`;
+        this.#setTaskState(task, 'manual_required', session.message);
+        this.log('warn', `${tag} 等待人工/接码：${reason}`);
+      },
+      onManualCleared: () => {
+        if (session.attemptCtrl !== attemptCtrl || session.closing) return;
+        if (session.phase === 'manual_required') {
+          session.phase = 'logging_in';
+          session.manualReason = null;
+          session.message = '验证已完成，继续自动登录…';
+          this.#setTaskState(task, 'logging_in', session.message);
+          this.log('info', `${tag} 已恢复自动流程`);
+        }
+      },
+    }).catch(() => {});
+
+    callbackHandle.waitForCallback(attemptCtrl.signal)
+      .then(async (callbackResult) => {
+        if (session.attemptCtrl !== attemptCtrl || session.closing) return;
+        attemptCtrl.abort(new Error('OAuth 回调已捕获'));
+        await assistPromise;
+        await callbackHandle.close().catch(() => {});
+        if (session.callbackHandle === callbackHandle) session.callbackHandle = null;
+
+        session.phase = 'submitting_callback';
+        session.manualReason = null;
+        session.message = `已捕获回调，正在提交至「${session.serverName}」…`;
+        this.#emitState();
+
+        const { actionText } = await this.#finalizeOAuthCallback(task, {
+          server: session.server,
+          gateway: session.gateway,
+          remoteAccountId,
+          isNewRemoteAccount,
+          effectiveOnDuplicate,
+          callbackResult,
+          tag,
+        });
+        if (session.closing) return;
+        session.loginCompleted = true;
+        session.phase = 'completed';
+        session.completedAt = new Date().toISOString();
+        session.error = null;
+        session.manualReason = null;
+        session.message = `${actionText} · 浏览器继续常驻（可随时手动关闭）`;
+        this.#emitState();
+      })
+      .catch(async (err) => {
+        if (session.attemptCtrl !== attemptCtrl || session.closing) return;
+        attemptCtrl.abort(new Error('OAuth 尝试已结束'));
+        await assistPromise;
+        await callbackHandle.close().catch(() => {});
+        if (session.callbackHandle === callbackHandle) session.callbackHandle = null;
+        if (session.closing) return;
+
+        const msg = err?.message || String(err);
+        session.phase = 'failed';
+        session.error = msg;
+        session.manualReason = null;
+        session.message = `授权未完成（浏览器仍保持打开），完成接码后可点击「重新发起授权」：${msg}`;
+        this.#setTaskState(task, 'failed', '常驻登录授权未完成（浏览器保持打开）', { error: msg });
+        this.log('error', `${tag} ${msg}（浏览器窗口保持打开，可重新发起授权）`);
+        if (session.gateway && remoteAccountId && !session.loginCompleted) {
+          await session.gateway.abortPipelineLogin(remoteAccountId, { cleanupIfNew: isNewRemoteAccount }).catch(() => {});
+        }
+      });
+  }
+
+  async reauthPersistentSession(taskId) {
+    const session = this.persistentSessions.get(taskId);
+    if (!session) throw new Error('该账号当前没有打开的常驻浏览器会话');
+    if (session.closing || !session.browser || session.browser.exited) {
+      throw new Error('常驻浏览器窗口尚未就绪或已关闭');
+    }
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error('任务不存在');
+
+    // 先中止当前旧尝试（不关闭浏览器与代理桥）
+    const oldCtrl = session.attemptCtrl;
+    session.attemptCtrl = null;
+    try { oldCtrl?.abort(new Error('正在重新发起授权')); } catch {}
+    if (session.callbackHandle) {
+      const oldCb = session.callbackHandle;
+      session.callbackHandle = null;
+      await oldCb.close().catch(() => {});
+    }
+    if (!session.loginCompleted && session.gateway && session.remoteAccountId) {
+      await session.gateway.abortPipelineLogin(session.remoteAccountId, { cleanupIfNew: session.isNewRemoteAccount }).catch(() => {});
+    }
+
+    const effectiveOnDuplicate = this.config.onDuplicate === 'create' ? 'create' : 'update';
+    const started = await session.gateway.startPipelineLogin({
+      email: task.email,
+      label: task.label,
+      proxy: task.proxy,
+      proxyProtocol: this.config.proxyProtocol,
+      onDuplicate: effectiveOnDuplicate,
+    });
+    const remoteAccountId = started.account?.id;
+    const isNewRemoteAccount = Boolean(started.isNew);
+    const authUrl = started.login?.authUrl;
+    if (!remoteAccountId || !authUrl) {
+      throw new Error(`服务器「${session.serverName}」未返回有效的 OAuth 登录链接`);
+    }
+
+    const expected = parseExpectedOAuthCallback(authUrl);
+    const callbackHandle = await this.callbackHub.register({
+      port: expected.port,
+      pathname: expected.pathname,
+      expectedState: expected.state,
+      keepBrowserOpen: true,
+    });
+    try {
+      await session.browser.navigate(authUrl);
+    } catch (err) {
+      await callbackHandle.close().catch(() => {});
+      await session.gateway.abortPipelineLogin(remoteAccountId, { cleanupIfNew: isNewRemoteAccount }).catch(() => {});
+      throw err;
+    }
+
+    session.loginCompleted = false;
+    this.log('info', `[常驻][${session.serverName}][${task.email}] 已在当前浏览器窗口重新发起 OAuth 授权（保留已登录 Cookie）`);
+    this.#attachPersistentOAuthAttempt(task, session, {
+      remoteAccountId,
+      isNewRemoteAccount,
+      effectiveOnDuplicate,
+      callbackHandle,
+    });
+    return this.#publicPersistentSession(session);
+  }
+
+  async focusPersistentSession(taskId) {
+    const session = this.persistentSessions.get(taskId);
+    if (!session || !session.browser || session.browser.exited) {
+      throw new Error('该账号当前没有可前置的常驻浏览器窗口');
+    }
+    await session.browser.bringToFront();
+    return this.#publicPersistentSession(session);
+  }
+
+  async closePersistentSession(taskId, { reason = '已手动关闭常驻浏览器' } = {}) {
+    const session = this.persistentSessions.get(taskId);
+    if (!session) return { closed: false };
+    await this.#cleanupPersistentSession(session, { closeBrowser: true, reason });
+    return { closed: true };
+  }
+
+  async #cleanupPersistentSession(session, { closeBrowser = true, reason = '常驻浏览器已关闭', keepTaskError = false } = {}) {
+    if (session.closing) return;
+    session.closing = true;
+    try { session.setupAbort?.abort(new Error(reason)); } catch {}
+    const attemptCtrl = session.attemptCtrl;
+    session.attemptCtrl = null;
+    try { attemptCtrl?.abort(new Error(reason)); } catch {}
+    if (session.callbackHandle) {
+      const cb = session.callbackHandle;
+      session.callbackHandle = null;
+      await cb.close().catch(() => {});
+    }
+    if (closeBrowser && session.browser) {
+      await session.browser.close().catch(() => {});
+    }
+    if (session.proxyBridge) {
+      await session.proxyBridge.close().catch(() => {});
+      session.proxyBridge = null;
+    }
+    if (!session.loginCompleted && session.gateway && session.remoteAccountId) {
+      await session.gateway.abortPipelineLogin(session.remoteAccountId, { cleanupIfNew: session.isNewRemoteAccount }).catch(() => {});
+    }
+    this.persistentSessions.delete(session.taskId);
+    const task = this.tasks.find((t) => t.id === session.taskId);
+    if (task && !session.loginCompleted && !keepTaskError && IN_FLIGHT_STATUSES.has(task.status)) {
+      this.#setTaskState(task, 'cancelled', reason, { error: reason });
+    } else {
+      this.#saveTasks();
+      this.#emitState();
+    }
+  }
+
+  detachCurrentToPersistent() {
+    if (!this._currentExecHandle || !this._currentExecHandle.canDetach()) {
+      throw new Error('当前没有可转为常驻的已打开浏览器窗口');
+    }
+    return this._currentExecHandle.detachToPersistent();
+  }
+
   async #executeTask(task) {
     this.currentTaskId = task.id;
     const ctrl = new AbortController();
@@ -2103,7 +2755,9 @@ export class LoginPipelineManager {
     let gateway = null;
     let remoteAccountId = null;
     let isNewRemoteAccount = false;
+    let effectiveOnDuplicate = this.config.onDuplicate;
     let loginCompleted = false;
+    let detachedToPersistent = false;
     let callbackServer = null;
     let proxyBridge = null;
     let browser = null;
@@ -2116,6 +2770,67 @@ export class LoginPipelineManager {
     }, timeoutMs);
     timeoutTimer.unref?.();
 
+    const execHandle = {
+      canDetach: () => Boolean(!detachedToPersistent && !loginCompleted && browser && !browser.exited && callbackServer && server && gateway && remoteAccountId),
+      detachToPersistent: () => {
+        if (!execHandle.canDetach()) {
+          throw new Error('当前没有可转为常驻的已打开浏览器窗口');
+        }
+        detachedToPersistent = true;
+        clearTimeout(timeoutTimer);
+        callbackServer.setKeepBrowserOpen?.(true);
+        const prevManualReason = this.manualPrompt?.taskId === task.id ? this.manualPrompt.reason : null;
+        if (this.manualPrompt?.taskId === task.id) this.manualPrompt = null;
+
+        const session = {
+          taskId: task.id,
+          email: task.email,
+          label: task.label,
+          serverId: server.id,
+          serverName: server.name,
+          serverRemark: server.remark || '',
+          phase: prevManualReason ? 'manual_required' : 'logging_in',
+          message: prevManualReason
+            ? `${prevManualReason}（已转入常驻浏览器，不会超时关闭）`
+            : '已转入常驻浏览器继续自动登录…',
+          manualReason: prevManualReason,
+          error: null,
+          startedAt: new Date().toISOString(),
+          completedAt: null,
+          remoteAccountId,
+          isNewRemoteAccount,
+          effectiveOnDuplicate,
+          loginCompleted: false,
+          gateway,
+          server,
+          browser,
+          proxyBridge,
+          callbackHandle: callbackServer,
+          attemptCtrl: null,
+          setupAbort: null,
+          closing: false,
+        };
+        this.persistentSessions.set(task.id, session);
+        this.log('info', `[常驻][${server.name}][${task.email}] 已从流水线转入常驻浏览器模式（不会超时关闭窗口），流水线可继续后续任务`);
+        ctrl.abort(new Error('__detached_to_persistent__'));
+        this.#bindPersistentBrowserExit(session);
+        this.#attachPersistentOAuthAttempt(task, session, {
+          remoteAccountId,
+          isNewRemoteAccount,
+          effectiveOnDuplicate,
+          callbackHandle: callbackServer,
+        });
+        if (prevManualReason) {
+          session.phase = 'manual_required';
+          session.manualReason = prevManualReason;
+          session.message = `${prevManualReason}（常驻模式不会超时关闭浏览器）`;
+          this.#setTaskState(task, 'manual_required', session.message);
+        }
+        return this.#publicPersistentSession(session);
+      },
+    };
+    this._currentExecHandle = execHandle;
+
     try {
       server = this.#resolveExecutionServer(task);
       task.resolvedServerId = server.id;
@@ -2123,58 +2838,15 @@ export class LoginPipelineManager {
       gateway = this.#gatewayFor(server);
       const tag = `[${server.name}][${task.email}]`;
 
-      // 1. 代理测活（本机优先；若本机被 TUN / 防火墙拦截无法直连海外代理，自动改由目标服务器测活并识别 HTTP/SOCKS5 协议）
-      let proxyLocalReachable = false;
-      const localUpstreamProxy = this.#effectiveLocalUpstreamProxy();
-      if (task.proxy && this.config.probeProxyBeforeLogin) {
-        this.#setTaskState(task, 'checking_proxy', `正在测试代理连通性（目标：${server.name}）…`, { error: null });
-        this.log('info', `${tag} 测试代理 ${task.proxyMasked}${localUpstreamProxy ? '（经本地前置代理）' : ''}`);
-        const probe = await this.probeProxyWithFallback(task.proxy, {
-          server,
-          timeoutMs: 15_000,
-          autoDetectProtocol: true,
-          signal: ctrl.signal,
-        });
-        if (!probe.ok) {
-          throw new Error(`代理不可用：${probe.error}`);
-        }
-        if (probe.resolvedProxyUrl && probe.resolvedProxyUrl !== task.proxy) {
-          const fromProto = (probe.autoSwitchedFrom || task.proxy.split('://')[0]).toUpperCase();
-          const toProto = (probe.detectedProtocol || probe.resolvedProxyUrl.split('://')[0]).toUpperCase();
-          task.proxy = probe.resolvedProxyUrl;
-          task.proxyMasked = maskProxyUrl(probe.resolvedProxyUrl);
-          this.log('warn', `${tag} 检测到该代理端口实际为 ${toProto} 代理（原按 ${fromProto} 解析），已自动切换为 ${task.proxyMasked}`);
-        }
-        task.exitIp = probe.ip;
-        task.exitLoc = probe.loc;
-        proxyLocalReachable = Boolean(probe.localReachable);
-        if (probe.via === 'remote') {
-          this.log(
-            'warn',
-            `${tag} 本机网络无法直连该代理（${probe.localError || '握手超时'}），已由目标服务器「${server.name}」验证连通：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs ?? '?'}ms`,
-          );
-        } else {
-          this.log(
-            'info',
-            `${tag} 代理连通${probe.via === 'local-upstream' ? '（经本地前置代理）' : ''}：出口 IP ${probe.ip || '未知'}${probe.loc ? ` (${probe.loc})` : ''}，延迟 ${probe.latencyMs ?? '?'}ms`,
-          );
-        }
-      } else if (task.proxy) {
-        const quickLocal = await probeProxy(task.proxy, {
-          timeoutMs: 4_500,
-          greetTimeoutMs: 2_500,
-          autoDetectProtocol: false,
-          viaProxyUrl: localUpstreamProxy,
-          signal: ctrl.signal,
-        }).catch(() => ({ ok: false }));
-        if (ctrl.signal.aborted) throw ctrl.signal.reason;
-        proxyLocalReachable = Boolean(quickLocal?.ok);
-      }
-
-      if (ctrl.signal.aborted) throw ctrl.signal.reason;
+      // 1. 代理测活
+      const { proxyLocalReachable, localUpstreamProxy } = await this.#prepareBrowserProxy(task, server, {
+        tag,
+        signal: ctrl.signal,
+        onStep: (st, msg) => this.#setTaskState(task, st, msg, { error: null }),
+      });
 
       // 2. 向目标远端 gptProvider 发起 OAuth 流水线启动（自动按邮箱预去重；掉登录账号自动按更新凭据处理）
-      const effectiveOnDuplicate = this.resolveEffectiveOnDuplicate(task, server.id);
+      effectiveOnDuplicate = this.resolveEffectiveOnDuplicate(task, server.id);
       if (effectiveOnDuplicate === 'update' && this.config.onDuplicate === 'skip') {
         this.log('info', `${tag} 远端同邮箱账号已掉登录，自动采用「更新已有账号凭据」模式重新登录`);
       }
@@ -2209,62 +2881,53 @@ export class LoginPipelineManager {
 
       if (ctrl.signal.aborted) throw ctrl.signal.reason;
 
-      // 3. 启动本机回调捕获服务（监听 authUrl 中的 127.0.0.1:<port>）
+      // 3. 在共享多路复用回调中心注册本机回调监听（与常驻浏览器共存不冲突）
       const expected = parseExpectedOAuthCallback(authUrl);
-      callbackServer = await startLocalCallbackServer({
+      callbackServer = await this.callbackHub.register({
         port: expected.port,
         pathname: expected.pathname,
         expectedState: expected.state,
+        keepBrowserOpen: false,
       });
       this.log('info', `${tag} 本机已监听回调 127.0.0.1:${expected.port}${expected.pathname}`);
 
-      // 4. 启动本机代理桥供本地浏览器使用：
-      //    - 本机可达：直连（或经本地前置代理链）接入账号专属代理；
-      //    - 本机不可达但远端可达：优先经目标服务器 proxy-tunnel 中转；若远端未升级，本地浏览器改走本机网络完成授权（远端账号仍严格绑定专属代理）。
-      if (task.proxy) {
-        if (proxyLocalReachable) {
-          proxyBridge = await startLocalProxyBridge(task.proxy, { viaProxyUrl: localUpstreamProxy });
-          this.log('info', `${tag} 本地代理桥已就绪 ${proxyBridge.url} → ${task.proxyMasked}${localUpstreamProxy ? '（经本地前置代理）' : ''}`);
-        } else {
-          const remoteTunnel = await this.#resolveRemoteTunnel(server, task.proxy, { signal: ctrl.signal });
-          if (remoteTunnel) {
-            proxyBridge = await startLocalProxyBridge(task.proxy, { remoteTunnel });
-            this.log('info', `${tag} 本地代理桥已启用远端中转 ${proxyBridge.url} → 「${server.name}」 → ${task.proxyMasked}`);
-          } else if (localUpstreamProxy) {
-            proxyBridge = await startLocalProxyBridge(localUpstreamProxy);
-            this.log('warn', `${tag} 本机无法直连 ${task.proxyMasked} 且「${server.name}」尚未启用远端隧道，本地浏览器将经本地前置代理完成授权（远端账号与令牌换取仍严格绑定 ${task.proxyMasked}）`);
-          } else {
-            this.log('warn', `${tag} 本机无法直连 ${task.proxyMasked} 且「${server.name}」尚未启用远端隧道，本地浏览器将使用本机网络完成授权（远端账号与令牌换取仍严格绑定 ${task.proxyMasked}）`);
-          }
-        }
-      }
+      // 4. 启动本机代理桥供本地浏览器使用
+      proxyBridge = await this.#startBrowserProxyBridge(task, server, {
+        tag,
+        proxyLocalReachable,
+        localUpstreamProxy,
+        signal: ctrl.signal,
+      });
 
       // 5. 启动独立隔离的可见本地浏览器打开 ChatGPT OAuth 授权页
       this.#setTaskState(task, 'logging_in', `正在打开本地浏览器登录（目标：${server.name}）…`);
-      browser = await launchIsolatedBrowser({
+      browser = await this._browserLauncher({
         executablePath: this.config.browserPath,
         proxyBridgeUrl: proxyBridge?.url || null,
         startUrl: authUrl,
         signal: ctrl.signal,
       });
       this.log('info', `${tag} 本地可见浏览器已启动，开始自动登录流程`);
+      this.#emitState();
 
       // 6. 并发运行：自动填表辅助 + 等待本地回调捕获 + 监听浏览器意外关闭
       const assistCtrl = new AbortController();
       const onParentAbort = () => assistCtrl.abort(ctrl.signal.reason);
       ctrl.signal.addEventListener('abort', onParentAbort, { once: true });
 
-      const assistPromise = assistOAuthLogin({
+      const assistPromise = this._oauthAssistant({
         cdp: browser.cdp,
         account: task,
         signal: assistCtrl.signal,
         onLog: (msg) => {
+          if (detachedToPersistent) return;
           this.log('info', `${tag} ${msg}`);
           if (task.status === 'logging_in') {
             this.#setTaskState(task, 'logging_in', msg);
           }
         },
         onManualRequired: (reason) => {
+          if (detachedToPersistent) return;
           this.manualPrompt = {
             taskId: task.id,
             email: task.email,
@@ -2276,6 +2939,7 @@ export class LoginPipelineManager {
           this.log('warn', `${tag} 需要人工协助：${reason}`);
         },
         onManualCleared: () => {
+          if (detachedToPersistent) return;
           if (this.manualPrompt?.taskId === task.id) this.manualPrompt = null;
           this.#setTaskState(task, 'logging_in', '人工验证已完成，继续自动登录…');
           this.log('info', `${tag} 已恢复自动流程`);
@@ -2283,7 +2947,7 @@ export class LoginPipelineManager {
       }).catch(() => {});
 
       const browserClosedPromise = browser.waitForExit().then(() => {
-        if (!assistCtrl.signal.aborted) {
+        if (!assistCtrl.signal.aborted && !detachedToPersistent) {
           throw new Error('浏览器窗口在完成 OAuth 授权前被关闭');
         }
         return null;
@@ -2302,98 +2966,21 @@ export class LoginPipelineManager {
         if (this.manualPrompt?.taskId === task.id) this.manualPrompt = null;
       }
 
-      if (!callbackResult || !callbackResult.callbackUrl) {
-        throw new Error('未捕获到 OAuth 回调地址');
-      }
-      if (callbackResult.hasError) {
-        throw new Error(`OpenAI OAuth 返回错误：${callbackResult.errorDescription || callbackResult.error}`);
-      }
+      if (detachedToPersistent) return;
 
       // 7. 将本机捕获的回调提交到目标服务器（按实际登录邮箱二次去重合并）
-      this.#setTaskState(task, 'submitting_callback', `已捕获回调，正在提交至「${server.name}」并按邮箱去重入库…`);
-      this.log('info', `${tag} 已捕获回调 URL，提交至目标服务器验证`);
-      const done = await gateway.submitLoginCallback(remoteAccountId, {
-        callbackUrl: callbackResult.callbackUrl,
-        dedupeByEmail: true,
-        onDuplicate: effectiveOnDuplicate,
-        isNew: isNewRemoteAccount,
+      await this.#finalizeOAuthCallback(task, {
+        server,
+        gateway,
+        remoteAccountId,
+        isNewRemoteAccount,
+        effectiveOnDuplicate,
+        callbackResult,
+        tag,
       });
-
       loginCompleted = true;
-      const finalAccount = done.account || {};
-      const finalEmail = finalAccount.email || task.email;
-      const finalAction = done.action || (isNewRemoteAccount ? 'created' : 'updated');
-
-      // 更新该服务器的本地邮箱缓存与计数（同时清除已失效标记）
-      const st = this.serverStates.get(server.id);
-      if (st && finalEmail) {
-        const updatedSummary = summarizeRemoteAccount({
-          ...finalAccount,
-          id: finalAccount.id || remoteAccountId,
-          email: finalEmail,
-          status: finalAccount.status || 'ready',
-          label: finalAccount.label || task.label,
-          planType: finalAccount.planType || null,
-          error: null,
-        });
-        const key = updatedSummary.normalizedEmail;
-        const hadEmail = st.emails.has(key);
-        st.emails.set(key, updatedSummary);
-        if (Array.isArray(st.accounts)) {
-          const idx = st.accounts.findIndex((a) => a.id === updatedSummary.id || (key && a.normalizedEmail === key));
-          if (idx >= 0) st.accounts[idx] = updatedSummary;
-          else st.accounts.push(updatedSummary);
-          st.totalAccounts = st.accounts.length;
-          st.readyAccounts = st.accounts.filter((a) => a.status === 'ready').length;
-          st.expiredAccounts = st.accounts.filter((a) => a.isExpired).length;
-        } else if (!hadEmail && finalAction === 'created') {
-          st.totalAccounts = (st.totalAccounts || 0) + 1;
-          st.readyAccounts = (st.readyAccounts || 0) + 1;
-        }
-        this._knownExpiredKeys.delete(`${server.id}:${updatedSummary.id}`);
-      }
-
-      // 8. 可选：导出授权 JSON 备份到本地（多服务器时按服务器名分目录保存）
-      let backupPath = null;
-      if (this.config.saveLocalBackup && finalAccount.id) {
-        try {
-          const exported = await gateway.exportAccount(finalAccount.id);
-          const baseDir = path.resolve(this.config.backupDir || DEFAULT_BACKUP_DIR);
-          const dir = this.config.servers.length > 1
-            ? path.join(baseDir, safeFilename(server.name))
-            : baseDir;
-          fs.mkdirSync(dir, { recursive: true });
-          const file = path.join(dir, `codex-account-${safeFilename(finalEmail)}.json`);
-          fs.writeFileSync(file, `${JSON.stringify(exported, null, 2)}\n`, { mode: 0o600 });
-          backupPath = file;
-          this.log('info', `${tag} 已保存本地授权文件备份：${file}`);
-        } catch (exportErr) {
-          this.log('warn', `${tag} 导入成功，但保存本地备份失败：${exportErr?.message || exportErr}`);
-        }
-      }
-
-      const actionText = finalAction === 'updated'
-        ? `已按邮箱去重并更新至「${server.name}」`
-        : finalAction === 'skipped'
-          ? `在「${server.name}」按邮箱去重跳过`
-          : `已新增导入「${server.name}」`;
-
-      this.#setTaskState(task, finalAction === 'skipped' ? 'skipped' : 'success', actionText, {
-        action: finalAction,
-        deduplicated: Boolean(done.deduplicated || !isNewRemoteAccount),
-        remoteAccountId: finalAccount.id || remoteAccountId,
-        planType: finalAccount.planType || null,
-        backupPath,
-        forceUpdateOnDuplicate: false,
-        autoReloginTriggered: false,
-        consecutiveAutoReloginFails: 0,
-        lastAutoReloginFailAt: null,
-        error: null,
-      });
-      this.log('info', `[${server.name}][${finalEmail}] 完成：${actionText}（套餐：${finalAccount.planType || '未知'}）`);
-      // 登录完成后静默同步一次目标服务器，保证掉登录统计与远端实时状态完全一致
-      await this.syncServer(server.id, { quiet: true, source: 'post-login' }).catch(() => {});
     } catch (err) {
+      if (detachedToPersistent) return;
       const msg = err?.message || String(err);
       const isCancelled = /手动跳过|取消/.test(msg);
       const nextAutoFails = wasAutoRelogin
@@ -2413,10 +3000,13 @@ export class LoginPipelineManager {
       }
     } finally {
       clearTimeout(timeoutTimer);
+      if (this._currentExecHandle === execHandle) this._currentExecHandle = null;
       if (this.manualPrompt?.taskId === task.id) this.manualPrompt = null;
-      if (browser) await browser.close().catch(() => {});
-      if (proxyBridge) await proxyBridge.close().catch(() => {});
-      if (callbackServer) await callbackServer.close().catch(() => {});
+      if (!detachedToPersistent) {
+        if (browser) await browser.close().catch(() => {});
+        if (proxyBridge) await proxyBridge.close().catch(() => {});
+        if (callbackServer) await callbackServer.close().catch(() => {});
+      }
       this.currentAbort = null;
       this.#emitState();
     }

@@ -8,7 +8,7 @@ import test from 'node:test';
 
 import { handleProxyTunnelUpgrade } from '../src/codex/proxyTunnel.js';
 import { buildFillInputScript } from '../tools/login-client/browserCdp.js';
-import { parseExpectedOAuthCallback, startLocalCallbackServer } from '../tools/login-client/callbackServer.js';
+import { createCallbackHub, parseExpectedOAuthCallback, startLocalCallbackServer } from '../tools/login-client/callbackServer.js';
 import { GatewayApiClient } from '../tools/login-client/gatewayApi.js';
 import { createClientServer } from '../tools/login-client/index.js';
 import { parseAccountsInput } from '../tools/login-client/parser.js';
@@ -301,6 +301,9 @@ test('login client UI inline JS compiles cleanly and server protects loopback ho
   assert.match(html, /data-srv-filter=/);
   assert.match(html, /data-srv-open-admin=/);
   assert.match(html, /data-copy-email=/);
+  assert.match(html, /id="persistent-banner"/);
+  assert.match(html, /data-persistent-login=/);
+  assert.match(html, /id="btn-manual-detach"/);
   const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
   assert.ok(scriptMatch, 'ui.html should contain an inline <script> block');
   assert.doesNotThrow(() => new Function(scriptMatch[1]));
@@ -1574,4 +1577,266 @@ test('POST /api/servers/:id/admin-login-url builds /admin#login= auto-login URL 
   // 未知服务器返回 400
   const badRes = await fetch(`${baseUrl}/api/servers/srv_missing/admin-login-url`, { method: 'POST' });
   assert.equal(badRes.status, 400);
+});
+
+test('createCallbackHub multiplexes concurrent OAuth callbacks by state on one port and frees port when idle', async (t) => {
+  const freePort = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+
+  const hub = createCallbackHub();
+  t.after(() => hub.closeAll());
+
+  const w1 = await hub.register({ port: freePort, pathname: '/auth/callback', expectedState: 'st_persist_1', keepBrowserOpen: true });
+  const w2 = await hub.register({ port: freePort, pathname: '/auth/callback', expectedState: 'st_normal_2', keepBrowserOpen: false });
+  assert.equal(hub.activeCount(freePort), 2);
+
+  // 未匹配的 state 返回 400
+  const wrongRes = await fetch(`http://127.0.0.1:${freePort}/auth/callback?code=c0&state=unknown`);
+  assert.equal(wrongRes.status, 400);
+
+  // 先回调 w2，再回调 w1，互不干扰
+  const p1 = w1.waitForCallback();
+  const p2 = w2.waitForCallback();
+
+  const r2 = await fetch(`http://127.0.0.1:${freePort}/auth/callback?code=code_2&state=st_normal_2`);
+  assert.equal(r2.status, 200);
+  const r2Html = await r2.text();
+  assert.match(r2Html, /即将自动关闭/);
+  const cb2 = await p2;
+  assert.equal(cb2.code, 'code_2');
+  assert.equal(hub.activeCount(freePort), 1);
+
+  const r1 = await fetch(`http://127.0.0.1:${freePort}/auth/callback?code=code_1&state=st_persist_1`);
+  assert.equal(r1.status, 200);
+  const r1Html = await r1.text();
+  assert.match(r1Html, /常驻浏览器模式/);
+  const cb1 = await p1;
+  assert.equal(cb1.code, 'code_1');
+  assert.equal(hub.activeCount(freePort), 0);
+});
+
+test('persistent browser login keeps windows open for OTP/接码, supports concurrent sessions, reauth in same browser, detach from pipeline, and manual close', async (t) => {
+  const cbPort = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+
+  // 模拟远端 gptProvider 服务（发放带唯一 state 的 authUrl，并接受 login-callback / pipeline-abort）
+  let loginSeq = 0;
+  const remoteAccounts = [];
+  const issuedLogins = [];
+  const abortedIds = [];
+  const remoteGateway = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    const send = (code, data) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+    if (req.method === 'GET' && req.url === '/admin/api/state') {
+      return send(200, { app: { version: '1.7.14' }, accounts: remoteAccounts });
+    }
+    if (req.method === 'POST' && req.url === '/admin/api/accounts/pipeline/start') {
+      loginSeq += 1;
+      const stateVal = `st_${loginSeq}`;
+      const accId = `acc_${loginSeq}`;
+      const authUrl = `https://auth.openai.com/oauth/authorize?redirect_uri=${encodeURIComponent(`http://localhost:${cbPort}/auth/callback`)}&state=${stateVal}`;
+      issuedLogins.push({ accId, email: body.email, state: stateVal, authUrl });
+      return send(200, {
+        ok: true,
+        action: 'login',
+        isNew: true,
+        account: { id: accId, email: body.email, label: body.label || body.email, status: 'pending' },
+        login: { loginId: `lid_${loginSeq}`, authUrl },
+      });
+    }
+    const cbMatch = /^\/admin\/api\/accounts\/([^/]+)\/login-callback$/.exec(req.url || '');
+    if (req.method === 'POST' && cbMatch) {
+      const accId = cbMatch[1];
+      const issued = issuedLogins.find((x) => x.accId === accId);
+      const finalAcc = { id: accId, email: issued?.email || 'u@example.test', label: issued?.email || accId, status: 'ready', planType: 'plus', enabled: true };
+      const idx = remoteAccounts.findIndex((a) => a.email === finalAcc.email);
+      if (idx >= 0) remoteAccounts[idx] = finalAcc;
+      else remoteAccounts.push(finalAcc);
+      return send(200, { ok: true, action: 'created', deduplicated: false, account: finalAcc });
+    }
+    const abortMatch = /^\/admin\/api\/accounts\/([^/]+)\/pipeline-abort$/.exec(req.url || '');
+    if (req.method === 'POST' && abortMatch) {
+      abortedIds.push(abortMatch[1]);
+      return send(200, { ok: true, removed: true });
+    }
+    return send(404, { error: { message: '未知接口' } });
+  });
+  await new Promise((r) => remoteGateway.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => remoteGateway.close(r)));
+
+  const launchedBrowsers = [];
+  const createMockBrowser = ({ startUrl }) => {
+    let exited = false;
+    let resolveExit;
+    const exitPromise = new Promise((r) => { resolveExit = r; });
+    const mock = {
+      startUrl,
+      navigatedUrls: [],
+      focusedCount: 0,
+      closed: false,
+      cdp: { closed: false },
+      get exited() { return exited; },
+      waitForExit() { return exitPromise; },
+      async navigate(url) {
+        this.navigatedUrls.push(url);
+      },
+      async bringToFront() {
+        this.focusedCount += 1;
+      },
+      triggerManualExit() {
+        if (!exited) {
+          exited = true;
+          resolveExit(0);
+        }
+      },
+      async close() {
+        this.closed = true;
+        if (!exited) {
+          exited = true;
+          resolveExit(0);
+        }
+      },
+    };
+    launchedBrowsers.push(mock);
+    return mock;
+  };
+
+  const waitUntil = async (predicate, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error('waitUntil timeout');
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-persistent-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const pipeline = new LoginPipelineManager({
+    configFile: path.join(tmpDir, 'cfg.json'),
+    browserLauncher: async (opts) => createMockBrowser(opts),
+    oauthAssistant: async ({ account, signal, onManualRequired }) => {
+      if (account.email === 'otp1@example.test' || account.email === 'detach@example.test') {
+        onManualRequired('OpenAI 要求输入邮箱一次性验证码（接码）');
+      }
+      await new Promise((resolve) => {
+        if (signal?.aborted) return resolve();
+        signal?.addEventListener('abort', resolve, { once: true });
+      });
+    },
+  });
+  t.after(() => pipeline.dispose());
+
+  pipeline.addServer({
+    name: 'T1',
+    baseUrl: `http://127.0.0.1:${remoteGateway.address().port}`,
+    adminToken: 'adm-t1',
+  });
+  pipeline.addTasksFromText([
+    'otp1@example.test----Pass1----JBSWY3DPEHPK3PXP',
+    'otp2@example.test----Pass2----JBSWY3DPEHPK3PXP',
+    'detach@example.test----Pass3----JBSWY3DPEHPK3PXP',
+    'normal@example.test----Pass4----JBSWY3DPEHPK3PXP',
+  ].join('\n'));
+
+  const { server } = createClientServer({ pipeline });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const taskOf = (email) => pipeline.tasks.find((x) => x.email === email);
+
+  // 1. 同时启动两个常驻浏览器自动登录（共享同一回调端口，不冲突，均不会超时关闭）
+  const pRes1 = await fetch(`${baseUrl}/api/tasks/${taskOf('otp1@example.test').id}/persistent-login`, { method: 'POST' });
+  assert.equal(pRes1.status, 200);
+  const pRes2 = await fetch(`${baseUrl}/api/tasks/${taskOf('otp2@example.test').id}/persistent-login`, { method: 'POST' });
+  assert.equal(pRes2.status, 200);
+
+  await waitUntil(() => launchedBrowsers.length === 2 && pipeline.persistentSessions.get(taskOf('otp1@example.test').id)?.phase === 'manual_required');
+  assert.equal(pipeline.persistentSessions.size, 2);
+  const browser1 = launchedBrowsers[0];
+  const browser2 = launchedBrowsers[1];
+
+  // 前置窗口接口生效；运行中的常驻任务不可删除
+  const focusRes = await fetch(`${baseUrl}/api/tasks/${taskOf('otp1@example.test').id}/persistent-focus`, { method: 'POST' });
+  assert.equal(focusRes.status, 200);
+  assert.equal(browser1.focusedCount, 1);
+  const delBlocked = await fetch(`${baseUrl}/api/tasks/${taskOf('otp1@example.test').id}`, { method: 'DELETE' });
+  assert.equal(delBlocked.status, 400);
+
+  // 2. otp1 接码完成后 OAuth 回调到达 -> 导入成功，但常驻浏览器绝不自动关闭！
+  const issued1 = issuedLogins.find((x) => x.email === 'otp1@example.test');
+  const cb1Res = await fetch(`http://127.0.0.1:${cbPort}/auth/callback?code=code_otp1&state=${issued1.state}`);
+  assert.equal(cb1Res.status, 200);
+  await waitUntil(() => taskOf('otp1@example.test').status === 'success');
+  assert.equal(browser1.closed, false);
+  assert.equal(pipeline.persistentSessions.get(taskOf('otp1@example.test').id)?.phase, 'completed');
+
+  // 3. otp2 在同一已打开浏览器内「重新发起授权」（保留已接码 Cookie）并完成回调
+  const reauthRes = await fetch(`${baseUrl}/api/tasks/${taskOf('otp2@example.test').id}/persistent-reauth`, { method: 'POST' });
+  assert.equal(reauthRes.status, 200);
+  assert.equal(browser2.navigatedUrls.length, 1);
+  const latestIssued2 = issuedLogins.filter((x) => x.email === 'otp2@example.test').at(-1);
+  const cb2Res = await fetch(`http://127.0.0.1:${cbPort}/auth/callback?code=code_otp2&state=${latestIssued2.state}`);
+  assert.equal(cb2Res.status, 200);
+  await waitUntil(() => taskOf('otp2@example.test').status === 'success');
+  assert.equal(browser2.closed, false);
+
+  // 4. 手动关闭常驻浏览器 -> 关闭窗口且保留 success 状态不变
+  const close1Res = await fetch(`${baseUrl}/api/tasks/${taskOf('otp1@example.test').id}/persistent-close`, { method: 'POST' });
+  assert.equal(close1Res.status, 200);
+  assert.equal(browser1.closed, true);
+  assert.equal(taskOf('otp1@example.test').status, 'success');
+  assert.equal(pipeline.persistentSessions.has(taskOf('otp1@example.test').id), false);
+
+  // 5. 正常流水线遇到接码 -> 点击「转为常驻」后，浏览器保持打开不关闭，流水线立刻继续执行下一条 normal@example.test
+  const startPipeRes = await fetch(`${baseUrl}/api/pipeline/start`, { method: 'POST' });
+  assert.equal(startPipeRes.status, 200);
+  await waitUntil(() => pipeline.currentTaskId === taskOf('detach@example.test').id && pipeline.snapshot().canDetachCurrent);
+  const detachBrowser = launchedBrowsers[2];
+
+  const detachRes = await fetch(`${baseUrl}/api/pipeline/detach-persistent`, { method: 'POST' });
+  assert.equal(detachRes.status, 200);
+  // 流水线立即推进到 normal@example.test，且 detachBrowser 未被关闭
+  await waitUntil(() => pipeline.currentTaskId === taskOf('normal@example.test').id && launchedBrowsers.length === 4);
+  assert.equal(detachBrowser.closed, false);
+  assert.equal(pipeline.persistentSessions.has(taskOf('detach@example.test').id), true);
+
+  // 完成 normal@example.test（普通模式完成后自动关窗）
+  const normalBrowser = launchedBrowsers[3];
+  const issuedNormal = issuedLogins.find((x) => x.email === 'normal@example.test');
+  await fetch(`http://127.0.0.1:${cbPort}/auth/callback?code=code_norm&state=${issuedNormal.state}`);
+  await waitUntil(() => taskOf('normal@example.test').status === 'success' && !pipeline.running);
+  assert.equal(normalBrowser.closed, true);
+
+  // 随后 detach@example.test 接码完成，依然自动捕获回调并成功入库，浏览器保持常驻
+  const issuedDetach = issuedLogins.find((x) => x.email === 'detach@example.test');
+  await fetch(`http://127.0.0.1:${cbPort}/auth/callback?code=code_detach&state=${issuedDetach.state}`);
+  await waitUntil(() => taskOf('detach@example.test').status === 'success');
+  assert.equal(detachBrowser.closed, false);
+
+  // 模拟用户直接点浏览器窗口 X 关闭，自动清理会话且保留 success
+  detachBrowser.triggerManualExit();
+  await waitUntil(() => !pipeline.persistentSessions.has(taskOf('detach@example.test').id));
+  assert.equal(taskOf('detach@example.test').status, 'success');
+  await fetch(`${baseUrl}/api/tasks/${taskOf('otp2@example.test').id}/persistent-close`, { method: 'POST' });
+  assert.equal(pipeline.persistentSessions.size, 0);
+  assert.equal(pipeline.callbackHub.activeCount(), 0);
 });

@@ -266,14 +266,36 @@ export async function launchIsolatedBrowser({
     throw err;
   }
 
+  async function ensureCdp({ signal: navSignal = null } = {}) {
+    if (exited) throw new Error('常驻浏览器窗口已关闭');
+    if (cdp && !cdp.closed) return cdp;
+    const nextTarget = await waitForPageTarget(debugPort, { timeoutMs: 8_000, signal: navSignal });
+    const nextCdp = new CdpClient(nextTarget.webSocketDebuggerUrl);
+    await nextCdp.connect({ timeoutMs: 8_000 });
+    await nextCdp.send('Page.enable').catch(() => {});
+    await nextCdp.send('Runtime.enable').catch(() => {});
+    cdp = nextCdp;
+    return cdp;
+  }
+
   return {
     binary,
     debugPort,
     userDataDir,
-    cdp,
+    get cdp() { return cdp; },
     get exited() { return exited; },
     get exitCode() { return exitCode; },
     waitForExit() { return exitPromise; },
+    ensureCdp,
+    async navigate(url, { signal: navSignal = null } = {}) {
+      const client = await ensureCdp({ signal: navSignal });
+      await client.send('Page.navigate', { url });
+      await client.send('Page.bringToFront').catch(() => {});
+    },
+    async bringToFront() {
+      const client = await ensureCdp();
+      await client.send('Page.bringToFront');
+    },
     async close() {
       try { cdp?.close(); } catch {}
       await closeProcessAndDir(child, userDataDir);
@@ -388,12 +410,14 @@ const INSPECT_PAGE_SCRIPT = `(() => {
     return { kind: 'switch_to_password', href, title, errorText };
   }
 
-  // OTP / 2FA 页判断：严格区分 谷歌验证器(TOTP) 与 邮箱验证码
+  // OTP / 2FA 页判断：严格区分 谷歌验证器(TOTP) 与 邮箱验证码（接码）
   if (digitInputs.length >= 6 || singleOtpInput) {
     const looksAuthenticator = /authenticator|authentication app|two-factor|2fa|mfa|totp|identity verification|6-digit code from your|验证器|身份验证器|两步验证|动态口令/.test(lowerAll)
       || /\\/(mfa|totp|authenticator|two-factor)/i.test(href);
-    const looksEmailOtp = /check your email|sent a code to|emailed you|verification code to|inbox|邮箱验证码|发送到.*邮箱|查收邮件/.test(lowerAll)
-      && !looksAuthenticator;
+    const looksEmailOtp = (
+      /\\/email-verification\\b/i.test(href)
+      || /check your email|check your inbox|sent a code to|we sent a.*code|enter the code we sent|emailed you|verification code to|inbox|邮箱验证码|发送到.*邮箱|查收邮件|查看.*邮件|检查.*邮箱|发送.*验证码|一次性代码|验证.*电子邮箱/.test(lowerAll)
+    ) && !looksAuthenticator;
     if (looksEmailOtp) {
       return { kind: 'email_otp', href, title, errorText };
     }

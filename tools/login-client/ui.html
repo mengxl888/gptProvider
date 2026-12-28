@@ -62,6 +62,31 @@
   .manual-banner strong { color: var(--warn); font-size: 15px; }
   .manual-banner p { margin: 4px 0 0; color: #fef3c7; font-size: 13px; }
 
+  .persistent-banner {
+    background: linear-gradient(180deg, rgba(56, 189, 248, 0.14), rgba(14, 165, 233, 0.05));
+    border: 1px solid rgba(56, 189, 248, 0.48);
+    border-radius: 12px;
+    padding: 14px 18px;
+    margin-bottom: 16px;
+  }
+  .persistent-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 10px;
+  }
+  .persistent-head strong { color: #7dd3fc; font-size: 15px; }
+  .persistent-list { display: flex; flex-direction: column; gap: 8px; }
+  .persistent-item {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 9px;
+    padding: 10px 12px;
+  }
+  .persistent-info { display: flex; flex-direction: column; gap: 4px; min-width: 260px; flex: 1; }
+  .persistent-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+  .persistent-msg { color: #cbd5e1; font-size: 12px; word-break: break-word; }
+  .persistent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
   .expired-banner {
     background: linear-gradient(180deg, rgba(248, 113, 113, 0.14), rgba(248, 113, 113, 0.05));
     border: 1px solid rgba(248, 113, 113, 0.48);
@@ -464,11 +489,13 @@
     </div>
     <div class="actions">
       <span id="remote-badge" class="pill">未添加服务器</span>
+      <span id="persistent-top-badge" class="pill accent" hidden>常驻浏览器 0</span>
       <span id="expired-top-badge" class="pill err" hidden>掉登录 0</span>
       <span id="run-badge" class="pill">空闲</span>
       <button id="btn-sync-top" class="btn sm">立即同步</button>
       <button id="btn-start" class="btn ok">开始流水线</button>
       <button id="btn-pause" class="btn warn" hidden>暂停队列</button>
+      <button id="btn-detach-top" class="btn primary sm" hidden title="将当前打开的浏览器转为常驻模式（不设超时、不会自动关闭），并让队列继续后续账号">转为常驻</button>
       <button id="btn-skip" class="btn danger" hidden>跳过当前</button>
     </div>
   </div>
@@ -479,9 +506,21 @@
       <p id="manual-text"></p>
     </div>
     <div class="actions">
+      <button id="btn-manual-detach" class="btn primary sm" hidden title="保留当前浏览器窗口并取消超时关闭（适合等待接码），队列可继续执行其他账号">转为常驻（不关浏览器）</button>
       <button id="btn-manual-skip" class="btn danger sm">跳过当前账号</button>
     </div>
   </div>
+
+  <!-- 常驻浏览器自动登录会话面板（适合接码 / 长时间人工验证，绝不自动关闭浏览器） -->
+  <section id="persistent-banner" class="persistent-banner" hidden>
+    <div class="persistent-head">
+      <div>
+        <strong id="persistent-banner-title">常驻浏览器自动登录会话</strong>
+        <div class="small muted" style="margin-top:3px">不会触发超时关闭，也绝不在完成或报错后自动关窗；适合需要邮箱接码与长时间等待的账号，可同时打开多个窗口，授权完成后自动入库。</div>
+      </div>
+    </div>
+    <div id="persistent-list" class="persistent-list"></div>
+  </section>
 
   <!-- 远端掉登录告警与一键重登面板 -->
   <section id="expired-banner" class="expired-banner" hidden>
@@ -1218,6 +1257,58 @@ function remoteMatchBadge(task) {
   return `<span class="pill warn" title="远端账号 ID: ${esc(m.id)}">该服已存在 · ${esc(m.status)}</span>${otherHtml}`;
 }
 
+function persistentPhasePill(phase) {
+  const map = {
+    launching: ['启动浏览器中', 'accent'],
+    logging_in: ['自动填表登录中', 'accent'],
+    manual_required: ['等待接码 / 人工验证', 'warn'],
+    submitting_callback: ['提交远端入库中', 'accent'],
+    completed: ['已导入成功 · 常驻中', 'ok'],
+    failed: ['授权未完成 · 窗口保持打开', 'err'],
+  };
+  const [label, cls] = map[phase] || [phase || '常驻中', 'accent'];
+  return `<span class="pill ${cls}">${esc(label)}</span>`;
+}
+
+function renderPersistentBanner(sessions) {
+  const banner = $('persistent-banner');
+  const list = sessions || [];
+  if (!list.length) {
+    banner.hidden = true;
+    $('persistent-list').innerHTML = '';
+    return;
+  }
+  banner.hidden = false;
+  $('persistent-banner-title').textContent = `常驻浏览器自动登录会话（${list.length} 个窗口打开中 · 不会自动关闭）`;
+  $('persistent-list').innerHTML = list.map((ps) => {
+    const srvLabel = ps.serverRemark ? `${ps.serverName} [${ps.serverRemark}]` : ps.serverName;
+    const isCopied = Boolean(copiedEmailState && copiedEmailState.email === ps.email && copiedEmailState.until > Date.now());
+    const totpHtml = ps.totpPreview
+      ? `<span class="totp-box"><span class="totp-code">${esc(ps.totpPreview.code)}</span><span class="totp-sec">${esc(ps.totpPreview.remainingSeconds)}s</span></span>`
+      : '';
+    const detailText = ps.manualReason || ps.error || ps.message || '常驻浏览器运行中';
+    const detailStyle = ps.error ? 'color:#fecaca' : (ps.manualReason ? 'color:#fde68a' : '');
+    return `<div class="persistent-item">
+      <div class="persistent-info">
+        <div class="persistent-title">
+          <span class="pill accent">${esc(srvLabel)}</span>
+          <span class="mono" style="font-weight:600">${esc(ps.email)}</span>
+          <button type="button" class="copy-btn ${isCopied ? 'is-copied' : ''}" data-copy-email="${esc(ps.email)}" title="一键复制邮箱">${isCopied ? '已复制 ✓' : '复制'}</button>
+          ${ps.label && ps.label !== ps.email ? `<span class="muted small">(${esc(ps.label)})</span>` : ''}
+          ${persistentPhasePill(ps.phase)}
+          ${totpHtml}
+        </div>
+        <div class="persistent-msg" style="${detailStyle}">${esc(detailText)}</div>
+      </div>
+      <div class="persistent-actions">
+        <button type="button" class="btn sm" data-ps-focus="${esc(ps.taskId)}" ${ps.canFocus ? '' : 'disabled'}>前置窗口</button>
+        <button type="button" class="btn sm primary" data-ps-reauth="${esc(ps.taskId)}" ${ps.canReauth ? '' : 'disabled'} title="保留当前浏览器已登录 Cookie，向目标服务器重新申请 OAuth 链接并完成授权">重新发起授权</button>
+        <button type="button" class="btn sm danger" data-ps-close="${esc(ps.taskId)}">关闭浏览器</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
 function renderExpiredBanner(sync, isRunning) {
   const banner = $('expired-banner');
   const items = sync?.expiredAccounts || [];
@@ -1460,6 +1551,9 @@ function renderTaskRows(s) {
   }
   tbody.innerHTML = visibleTasks.map((t) => {
     const isActive = t.id === s.currentTaskId;
+    const ps = t.persistentSession || null;
+    const hasPersistent = Boolean(ps);
+    const isBusyRow = isActive || hasPersistent;
     const isExpired = Boolean(t.remoteExpired);
     const firstExpSrv = t.remoteExpiredServers?.[0] || null;
     const totpHtml = t.totpPreview
@@ -1481,8 +1575,17 @@ function renderTaskRows(s) {
       ? `<button class="btn sm warn" data-relogin-srv="${esc(firstExpSrv.serverId)}" data-relogin-email="${esc(t.email)}" data-relogin-acc="${esc(firstExpSrv.accountId || '')}" ${isActive ? 'disabled' : ''}>重新登录</button>`
       : `<button class="btn sm" data-run="${esc(t.id)}" ${s.running ? 'disabled' : ''}>单独运行</button>`;
 
+    const actionsHtml = hasPersistent
+      ? `<button type="button" class="btn sm" data-ps-focus="${esc(t.id)}" ${ps.canFocus ? '' : 'disabled'}>前置窗口</button>
+        <button type="button" class="btn sm primary" data-ps-reauth="${esc(t.id)}" ${ps.canReauth ? '' : 'disabled'} title="保留已接码/已登录状态重新发起 OAuth 授权">重发授权</button>
+        <button type="button" class="btn sm danger" data-ps-close="${esc(t.id)}">关闭浏览器</button>`
+      : `<button class="btn sm" data-edit="${esc(t.id)}" ${isActive ? 'disabled' : ''}>编辑</button>
+        <button type="button" class="btn sm primary" data-persistent-login="${esc(t.id)}" ${isActive ? 'disabled' : ''} title="打开常驻浏览器自动填表登录（不设超时、不会自动关闭窗口，适合需要接码的账号）">常驻登录</button>
+        ${runBtnHtml}
+        <button class="btn sm danger" data-del="${esc(t.id)}" ${isActive ? 'disabled' : ''}>删除</button>`;
+
     const isCopied = Boolean(copiedEmailState && copiedEmailState.email === t.email && copiedEmailState.until > Date.now());
-    return `<tr class="${isActive ? 'active-row' : (isExpired ? 'expired-row' : '')}">
+    return `<tr class="${isBusyRow ? 'active-row' : (isExpired ? 'expired-row' : '')}">
       <td>
         <div class="email-row">
           <span class="mono email-text">${esc(t.email)}</span>
@@ -1490,18 +1593,16 @@ function renderTaskRows(s) {
         </div>
       </td>
       ${renderTaskLabelCell(t, isActive)}
-      <td>${renderTaskServerCell(t, s.servers, isActive)}</td>
+      <td>${renderTaskServerCell(t, s.servers, isBusyRow)}</td>
       <td>${remoteMatchBadge(t)}</td>
       <td style="white-space:nowrap">${totpHtml}</td>
       <td>${proxyHtml}</td>
       <td>
-        <div>${statusPill(t)}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center">${statusPill(t)}${hasPersistent ? '<span class="pill accent">常驻窗口中</span>' : ''}</div>
         <div class="small muted" style="margin-top:4px;max-width:300px;overflow-wrap:anywhere">${detailParts.join(' · ')}</div>
       </td>
       <td style="white-space:nowrap">
-        <button class="btn sm" data-edit="${esc(t.id)}" ${isActive ? 'disabled' : ''}>编辑</button>
-        ${runBtnHtml}
-        <button class="btn sm danger" data-del="${esc(t.id)}" ${isActive ? 'disabled' : ''}>删除</button>
+        ${actionsHtml}
       </td>
     </tr>`;
   }).join('');
@@ -1593,6 +1694,7 @@ function render(s) {
   const isFiltered = selectedServerFilter !== 'all';
 
   fillConfigForm(s.config, s.detectedBrowsers);
+  renderPersistentBanner(s.persistentSessions);
   renderExpiredBanner(s.sync, s.running);
   renderServers(s.servers, buckets);
   renderServerFilterBar(s, buckets, visibleTasks, visSummary);
@@ -1617,6 +1719,11 @@ function render(s) {
     remoteBadge.className = 'pill';
     remoteBadge.textContent = `已配置 ${totalSrv} 台服务器（未同步）`;
   }
+
+  const persistentCount = (s.persistentSessions || []).length;
+  const psTopBadge = $('persistent-top-badge');
+  psTopBadge.hidden = persistentCount === 0;
+  psTopBadge.textContent = `常驻浏览器 ${persistentCount}`;
 
   const totalExpired = s.sync?.totalExpired || 0;
   const reloginableExpired = s.sync?.reloginableExpired || 0;
@@ -1645,6 +1752,7 @@ function render(s) {
   $('btn-start').hidden = s.running && !s.paused;
   $('btn-start').textContent = s.running && s.paused ? '恢复队列' : '开始流水线';
   $('btn-pause').hidden = !s.running || s.paused;
+  $('btn-detach-top').hidden = !s.canDetachCurrent;
   $('btn-skip').hidden = !s.currentTaskId;
 
   const manualBanner = $('manual-banner');
@@ -1652,8 +1760,10 @@ function render(s) {
     manualBanner.hidden = false;
     const srvTag = s.manualPrompt.serverName ? `[${s.manualPrompt.serverName}]` : '';
     $('manual-text').textContent = `${srvTag}[${s.manualPrompt.email}] ${s.manualPrompt.reason}`;
+    $('btn-manual-detach').hidden = !s.canDetachCurrent;
   } else {
     manualBanner.hidden = true;
+    $('btn-manual-detach').hidden = true;
   }
 
   const sum = s.summary || {};
@@ -1912,6 +2022,59 @@ $('btn-pause').onclick = async () => {
 $('btn-skip').onclick = $('btn-manual-skip').onclick = async () => {
   try { await api('POST', '/api/pipeline/skip', { reason: '用户手动跳过' }); } catch (err) { showToast(err.message, 'err'); }
 };
+async function triggerDetachToPersistent() {
+  try {
+    const res = await api('POST', '/api/pipeline/detach-persistent');
+    showToast(`已将「${res.session?.email || '当前账号'}」转入常驻浏览器（不会自动关闭），队列可继续执行`);
+  } catch (err) { showToast(err.message, 'err'); }
+}
+$('btn-detach-top').onclick = $('btn-manual-detach').onclick = triggerDetachToPersistent;
+
+async function handlePersistentAction({ startTaskId = null, focusTaskId = null, reauthTaskId = null, closeTaskId = null }) {
+  try {
+    if (startTaskId) {
+      if (configDirty) { await api('PUT', '/api/config', collectConfigForm()); configDirty = false; }
+      const res = await api('POST', `/api/tasks/${encodeURIComponent(startTaskId)}/persistent-login`);
+      showToast(res.alreadyOpen
+        ? `「${res.session?.email || startTaskId}」已有常驻浏览器打开，已前置窗口`
+        : `正在启动「${res.session?.email || startTaskId}」常驻浏览器自动登录（不会自动关闭窗口）`);
+    } else if (focusTaskId) {
+      await api('POST', `/api/tasks/${encodeURIComponent(focusTaskId)}/persistent-focus`);
+    } else if (reauthTaskId) {
+      const res = await api('POST', `/api/tasks/${encodeURIComponent(reauthTaskId)}/persistent-reauth`);
+      showToast(`已在常驻浏览器中为「${res.session?.email || reauthTaskId}」重新发起 OAuth 授权`);
+    } else if (closeTaskId) {
+      await api('POST', `/api/tasks/${encodeURIComponent(closeTaskId)}/persistent-close`);
+      showToast('已关闭常驻浏览器窗口');
+    }
+  } catch (err) { showToast(err.message, 'err'); }
+}
+
+$('persistent-list').addEventListener('click', async (e) => {
+  const copyEmailBtn = e.target.closest('[data-copy-email]');
+  if (copyEmailBtn) {
+    await copyAccountEmail(copyEmailBtn.dataset.copyEmail, copyEmailBtn);
+    return;
+  }
+  const focusBtn = e.target.closest('[data-ps-focus]');
+  if (focusBtn) {
+    await handlePersistentAction({ focusTaskId: focusBtn.dataset.psFocus });
+    return;
+  }
+  const reauthBtn = e.target.closest('[data-ps-reauth]');
+  if (reauthBtn) {
+    reauthBtn.disabled = true;
+    try { await handlePersistentAction({ reauthTaskId: reauthBtn.dataset.psReauth }); }
+    finally { reauthBtn.disabled = false; }
+    return;
+  }
+  const closeBtn = e.target.closest('[data-ps-close]');
+  if (closeBtn) {
+    closeBtn.disabled = true;
+    try { await handlePersistentAction({ closeTaskId: closeBtn.dataset.psClose }); }
+    finally { closeBtn.disabled = false; }
+  }
+});
 $('btn-retry-failed').onclick = async () => {
   try {
     const isFiltered = selectedServerFilter !== 'all';
@@ -2031,6 +2194,30 @@ $('task-tbody').addEventListener('click', async (e) => {
       email: reloginBtn.dataset.reloginEmail || null,
       accountId: reloginBtn.dataset.reloginAcc || null,
     });
+    return;
+  }
+  const persistentLoginBtn = e.target.closest('[data-persistent-login]');
+  if (persistentLoginBtn) {
+    await handlePersistentAction({ startTaskId: persistentLoginBtn.dataset.persistentLogin });
+    return;
+  }
+  const psFocusBtn = e.target.closest('[data-ps-focus]');
+  if (psFocusBtn) {
+    await handlePersistentAction({ focusTaskId: psFocusBtn.dataset.psFocus });
+    return;
+  }
+  const psReauthBtn = e.target.closest('[data-ps-reauth]');
+  if (psReauthBtn) {
+    psReauthBtn.disabled = true;
+    try { await handlePersistentAction({ reauthTaskId: psReauthBtn.dataset.psReauth }); }
+    finally { psReauthBtn.disabled = false; }
+    return;
+  }
+  const psCloseBtn = e.target.closest('[data-ps-close]');
+  if (psCloseBtn) {
+    psCloseBtn.disabled = true;
+    try { await handlePersistentAction({ closeTaskId: psCloseBtn.dataset.psClose }); }
+    finally { psCloseBtn.disabled = false; }
     return;
   }
   const editBtn = e.target.closest('[data-edit]');

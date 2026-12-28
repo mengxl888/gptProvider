@@ -226,7 +226,7 @@ async function handleRequest(req, res, pipeline) {
     return sendJson(res, 200, { ok: true, ...result });
   }
 
-  const taskMatch = /^\/api\/tasks\/([^/]+?)(?:\/(run))?$/.exec(pathname);
+  const taskMatch = /^\/api\/tasks\/([^/]+?)(?:\/(run|persistent-login|persistent-reauth|persistent-focus|persistent-close))?$/.exec(pathname);
   if (taskMatch) {
     const taskId = decodeURIComponent(taskMatch[1]);
     const action = taskMatch[2];
@@ -255,6 +255,29 @@ async function handleRequest(req, res, pipeline) {
       });
       return sendJson(res, 200, { ok: true });
     }
+    if (method === 'POST' && action === 'persistent-login') {
+      const body = await readJsonBody(req);
+      const result = await pipeline.startPersistentLogin(taskId, {
+        serverId: body?.serverId || null,
+        forceUpdate: body?.forceUpdate !== false,
+      });
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+    if (method === 'POST' && action === 'persistent-reauth') {
+      const session = await pipeline.reauthPersistentSession(taskId);
+      return sendJson(res, 200, { ok: true, session });
+    }
+    if (method === 'POST' && action === 'persistent-focus') {
+      const session = await pipeline.focusPersistentSession(taskId);
+      return sendJson(res, 200, { ok: true, session });
+    }
+    if (method === 'POST' && action === 'persistent-close') {
+      const body = await readJsonBody(req);
+      const result = await pipeline.closePersistentSession(taskId, {
+        reason: body?.reason || '已手动关闭常驻浏览器',
+      });
+      return sendJson(res, 200, { ok: true, ...result });
+    }
   }
 
   if (method === 'POST' && pathname === '/api/pipeline/start') {
@@ -272,6 +295,11 @@ async function handleRequest(req, res, pipeline) {
     const body = await readJsonBody(req);
     pipeline.skipCurrent(body?.reason || '用户手动跳过');
     return sendJson(res, 200, { ok: true });
+  }
+
+  if (method === 'POST' && pathname === '/api/pipeline/detach-persistent') {
+    const session = pipeline.detachCurrentToPersistent();
+    return sendJson(res, 200, { ok: true, session });
   }
 
   if (method === 'POST' && pathname === '/api/bundles/import') {
