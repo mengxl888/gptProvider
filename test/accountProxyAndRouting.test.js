@@ -311,6 +311,8 @@ test('normalizeProxyUrl supports standard URLs, shorthand host:port:user:pass, m
   assert.equal(normalizeProxyUrl('socks5://alice:newPass@10.0.0.8:1080', { existingProxy: saved }), 'socks5://alice:newPass@10.0.0.8:1080');
 
   assert.equal(parseProxyUrl(saved).password, 'superSecret');
+  // 禁止把未匹配的脱敏占位 *** 当作真实密码保存
+  assert.throws(() => normalizeProxyUrl('http://alice:***@10.0.0.9:1080', { existingProxy: saved }), { status: 400, code: 'invalid_proxy' });
   assert.throws(() => normalizeProxyUrl('ftp://1.2.3.4:21'), { status: 400, code: 'invalid_proxy' });
   assert.throws(() => normalizeProxyUrl('socks5://1.2.3.4'), { status: 400, code: 'invalid_proxy' });
 });

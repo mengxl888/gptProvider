@@ -17,7 +17,21 @@ function badProxy(message) {
   return err;
 }
 
-export function normalizeProxyUrl(input, { defaultProtocol = 'socks5', existingProxy = null } = {}) {
+export function hasMaskedProxyPassword(proxyUrl) {
+  if (!proxyUrl || typeof proxyUrl !== 'string') return false;
+  try {
+    return parseProxyUrl(proxyUrl).password === '***';
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeProxyUrl(input, {
+  defaultProtocol = 'socks5',
+  existingProxy = null,
+  existingProxies = null,
+  allowMaskedPlaceholder = false,
+} = {}) {
   if (input == null) return null;
   if (typeof input !== 'string') throw badProxy('代理地址格式无效');
   const raw = input.trim();
@@ -41,14 +55,34 @@ export function normalizeProxyUrl(input, { defaultProtocol = 'socks5', existingP
   }
 
   const parsed = parseProxyUrl(candidate);
-  // 编辑代理时若前端传回脱敏密码 *** 且主机/端口/用户名一致（例如仅切换 socks5 -> http），保留原密码
-  if (parsed.password === '***' && existingProxy) {
-    try {
-      const prev = parseProxyUrl(existingProxy);
-      if (prev.hasAuth && prev.host === parsed.host && prev.port === parsed.port && prev.username === parsed.username) {
-        parsed.password = prev.password;
-      }
-    } catch {}
+  // 编辑或复用代理时，若前端传回脱敏密码 *** 且主机/端口/用户名与已保存代理一致，自动沿用真实密码；
+  // 若队列中找不到匹配的真实密码，禁止把字面量 *** 当作真实密码保存或探测。
+  if (parsed.password === '***') {
+    const candidates = [];
+    if (existingProxy) candidates.push(existingProxy);
+    if (Array.isArray(existingProxies)) candidates.push(...existingProxies);
+    let restored = false;
+    for (const candidateProxy of candidates) {
+      if (!candidateProxy) continue;
+      try {
+        const prev = parseProxyUrl(candidateProxy);
+        if (
+          prev.hasAuth
+          && prev.password
+          && prev.password !== '***'
+          && prev.host === parsed.host
+          && prev.port === parsed.port
+          && prev.username === parsed.username
+        ) {
+          parsed.password = prev.password;
+          restored = true;
+          break;
+        }
+      } catch {}
+    }
+    if (!restored && !allowMaskedPlaceholder) {
+      throw badProxy('代理密码仍为脱敏占位符 ***，请填写完整代理密码（不要直接粘贴带 *** 的脱敏地址），或选择复用队列中已有代理');
+    }
   }
   return formatCanonicalProxyUrl(parsed);
 }
@@ -431,6 +465,7 @@ async function handshakeHttpConnect(socket, proxy, targetHost, targetPort, { gre
     if (status < 200 || status >= 300) {
       const err = new Error(`HTTP 代理 CONNECT 失败：${statusLine || '响应无效'}`);
       if (status === 407) err.code = 'http_proxy_auth_required';
+      else if (status === 400) err.code = 'http_bad_request';
       else if (status === 0) err.code = 'http_protocol_mismatch';
       throw err;
     }
@@ -810,7 +845,8 @@ export async function probeProxy(proxyUrl, {
     } else if (autoDetectProtocol && originalProto === 'http' && (
       err?.code === 'http_protocol_mismatch'
       || err?.code === 'http_greet_timeout'
-      || /意外关闭|响应无效|超时/.test(errorMsg)
+      || err?.code === 'http_bad_request'
+      || /意外关闭|响应无效|超时|400/.test(errorMsg)
     )) {
       const altSocks = canonical.replace(/^http:\/\//i, 'socks5://');
       const altTimeoutMs = Math.min(timeoutMs, 6000);
@@ -825,6 +861,10 @@ export async function probeProxy(proxyUrl, {
         return { ...altRes, autoSwitchedFrom: originalProto };
       } catch (altErr) {
         if (signal?.aborted) throw altErr;
+        const altMsg = altErr?.message || String(altErr);
+        if ((err?.code === 'http_bad_request' || /400/.test(errorMsg)) && /认证失败|用户名或密码/.test(altMsg)) {
+          errorMsg = `${altMsg}（该代理端口在 HTTP CONNECT 返回 400，请核对代理密码是否正确）`;
+        }
       }
     }
 

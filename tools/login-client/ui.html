@@ -755,7 +755,7 @@ bob@example.com----MyPass456----5.6.7.8:1080:u2:p2"></textarea>
     </div>
     <div class="field">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:8px">
-        <label for="edit-proxy" style="margin:0">专属代理 IP（支持 ip:port:user:pass / socks5:// / http://，仅改协议时保留 *** 会自动沿用原密码）</label>
+        <label for="edit-proxy" style="margin:0">专属代理 IP（支持 ip:port:user:pass / socks5:// / http://；复用队列已有代理或仅改协议时保留 *** 自动沿用真实密码）</label>
         <button type="button" class="btn sm" id="edit-proxy-test">测试代理</button>
       </div>
       <div style="display:flex;gap:8px">
@@ -766,6 +766,9 @@ bob@example.com----MyPass456----5.6.7.8:1080:u2:p2"></textarea>
           <option value="socks4">SOCKS4</option>
         </select>
         <input id="edit-proxy" class="input mono" autocomplete="off" spellcheck="false" placeholder="留空保持不变，或输入新代理地址">
+      </div>
+      <div id="edit-proxy-reuse-row" style="margin-top:6px" hidden>
+        <select id="edit-proxy-reuse" class="select small mono"></select>
       </div>
       <div id="edit-proxy-msg" class="small muted" style="margin-top:5px" hidden></div>
       <label class="small muted" style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer">
@@ -1336,7 +1339,7 @@ function renderTaskRows(s) {
       ? `<span class="totp-box"><span class="totp-code">${esc(t.totpPreview.code)}</span><span class="totp-sec">${esc(t.totpPreview.remainingSeconds)}s</span></span>`
       : '<span class="muted small">未配置</span>';
     const proxyHtml = t.hasProxy
-      ? `<div class="mono small" style="overflow-wrap:anywhere">${esc(t.proxyMasked)}</div>${t.exitIp ? `<div class="small muted">出口 ${esc(t.exitIp)}${t.exitLoc ? ` (${esc(t.exitLoc)})` : ''}</div>` : ''}`
+      ? `<div class="mono small" style="overflow-wrap:anywhere">${esc(t.proxyMasked)}</div>${t.proxyPasswordInvalid ? '<div class="small" style="color:var(--err)">⚠ 代理密码为脱敏占位符 ***，请编辑重填</div>' : ''}${t.exitIp ? `<div class="small muted">出口 ${esc(t.exitIp)}${t.exitLoc ? ` (${esc(t.exitLoc)})` : ''}</div>` : ''}`
       : '<span class="muted small">本机直连</span>';
     const detailParts = [];
     if (isExpired && ['success', 'skipped'].includes(t.status)) {
@@ -1946,6 +1949,42 @@ function openTaskEditDialog(task) {
   $('edit-proxy-msg').hidden = true;
   $('edit-proxy-msg').textContent = '';
 
+  const proxyChoices = new Map();
+  for (const item of state?.tasks || []) {
+    if (!item.hasProxy || !item.proxyMasked || item.proxyPasswordInvalid) continue;
+    const prev = proxyChoices.get(item.proxyMasked);
+    if (prev) {
+      prev.count += 1;
+      if (!prev.exitIp && item.exitIp) {
+        prev.exitIp = item.exitIp;
+        prev.exitLoc = item.exitLoc || '';
+      }
+    } else {
+      proxyChoices.set(item.proxyMasked, {
+        masked: item.proxyMasked,
+        exitIp: item.exitIp || '',
+        exitLoc: item.exitLoc || '',
+        count: 1,
+      });
+    }
+  }
+  const reuseRow = $('edit-proxy-reuse-row');
+  const reuseSel = $('edit-proxy-reuse');
+  if (proxyChoices.size > 0) {
+    const opts = ['<option value="">快捷复用队列中已有代理（自动沿用加密密码）…</option>'];
+    for (const p of proxyChoices.values()) {
+      const meta = [p.exitIp ? `出口 ${p.exitIp}${p.exitLoc ? ` (${p.exitLoc})` : ''}` : null, `${p.count}号使用`].filter(Boolean).join(' · ');
+      opts.push(`<option value="${esc(p.masked)}">${esc(p.masked)}${meta ? `  [${esc(meta)}]` : ''}</option>`);
+    }
+    reuseSel.innerHTML = opts.join('');
+    reuseSel.value = '';
+    reuseSel.disabled = false;
+    reuseRow.hidden = false;
+  } else {
+    reuseRow.hidden = true;
+    reuseSel.innerHTML = '';
+  }
+
   const sel = $('edit-server-id');
   const defSrv = (state?.servers || []).find((x) => x.isDefault);
   const autoText = state?.config?.dispatchStrategy === 'least_accounts'
@@ -1973,6 +2012,24 @@ $('edit-clear-proxy').onchange = () => {
   const off = $('edit-clear-proxy').checked;
   $('edit-proxy').disabled = off;
   $('edit-proxy-proto').disabled = off;
+  $('edit-proxy-reuse').disabled = off;
+};
+$('edit-proxy-proto').onchange = () => {
+  const val = $('edit-proxy').value.trim();
+  const proto = $('edit-proxy-proto').value;
+  if (val && /^(?:socks5h?|socks4a?|https?):\/\//i.test(val)) {
+    $('edit-proxy').value = val.replace(/^(?:socks5h?|socks4a?|https?):\/\//i, `${proto}://`);
+  }
+};
+$('edit-proxy-reuse').onchange = () => {
+  const chosen = $('edit-proxy-reuse').value;
+  if (!chosen) return;
+  $('edit-proxy').value = chosen;
+  const proto = /^([a-z0-9]+):\/\//i.exec(chosen)?.[1]?.toLowerCase();
+  if (['socks5', 'http', 'socks5h', 'socks4'].includes(proto)) {
+    $('edit-proxy-proto').value = proto;
+  }
+  $('edit-proxy-reuse').value = '';
 };
 let totpPreviewTimer = null;
 $('edit-totp').addEventListener('input', () => {

@@ -31,7 +31,7 @@ function badProxyConfig(message) {
 //   - 省略协议：user:pass@1.2.3.4:1080 或 1.2.3.4:1080（按 defaultProtocol 补齐，默认 socks5）
 //   - 代理商四段式：1.2.3.4:1080:user:pass（自动转为 <defaultProtocol>://user:pass@1.2.3.4:1080）
 //   - 空字符串 / null：返回 null（直连，不使用代理）
-export function normalizeProxyUrl(input, { defaultProtocol = 'socks5', existingProxy = null } = {}) {
+export function normalizeProxyUrl(input, { defaultProtocol = 'socks5', existingProxy = null, existingProxies = null } = {}) {
   if (input == null) return null;
   if (typeof input !== 'string') throw badProxyConfig('代理地址格式无效');
   const raw = input.trim();
@@ -56,14 +56,33 @@ export function normalizeProxyUrl(input, { defaultProtocol = 'socks5', existingP
   }
 
   const parsed = parseProxyUrl(candidate);
-  // 编辑已保存的带密码代理时，前端若传回脱敏占位 *** 且主机/用户名未变，则沿用原密码
-  if (parsed.password === '***' && existingProxy) {
-    try {
-      const prev = parseProxyUrl(existingProxy);
-      if (prev.hasAuth && prev.host === parsed.host && prev.port === parsed.port && prev.username === parsed.username) {
-        parsed.password = prev.password;
-      }
-    } catch {}
+  // 编辑已保存的带密码代理时，前端若传回脱敏占位 *** 且主机/用户名未变，则沿用原密码；否则禁止保存字面量 ***
+  if (parsed.password === '***') {
+    const candidates = [];
+    if (existingProxy) candidates.push(existingProxy);
+    if (Array.isArray(existingProxies)) candidates.push(...existingProxies);
+    let restored = false;
+    for (const candidateProxy of candidates) {
+      if (!candidateProxy) continue;
+      try {
+        const prev = parseProxyUrl(candidateProxy);
+        if (
+          prev.hasAuth
+          && prev.password
+          && prev.password !== '***'
+          && prev.host === parsed.host
+          && prev.port === parsed.port
+          && prev.username === parsed.username
+        ) {
+          parsed.password = prev.password;
+          restored = true;
+          break;
+        }
+      } catch {}
+    }
+    if (!restored) {
+      throw badProxyConfig('代理密码仍为脱敏占位符 ***，请填写完整代理密码（不要直接粘贴脱敏后的 *** 地址）');
+    }
   }
   return formatCanonicalProxyUrl(parsed);
 }

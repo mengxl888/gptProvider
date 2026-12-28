@@ -153,11 +153,14 @@ export class GatewayApiClient {
       } catch (altErr) {
         if (signal?.aborted) throw altErr;
       }
-    } else if (autoDetectProtocol && originalProto === 'http' && /无效响应|SOCKS5|超时|关闭|断开/i.test(firstErr)) {
+    } else if (autoDetectProtocol && originalProto === 'http' && /无效响应|SOCKS5|超时|关闭|断开|HTTP 400/i.test(firstErr)) {
       const altSocks = canonical.replace(/^http:\/\//i, 'socks5://');
       try {
         const alt = await this.#testProxyOnce(altSocks, 'socks5', { signal });
         if (alt?.ok) return formatResult(alt, altSocks, originalProto);
+        if (/HTTP 400/i.test(firstErr) && alt?.error && /认证失败|用户名或密码/.test(alt.error)) {
+          firstErr = `${alt.error}（HTTP CONNECT 返回 400，请核对代理密码是否正确）`;
+        }
       } catch (altErr) {
         if (signal?.aborted) throw altErr;
       }

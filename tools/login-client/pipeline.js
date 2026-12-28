@@ -11,6 +11,7 @@ import { parseExpectedOAuthCallback, startLocalCallbackServer } from './callback
 import { GatewayApiClient, normalizeBaseUrl } from './gatewayApi.js';
 import { parseAccountsInput } from './parser.js';
 import {
+  hasMaskedProxyPassword,
   maskProxyUrl,
   normalizeProxyUrl,
   probeProxy,
@@ -134,6 +135,10 @@ export class LoginPipelineManager {
     this.rrCursor = 0;
     this.config = this.#loadConfig();
     this.tasks = this.#loadTasks();
+    if (this._needsTasksSaveAfterLoad) {
+      delete this._needsTasksSaveAfterLoad;
+      this.#saveTasks();
+    }
     this.logs = [];
     this.running = false;
     this.paused = false;
@@ -217,6 +222,25 @@ export class LoginPipelineManager {
           lastAutoReloginFailAt: Number(row.lastAutoReloginFailAt) || null,
           updatedAt: row.updatedAt || new Date().toISOString(),
         });
+      }
+      let repairedMasked = false;
+      const validProxies = loaded.map((t) => t.proxy).filter((p) => p && !hasMaskedProxyPassword(p));
+      if (validProxies.length > 0) {
+        for (const t of loaded) {
+          if (t.proxy && hasMaskedProxyPassword(t.proxy)) {
+            try {
+              const recovered = normalizeProxyUrl(t.proxy, { existingProxies: validProxies });
+              if (recovered && !hasMaskedProxyPassword(recovered)) {
+                t.proxy = recovered;
+                t.proxyMasked = maskProxyUrl(recovered);
+                repairedMasked = true;
+              }
+            } catch {}
+          }
+        }
+      }
+      if (repairedMasked) {
+        this._needsTasksSaveAfterLoad = true;
       }
       return loaded;
     } catch {
@@ -720,6 +744,7 @@ export class LoginPipelineManager {
       totpPreview,
       proxyMasked: task.proxyMasked,
       hasProxy: Boolean(task.proxy),
+      proxyPasswordInvalid: Boolean(task.proxy && hasMaskedProxyPassword(task.proxy)),
       serverId: explicitServer ? explicitServer.id : null,
       filterServerId: this.#taskFilterKey(task),
       targetServerId: targetServer?.id || null,
@@ -1474,6 +1499,7 @@ export class LoginPipelineManager {
         const normalized = normalizeProxyUrl(rawProxy, {
           defaultProtocol: patch.proxyProtocol || this.config.proxyProtocol || 'socks5',
           existingProxy: task.proxy || null,
+          existingProxies: this.#savedProxyCandidates(task),
         });
         proxyChanged = normalized !== task.proxy;
         nextProxy = normalized;
@@ -1658,15 +1684,31 @@ export class LoginPipelineManager {
     }
   }
 
+  #savedProxyCandidates(preferredTask = null) {
+    const out = [];
+    if (preferredTask?.proxy) out.push(preferredTask.proxy);
+    for (const t of this.tasks) {
+      if (t?.proxy && t !== preferredTask) out.push(t.proxy);
+    }
+    return out;
+  }
+
   async testTaskProxy(taskId, { proxy = '', proxyProtocol = '', serverId = null } = {}) {
     const task = taskId ? this.tasks.find((t) => t.id === taskId) : null;
     const raw = String(proxy || '').trim();
+    const candidates = this.#savedProxyCandidates(task);
     const target = raw
       ? normalizeProxyUrl(raw, {
           defaultProtocol: proxyProtocol || this.config.proxyProtocol || 'socks5',
           existingProxy: task?.proxy || null,
+          existingProxies: candidates,
         })
-      : (task?.proxy || null);
+      : (task?.proxy
+          ? normalizeProxyUrl(task.proxy, {
+              defaultProtocol: proxyProtocol || this.config.proxyProtocol || 'socks5',
+              existingProxies: candidates,
+            })
+          : null);
     if (!target) throw new Error('请先输入要测试的代理地址');
     const explicitServer = serverId && serverId !== 'auto' ? this.#findServer(serverId) : null;
     const server = explicitServer

@@ -1480,3 +1480,60 @@ test('server filter computes filterServerId accurately and scopes retry-failed, 
   assert.equal((await clearT2Res.json()).removed, 4);
   assert.deepEqual(pipeline.tasks.map((x) => x.email), ['t3-done@example.test']);
 });
+
+test('masked *** proxy password resolves from matching saved queue proxy, rejects unknown ***, and auto-repairs corrupted *** on restart', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'login-client-masked-proxy-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cfgPath = path.join(tmpDir, 'cfg.json');
+
+  // 1. 无匹配的脱敏占位符 *** 必须被拒绝，不能静默存成字面量密码 ***
+  assert.throws(
+    () => normalizeProxyUrl('http://user1:***@198.65.14.48:45409'),
+    /脱敏占位符 \*\*\*/,
+  );
+  // 若已有代理池中存在同 host:port:username 的真实密码，应自动沿用真实密码（且支持切协议）
+  assert.equal(
+    normalizeProxyUrl('socks5://user1:***@198.65.14.48:45409', {
+      existingProxy: 'http://other:pwd@66.167.80.195:6187',
+      existingProxies: ['http://user1:RealPass1234@198.65.14.48:45409'],
+    }),
+    'socks5://user1:RealPass1234@198.65.14.48:45409',
+  );
+
+  // 2. 模拟队列：账号 A 有有效代理，账号 B 原用坏代理；把账号 A 的脱敏地址粘贴给账号 B，保存时应自动复原真实密码
+  const pipeline = new LoginPipelineManager({ configFile: cfgPath });
+  pipeline.addTasksFromText([
+    'good@example.test----P1----JBSWY3DPEHPK3PXP----http://1LFVrUTNekUn:RealSecret12@198.65.14.48:45409',
+    'broken@example.test----P2----JBSWY3DPEHPK3PXP----http://olduser:oldpass@66.167.80.195:6187',
+  ].join('\n'));
+
+  const { server } = createClientServer({ pipeline });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const brokenTask = pipeline.tasks.find((x) => x.email === 'broken@example.test');
+  const reuseRes = await fetch(`${baseUrl}/api/tasks/${brokenTask.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ proxy: 'http://1LFVrUTNekUn:***@198.65.14.48:45409' }),
+  });
+  assert.equal(reuseRes.status, 200);
+  assert.equal(brokenTask.proxy, 'http://1LFVrUTNekUn:RealSecret12@198.65.14.48:45409');
+
+  // 3. 若粘贴一个队列里完全不存在的 *** 脱敏代理，PATCH 与 /api/proxy/test 均返回 400 明确提示
+  const unknownRes = await fetch(`${baseUrl}/api/tasks/${brokenTask.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ proxy: 'http://nobody:***@9.9.9.9:8080' }),
+  });
+  assert.equal(unknownRes.status, 400);
+  assert.match((await unknownRes.json()).error, /脱敏占位符 \*\*\*/);
+
+  // 4. 模拟旧版残留：若磁盘已存有字面量密码 ***，重启加载时自动从队列中同 host:port:user 的有效代理恢复真实密码
+  brokenTask.proxy = 'http://1LFVrUTNekUn:%2A%2A%2A@198.65.14.48:45409';
+  pipeline.updateTask(brokenTask.id, { label: 'trigger-save' });
+  const reloaded = new LoginPipelineManager({ configFile: cfgPath });
+  const repaired = reloaded.tasks.find((x) => x.email === 'broken@example.test');
+  assert.equal(repaired.proxy, 'http://1LFVrUTNekUn:RealSecret12@198.65.14.48:45409');
+});
