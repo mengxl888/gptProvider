@@ -765,3 +765,137 @@ test('WebSocket response.create projects Responses Lite, trace, timestamp, and t
   assert.equal(out.settings.responsesTransport, 'websocket');
   h.proxy.closeSessions();
 });
+
+test('WebSocket stream retries transparently after keep-alive headers commit when zero SSE events were written, and records closeReason on final failure', async () => {
+  // 1. Reused WS drops with 0 events AFTER 15ms DeferredStream keep-alive header commit -> retries on fresh WS seamlessly without duplicate writeHead
+  let sendCalls = 0;
+  const { FakeWebSocket: ReuseDropWs, sockets: reuseSockets } = createMockWebSocketClass({
+    onSend(ws) {
+      sendCalls++;
+      if (sendCalls === 2) {
+        setTimeout(() => ws.close(1006, 'tcp_eof'), 35);
+        return;
+      }
+      queueMicrotask(() => {
+        for (const ev of completedEvents(`resp_reuse_${sendCalls}`, 'default', `ok-${sendCalls}`)) ws.emitJson(ev);
+      });
+    },
+  });
+  const account = { id: 'acc-ka', label: 'KA', status: 'ready', planType: 'pro' };
+  const proxy1 = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => account,
+      responsesAuth: async () => ({ accessToken: 'tok-ka', accountId: 'ws-ka' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket' } } },
+    codex: { version: '0.179.0' },
+    WebSocketImpl: ReuseDropWs,
+    streamHoldMs: 10,
+  });
+
+  await proxy1.handle(request({ 'thread-id': 'thr-ka-reuse' }), new ResponseSink(), toolBody({ stream: false }));
+  let writeHeadCount = 0;
+  const resReuse = new ResponseSink();
+  const origWriteHead = resReuse.writeHead.bind(resReuse);
+  resReuse.writeHead = (...args) => {
+    writeHeadCount++;
+    return origWriteHead(...args);
+  };
+  const reqReuse = request({ 'thread-id': 'thr-ka-reuse' });
+  await proxy1.handle(reqReuse, resReuse, toolBody({ stream: true }));
+  assert.equal(writeHeadCount, 1, 'HTTP 200 headers must only be written once across post-commit retry');
+  assert.equal(reuseSockets.length, 2, 'must open a fresh WebSocket after stale pooled drop');
+  assert.match(resReuse.text, /ok-3/);
+  assert.equal(resReuse.text.match(/event: response\.created/g).length, 1);
+  const diagReuse = reqReuse.events.findLast((e) => e.name === 'diag' && e.value.upstream)?.value.upstream;
+  assert.equal(diagReuse.attempts, 2);
+  assert.equal(diagReuse.end, 'completed');
+  assert.ok(diagReuse.committedMs != null);
+  assert.equal(diagReuse.closeReason, undefined);
+  proxy1.closeSessions();
+
+  // 2. Fresh WS drops with 0 events after headers commit -> retries once; if retry also drops, ends SSE with error and records closeReason + wsCloseCode
+  let freshCalls = 0;
+  const { FakeWebSocket: FreshDropWs, sockets: freshSockets } = createMockWebSocketClass({
+    onSend(ws) {
+      freshCalls++;
+      setTimeout(() => ws.close(1006, `drop-${freshCalls}`), freshCalls === 1 ? 30 : 5);
+    },
+  });
+  const proxy2 = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => account,
+      responsesAuth: async () => ({ accessToken: 'tok-ka', accountId: 'ws-ka' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket' } } },
+    codex: { version: '0.179.0' },
+    WebSocketImpl: FreshDropWs,
+    streamHoldMs: 10,
+  });
+  const reqFresh = request({ 'thread-id': 'thr-ka-fresh' });
+  const resFresh = new ResponseSink();
+  await proxy2.handle(reqFresh, resFresh, toolBody({ stream: true }));
+  assert.equal(freshSockets.length, 2, 'fresh WS 0-event drop retries once');
+  assert.match(resFresh.text, /"code":"upstream_disconnected"/);
+  const diagFresh = reqFresh.events.findLast((e) => e.name === 'diag' && e.value.upstream)?.value.upstream;
+  assert.equal(diagFresh.attempts, 2);
+  assert.equal(diagFresh.wsCloseCode, 1006);
+  assert.match(diagFresh.closeReason, /drop-2/);
+  proxy2.closeSessions();
+});
+
+test('active WebSocket turn sends periodic Ping keepalives while silent and skips Ping when write buffer is busy', async () => {
+  const pings = [];
+  let activeWs = null;
+  class PingAwareWs extends EventTarget {
+    constructor(url, options) {
+      super();
+      this.url = url;
+      this.options = options;
+      this.readyState = 0;
+      this.bufferedAmount = 0;
+      activeWs = this;
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.dispatchEvent(new Event('open'));
+      });
+    }
+    send() {
+      // Simulate large frame still flushing for the first 35ms, then idle waiting for upstream
+      this.bufferedAmount = 1024 * 1024;
+      setTimeout(() => { this.bufferedAmount = 0; }, 35);
+      setTimeout(() => {
+        for (const ev of completedEvents('resp_active_ping', 'default', 'done')) {
+          this.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify(ev) }));
+        }
+      }, 115);
+    }
+    ping() {
+      pings.push({ at: Date.now(), buffered: this.bufferedAmount });
+      return true;
+    }
+    close() {
+      this.readyState = 3;
+      this.dispatchEvent(Object.assign(new Event('close'), { code: 1000, reason: '' }));
+    }
+  }
+
+  const proxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'acc-ping', label: 'Ping', status: 'ready', planType: 'pro' }),
+      responsesAuth: async () => ({ accessToken: 'tok-ping', accountId: 'ws-ping' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket' } } },
+    codex: { version: '0.179.0' },
+    WebSocketImpl: PingAwareWs,
+    wsActivePingMs: 25,
+  });
+
+  const res = new ResponseSink();
+  await proxy.handle(request({ 'thread-id': 'thr-active-ping' }), res, toolBody({ stream: false }));
+  assert.equal(res.json.id, 'resp_active_ping');
+  assert.ok(pings.length >= 2, `expected >=2 active-turn pings, got ${pings.length}`);
+  assert.ok(pings.every((p) => p.buffered === 0), 'never sends active ping while write buffer has pending bytes');
+  assert.ok(activeWs);
+  proxy.closeSessions();
+});

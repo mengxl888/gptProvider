@@ -11,7 +11,7 @@ import { overloadRetryDelay } from './codex/responseRetry.js';
 // 内容被安全策略拒绝（同样的内容反复提交会连累账号或 API 账户）。
 // 告警统计失败率时也不算这些（不是账号或上游的问题），见 alerts.js。
 export const NO_RETRY_CODES = new Set([
-  'invalid_json', 'request_body_too_large', 'request_aborted', 'insufficient_quota',
+  'invalid_json', 'request_body_too_large', 'request_body_timeout', 'request_aborted', 'insufficient_quota',
   'content_policy_violation', 'cyber_session_blocked', 'image_generation_rejected',
 ]);
 // 与原生 Responses 转发没写 model 时用的默认值一致

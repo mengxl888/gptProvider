@@ -1,5 +1,6 @@
 const MIB = 1024 * 1024;
 export const DEFAULT_MAX_REQUEST_BODY_BYTES = 100 * MIB;
+export const DEFAULT_BODY_IDLE_TIMEOUT_MS = 120_000;
 const METADATA_PREFIX_BYTES = 8 * 1024;
 const rejectedConnections = new WeakMap();
 
@@ -17,7 +18,7 @@ export function requestBodyRejection(req) {
   return req.socket && rejectedConnections.get(req.socket);
 }
 
-export function readRequestBody(req, { limitBytes = DEFAULT_MAX_REQUEST_BODY_BYTES } = {}) {
+export function readRequestBody(req, { limitBytes = DEFAULT_MAX_REQUEST_BODY_BYTES, idleTimeoutMs = DEFAULT_BODY_IDLE_TIMEOUT_MS } = {}) {
   if (req.method === 'GET' || req.method === 'DELETE') return Promise.resolve(Buffer.alloc(0));
   if (!Number.isSafeInteger(limitBytes) || limitBytes <= 0) throw new Error('请求体上限必须是正整数字节数');
   if (req.aborted || req.destroyed) return Promise.reject(abortedError());
@@ -36,9 +37,15 @@ export function readRequestBody(req, { limitBytes = DEFAULT_MAX_REQUEST_BODY_BYT
     let settled = false;
     let prefix = Buffer.alloc(0);
     let lastMetadata = '';
+    let idleTimer = null;
     const observeMetadata = String(req.headers['content-type'] || '').includes('application/json') && req.log?.request;
+    const timeoutMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? idleTimeoutMs : 0;
 
     const cleanup = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
       req.off('data', onData);
       req.off('end', onEnd);
       req.off('error', onError);
@@ -53,7 +60,18 @@ export function readRequestBody(req, { limitBytes = DEFAULT_MAX_REQUEST_BODY_BYT
       cleanup();
       reject(err);
     };
+    const resetIdle = () => {
+      if (!timeoutMs) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        const err = bodyTimeoutError(timeoutMs, size);
+        rejectConnection(req, err);
+        fail(err);
+      }, timeoutMs);
+      idleTimer.unref?.();
+    };
     const onData = (chunk) => {
+      resetIdle();
       size += chunk.length;
       // Codex 把 model、stream 放在 JSON 开头；只看一个有界前缀补日志，不复制或记录正文。
       if (observeMetadata && prefix.length < METADATA_PREFIX_BYTES) {
@@ -94,11 +112,21 @@ export function readRequestBody(req, { limitBytes = DEFAULT_MAX_REQUEST_BODY_BYT
       if (!req.complete) fail(abortedError());
     };
 
+    resetIdle();
     req.on('data', onData);
     req.once('end', onEnd);
     req.once('error', onError);
     req.once('aborted', onAborted);
     req.once('close', onClose);
+  });
+}
+
+function bodyTimeoutError(idleTimeoutMs, receivedBytes) {
+  return Object.assign(new Error(`读取请求体超时（超过 ${Math.round(idleTimeoutMs / 1000)} 秒未收到数据）`), {
+    status: 408,
+    code: 'request_body_timeout',
+    closeConnection: true,
+    details: { idleTimeoutMs, receivedBytes },
   });
 }
 

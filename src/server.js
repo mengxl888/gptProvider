@@ -105,6 +105,10 @@ const server = http.createServer((req, res) => {
   if (rejection) return sendError(res, rejection);
   route(req, res).catch((err) => sendError(res, err));
 });
+// 保留 60 秒请求头超时防慢速头攻击；禁用 Node 默认 300 秒固定整包超时（ERR_HTTP_REQUEST_TIMEOUT），
+// 改为由 readRequestBody 的无数据空闲超时控制，避免大请求体在弱网持续上传途中被强行断开。
+server.headersTimeout = 60_000;
+server.requestTimeout = 0;
 
 server.on('upgrade', (req, socket, head) => {
   handleProxyTunnelUpgrade(req, socket, head, {

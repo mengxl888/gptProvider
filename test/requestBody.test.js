@@ -259,3 +259,62 @@ for (const method of ['GET', 'DELETE']) {
     assert.equal(result.json.length, 0);
   });
 }
+
+test('readRequestBody times out stalled uploads with 408 while allowing active slow trickles', async (t) => {
+  const failures = [];
+  const server = http.createServer((req, res) => {
+    const rejection = requestBodyRejection(req);
+    if (rejection) return sendError(res, rejection);
+    readRequestBody(req, { limitBytes: 4096, idleTimeoutMs: 60 }).then((body) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ length: body.length }));
+    }).catch((err) => {
+      failures.push(err);
+      sendError(res, err);
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+  });
+  const port = server.address().port;
+
+  // 1. Active slow trickle spanning > 100ms total (> 60ms idleTimeoutMs) succeeds because each gap is < 60ms
+  const trickleResult = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'POST', headers: { 'transfer-encoding': 'chunked' } }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.once('end', () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString()) }));
+    });
+    req.on('error', reject);
+    let sent = 0;
+    const timer = setInterval(() => {
+      req.write('abcdefghij');
+      sent++;
+      if (sent >= 4) {
+        clearInterval(timer);
+        req.end();
+      }
+    }, 30);
+  });
+  assert.equal(trickleResult.status, 200);
+  assert.equal(trickleResult.json.length, 40);
+
+  // 2. Stalled upload with no data for > 60ms receives structured 408 request_body_timeout
+  const stalledResult = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'POST', headers: { 'content-length': '100' } }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.once('end', () => resolve({ status: res.statusCode, headers: res.headers, json: JSON.parse(Buffer.concat(chunks).toString()) }));
+    });
+    req.on('error', () => {});
+    req.write('partial');
+  });
+  assert.equal(stalledResult.status, 408);
+  assert.equal(stalledResult.headers.connection, 'close');
+  assert.equal(stalledResult.json.error.code, 'request_body_timeout');
+  assert.equal(stalledResult.json.error.details.receivedBytes, 7);
+  assert.equal(failures.at(-1)?.code, 'request_body_timeout');
+});

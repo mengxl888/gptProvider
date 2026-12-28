@@ -225,3 +225,99 @@ test('legacy request tables gain a nullable detail column and old rows stay read
   assert.equal(column.type, 'TEXT');
   assert.equal(db.prepare('SELECT detail FROM requests WHERE id = ?').get('old').detail, null);
 });
+
+test('WebSocket mid-stream client disconnect captures live tracker snapshot in atClose', async (t) => {
+  const log = memoryLog(t);
+  class StalledWs extends EventTarget {
+    constructor() {
+      super();
+      this.readyState = 0;
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.dispatchEvent(new Event('open'));
+      });
+    }
+    send() {
+      queueMicrotask(() => {
+        for (const ev of [
+          { type: 'response.created', response: { id: 'resp_ws_abort', status: 'in_progress' } },
+          { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_ws_1' } },
+          { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_ws_1', summary: [] } },
+          { type: 'response.output_item.added', output_index: 1, item: { type: 'custom_tool_call', name: 'exec', id: 'tc_1' } },
+        ]) {
+          this.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify(ev) }));
+        }
+      });
+    }
+    close() {
+      this.readyState = 3;
+      this.dispatchEvent(Object.assign(new Event('close'), { code: 1000, reason: '' }));
+    }
+  }
+  const wsProxy = new CodexResponsesProxy({
+    accounts: {
+      reserveAccount: async () => ({ id: 'synthetic-ws-acc', label: 'Synthetic', status: 'ready' }),
+      responsesAuth: async () => ({ accessToken: 'synthetic-token', accountId: 'synthetic-workspace' }),
+    },
+    store: { data: { settings: { defaultModel: 'gpt-6.1-sol', responsesTransport: 'websocket' } } },
+    codex: { version: '0.179.0' },
+    WebSocketImpl: StalledWs,
+  });
+
+  const req = codexRequest('thread-ws-abort-snapshot');
+  const res = new ResponseSink();
+  const entry = log.begin({ endpoint: 'responses', source: 'api', userAgent: 'Codex Desktop/synthetic' });
+  const pending = withLog(req, res, entry, () => wsProxy.handle(req, res, { model: 'gpt-6.1-sol', stream: true, input: firstInput, tools }));
+  while (res.chunks.length < 4) await new Promise((resolve) => setImmediate(resolve));
+  res.destroy();
+  await assert.rejects(pending, { aborted: true, status: 499 });
+
+  const row = record(log, entry.id);
+  const { atClose } = row.detail.upstream;
+  assert.equal(atClose.phase, 'streaming');
+  assert.equal(atClose.headersSent, true);
+  assert.equal(atClose.events, 4);
+  assert.equal(atClose.lastEvent, 'response.output_item.added');
+  assert.equal(atClose.lastItemDone, 'reasoning');
+  assert.equal(atClose.openItem, 'custom_tool_call:exec');
+  assert.ok(atClose.sinceLastEventMs >= 0);
+  wsProxy.closeSessions();
+});
+
+test('overlapping request started before a prior abort does not produce negative gapMs and preserves recentAbort for true follow-up', async (t) => {
+  const log = memoryLog(t);
+  const thread = 'thread-overlap-no-negative-gap';
+
+  // Request B starts BEFORE Request A aborts (simulating slow body upload overlap)
+  const overlapEntry = log.begin({ endpoint: 'responses', source: 'api', userAgent: 'Codex Desktop/synthetic' });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Request A starts and aborts
+  const abortedId = await abortMidStream(log, thread);
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Now Request B finishes reading its body and enters handle() with startedAt < abortedAt
+  const overlapReq = codexRequest(thread);
+  await withLog(overlapReq, new ResponseSink(), overlapEntry, () => proxy(completedUpstream).handle(overlapReq, new ResponseSink(), {
+    model: 'gpt-6.1-sol', stream: true, input: firstInput, tools,
+  }));
+
+  const overlapRow = record(log, overlapEntry.id);
+  assert.equal(overlapRow.detail.afterAbort, undefined, 'overlapping earlier request must not link with negative gapMs');
+  const abortedAfterOverlap = record(log, abortedId);
+  assert.equal(abortedAfterOverlap.detail.followUp, undefined, 'overlapping earlier request must not claim followUp');
+
+  // Now a true post-abort Request C arrives -> links properly with non-negative gapMs
+  const followEntry = log.begin({ endpoint: 'responses', source: 'api', userAgent: 'Codex Desktop/synthetic' });
+  const followReq = codexRequest(thread);
+  await withLog(followReq, new ResponseSink(), followEntry, () => proxy(completedUpstream).handle(followReq, new ResponseSink(), {
+    model: 'gpt-6.1-sol', stream: true, input: firstInput, tools,
+  }));
+
+  const followRow = record(log, followEntry.id);
+  assert.equal(followRow.detail.afterAbort.id, abortedId);
+  assert.ok(followRow.detail.afterAbort.gapMs >= 0);
+  const abortedAfterFollow = record(log, abortedId);
+  assert.equal(abortedAfterFollow.detail.followUp.id, followEntry.id);
+  assert.ok(abortedAfterFollow.detail.followUp.gapMs >= 0);
+});

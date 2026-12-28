@@ -217,7 +217,11 @@ async function connectDirect(targetHost, targetPort, { signal, timeoutMs = DEFAU
         resolve(value);
       }
     };
-    const onConnect = () => finish(null, sock);
+    const onConnect = () => {
+      sock.setNoDelay?.(true);
+      sock.setKeepAlive?.(true, 30_000);
+      finish(null, sock);
+    };
     const onError = (err) => finish(err);
     const onClose = () => finish(new Error('目标服务器在握手前关闭连接'));
     const onAbort = () => finish(signal.reason || new Error('已取消'));
@@ -261,7 +265,11 @@ async function openProxySocket(proxy, { signal, timeoutMs }) {
         resolve(value);
       }
     };
-    const onReady = () => finish(null, sock);
+    const onReady = () => {
+      sock.setNoDelay?.(true);
+      sock.setKeepAlive?.(true, 30_000);
+      finish(null, sock);
+    };
     const onError = (err) => finish(err);
     const onClose = () => finish(new Error('代理服务器在握手前关闭连接'));
     const onAbort = () => finish(signal.reason || new Error('已取消'));
@@ -661,6 +669,11 @@ export class ProxiedWebSocket extends EventTarget {
   #fragBytes = 0;
   #fragOpcode = 0;
   #closeSent = false;
+  #peerEnded = false;
+
+  get bufferedAmount() {
+    return this.#socket?.writableLength ?? 0;
+  }
 
   constructor(urlInput, { headers = {}, proxyUrl, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, signal } = {}) {
     super();
@@ -743,11 +756,13 @@ export class ProxiedWebSocket extends EventTarget {
         return;
       }
       sock.setNoDelay?.(true);
+      sock.setKeepAlive?.(true, 30_000);
       this.#socket = sock;
       this.readyState = ProxiedWebSocket.OPEN;
       sock.on('data', (chunk) => this.#onData(chunk));
+      sock.on('end', () => { this.#peerEnded = true; });
       sock.on('error', (err) => this.#fail(err));
-      sock.on('close', () => this.#onSocketClose(1006, ''));
+      sock.on('close', () => this.#onSocketClose(1006, this.#peerEnded ? 'tcp_eof' : ''));
       this.dispatchEvent(new Event('open'));
       if (head && head.length > 0) this.#onData(head);
     });
@@ -799,13 +814,13 @@ export class ProxiedWebSocket extends EventTarget {
     req.end();
   }
 
-  send(data) {
+  send(data, cb) {
     if (this.readyState !== ProxiedWebSocket.OPEN || !this.#socket) {
       throw new Error('WebSocket 未处于打开状态');
     }
     const isText = typeof data === 'string';
     const payload = isText ? Buffer.from(data, 'utf8') : Buffer.from(data);
-    this.#writeFrame(isText ? 0x01 : 0x02, payload);
+    this.#writeFrame(isText ? 0x01 : 0x02, payload, cb);
   }
 
   ping(data = '') {
@@ -842,7 +857,7 @@ export class ProxiedWebSocket extends EventTarget {
     setTimeout(() => { try { sock?.destroy(); } catch {} }, 500).unref?.();
   }
 
-  #writeFrame(opcode, payload) {
+  #writeFrame(opcode, payload, cb) {
     const len = payload.length;
     let headerLen = 2;
     if (len >= 65536) headerLen = 10;
@@ -865,7 +880,8 @@ export class ProxiedWebSocket extends EventTarget {
     for (let i = 0; i < len; i++) {
       frame[start + i] = payload[i] ^ mask[i & 3];
     }
-    this.#socket.write(frame);
+    if (typeof cb === 'function') this.#socket.write(frame, cb);
+    else this.#socket.write(frame);
   }
 
   #onData(chunk) {

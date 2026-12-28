@@ -3952,6 +3952,12 @@ const PHASE_NAME = {
   waiting_output: '上游已连上、还没有输出（客户端尚未收到响应头）', streaming: '正在向客户端输出',
   terminal: '上游已发出结束事件、正在收尾', finished: '已完成',
 };
+const closePhaseName = (at, c, u) => {
+  if (at?.phase === 'waiting_output' && (at.headersSent || c.headersSent || u.committedMs != null)) {
+    return '上游已连上、还没有输出（已提前发送响应头保活）';
+  }
+  return PHASE_NAME[at?.phase] || at?.phase;
+};
 const parseDetail = (r) => { try { return r.detail ? JSON.parse(r.detail) : null; } catch { return null; } };
 const kindChips = (list) => (list?.length ? list.map((k) => `<span class="chip mono">${esc(k)}</span>`).join(' ') : '—');
 const joinDot = (items) => items.filter(Boolean).join(' · ');
@@ -3964,18 +3970,22 @@ function logDiagnostics(r) {
   if (r.status === 'aborted' || at || c.clientClosedMs != null) {
     const lines = [
       c.clientClosedMs != null && `客户端在请求开始后 <b>${esc(fmtMs(c.clientClosedMs))}</b> 断开连接`,
-      at && `断开时网关所处阶段：<b>${esc(PHASE_NAME[at.phase] || at.phase)}</b>`,
+      at && `断开时网关所处阶段：<b>${esc(closePhaseName(at, c, u))}</b>`,
       at?.lastEvent && `断开前最后一个上游事件：<span class="mono">${esc(at.lastEvent)}</span>${at.sinceLastEventMs != null ? `（距断开 ${esc(fmtMs(at.sinceLastEventMs))}）` : ''}，共收到 ${fmtNum(at.events)} 个事件`,
       at && (at.lastItemDone || at.openItem) && joinDot([at.lastItemDone && `最后完成的条目：<span class="mono">${esc(at.lastItemDone)}</span>`, at.openItem && `正在输出的条目：<span class="mono">${esc(at.openItem)}</span>`]),
       c.clientClosedMs != null && `已发给客户端：${c.headersSent ? '响应头 + ' : '未发响应头，'}${esc(fmtBytes(c.bytesOut || 0))}${c.unsentBytes ? `，另有 ${esc(fmtBytes(c.unsentBytes))} 堆积未发出（客户端读得慢）` : ''}`,
       (c.socketError || c.clientFinMs != null) && `TCP：${joinDot([c.clientFinMs != null && `客户端在 ${esc(fmtMs(c.clientFinMs))} 发出 FIN`, c.socketError && `连接错误 <span class="mono">${esc(c.socketError)}</span>`])}`,
-      d.followUp ? `客户端在断开后 <b>${esc(fmtMs(d.followUp.gapMs))}</b> 对同一线程发起了新请求（${d.followUp.sameTurn === true ? '同一回合' : d.followUp.sameTurn === false ? '新回合' : '回合未知'}，输入多了 ${esc(d.followUp.inputDelta)} 项）：${kindChips(d.followUp.added)}<div class="small muted mono">新请求 ID：${esc(d.followUp.id || '未记录')}</div>`
+      d.followUp ? `${d.followUp.gapMs < 0
+        ? `客户端在断开前 <b>${esc(fmtMs(-d.followUp.gapMs))}</b> 就已对同一线程发起重叠请求`
+        : `客户端在断开后 <b>${esc(fmtMs(d.followUp.gapMs))}</b> 对同一线程发起了新请求`}（${d.followUp.sameTurn === true ? '同一回合' : d.followUp.sameTurn === false ? '新回合' : '回合未知'}，输入多了 ${esc(d.followUp.inputDelta)} 项）：${kindChips(d.followUp.added)}<div class="small muted mono">新请求 ID：${esc(d.followUp.id || '未记录')}</div>`
         : r.status === 'aborted' && '断开后 60 秒内同一线程没有新请求（或客户端没带线程标识）',
     ].filter(Boolean);
     rows.push(['断开分析', lines.map((l) => `<div>${l}</div>`).join('')]);
   }
   if (d.afterAbort) {
-    rows.push(['紧跟中断之后', `同一线程上一个请求在 <b>${esc(fmtMs(d.afterAbort.gapMs))}</b> 前被客户端中断（${d.afterAbort.sameTurn === true ? '同一回合' : d.afterAbort.sameTurn === false ? '不同回合' : '回合未知'}），这次输入多了 ${esc(d.afterAbort.inputDelta)} 项：${kindChips(d.afterAbort.added)}<div class="small muted mono">中断的请求 ID：${esc(d.afterAbort.id || '未记录')}</div>`]);
+    rows.push(['紧跟中断之后', `${d.afterAbort.gapMs < 0
+      ? `该请求发起于同一线程上一个请求中断前 <b>${esc(fmtMs(-d.afterAbort.gapMs))}</b>（请求体读取重叠`
+      : `同一线程上一个请求在 <b>${esc(fmtMs(d.afterAbort.gapMs))}</b> 前被客户端中断（`}${d.afterAbort.gapMs < 0 ? '，' : ''}${d.afterAbort.sameTurn === true ? '同一回合' : d.afterAbort.sameTurn === false ? '不同回合' : '回合未知'}），这次输入多了 ${esc(d.afterAbort.inputDelta)} 项：${kindChips(d.afterAbort.added)}<div class="small muted mono">中断的请求 ID：${esc(d.afterAbort.id || '未记录')}</div>`]);
   }
   if (Object.keys(cl).length) {
     rows.push(['客户端会话', `<div class="small">${joinDot([
@@ -3999,6 +4009,7 @@ function logDiagnostics(r) {
     rows.push(['上游时间线', `<div class="small">${joinDot([
       u.handlerMs != null && `开始处理 ${esc(fmtMs(u.handlerMs))}`, u.requestMs != null && `发出请求 ${esc(fmtMs(u.requestMs))}`,
       u.headersMs != null && `上游响应头 ${esc(fmtMs(u.headersMs))}${u.status ? `（HTTP ${esc(u.status)}）` : ''}`,
+      u.wsSendMs != null && `发完请求体 ${esc(fmtMs(u.wsSendMs))}`,
       u.firstChunkMs != null && `上游首个事件 ${esc(fmtMs(u.firstChunkMs))}`,
       u.firstOutputMs != null && `首个输出 ${esc(fmtMs(u.firstOutputMs))}`, u.committedMs != null && `发出响应头 ${esc(fmtMs(u.committedMs))}`,
       u.lastEventMs != null && `最后事件 ${esc(fmtMs(u.lastEventMs))}`, u.terminalMs != null && `结束事件 ${esc(fmtMs(u.terminalMs))}`,
@@ -4007,6 +4018,7 @@ function logDiagnostics(r) {
       u.transport === 'http' && `传输 <span class="mono">HTTP SSE</span>${u.wsFallback ? `（WS 回退：${esc(u.wsFallback)}）` : ''}`,
       `结果 <span class="mono">${esc(u.end || '—')}</span>`, `尝试 ${esc(u.attempts)} 次`, `事件 ${fmtNum(u.events)} 个`,
       `${esc(fmtBytes(u.bytes || 0))}`, u.drainWaits && `等客户端读取 ${esc(u.drainWaits)} 次 / ${esc(fmtMs(u.drainMs))}`,
+      u.closeReason && `断开原因 <span class="mono">${esc(u.closeReason)}</span>`,
       u.requestId && `x-request-id <span class="mono">${esc(u.requestId)}</span>`,
       u.retryAfter && `retry-after <span class="mono">${esc(u.retryAfter)}</span>`,
       u.itemRefs && `item_reference 兼容（${joinDot([

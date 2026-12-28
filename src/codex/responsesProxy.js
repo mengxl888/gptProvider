@@ -25,6 +25,9 @@ const WS_CONNECT_TIMEOUT_MS = 15_000;
 // 并在空闲期间每 45 秒发送一次 RFC 6455 Ping 保活，防止代理/NAT/Cloudflare 提前断开半开 TCP 隧道。
 export const WS_IDLE_TTL_MS = 15 * 60_000;
 export const WS_IDLE_PING_MS = 45_000;
+// 活跃回合静默等待上游事件期间（如高推理思考、大上下文预填充）同样定期发 RFC 6455 Ping，
+// 防止代理或 Cloudflare 按无数据空闲超时切断尚未出字的长连接。
+export const WS_ACTIVE_PING_MS = 30_000;
 const WS_POOL_MAX = 64;
 const WS_MAX_IDLE_PER_KEY = 4;
 const STATELESS_WS_POOL_THREAD = '__stateless__';
@@ -149,7 +152,7 @@ export function canUseNativeResponses(body) {
 }
 
 export class CodexResponsesProxy {
-  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl, httpUrl = RESPONSES_URL, wsUrl, itemRefCache = new ItemReferenceCache() }) {
+  constructor({ accounts, store, codex, fetchImpl = fetch, WebSocketImpl, httpUrl = RESPONSES_URL, wsUrl, itemRefCache = new ItemReferenceCache(), streamHoldMs = 15_000, wsActivePingMs = WS_ACTIVE_PING_MS }) {
     this.accounts = accounts;
     this.store = store;
     this.codex = codex;
@@ -166,6 +169,8 @@ export class CodexResponsesProxy {
     this.turnStates = new Map();
     this.priorityDowngrades = new Map();
     this.itemRefCache = itemRefCache;
+    this.streamHoldMs = streamHoldMs;
+    this.wsActivePingMs = wsActivePingMs;
   }
 
   closeSessions() {
@@ -270,16 +275,21 @@ export class CodexResponsesProxy {
       diag.tier.plan = clip(account.planType, 20);
     }
     let tracker = null;
+    let wsState = null;
 
     const abort = new AbortController();
     const onClose = () => {
       if (res.writableFinished) return;
       abort.abort();
-      const lastEventAt = tracker?.lastEventAt;
+      const activeTracker = wsState?.tracker ?? tracker;
+      const lastEventAt = activeTracker?.lastEventAt;
       diag.atClose = {
-        ms: ms(), phase: diag.phase, events: tracker?.events ?? 0,
-        lastEvent: tracker?.lastEvent ?? null, sinceLastEventMs: lastEventAt ? Date.now() - lastEventAt : null,
-        lastItemDone: tracker?.itemKinds.at(-1) ?? null, openItem: tracker?.openItem ?? null,
+        ms: ms(), phase: diag.phase, headersSent: Boolean(res.headersSent),
+        events: activeTracker?.events ?? 0,
+        lastEvent: activeTracker?.lastEvent ?? null,
+        sinceLastEventMs: lastEventAt ? Date.now() - lastEventAt : null,
+        lastItemDone: activeTracker?.itemKinds.at(-1) ?? null,
+        openItem: activeTracker?.openItem ?? null,
       };
       rememberAbort(threadKey, req.log, client.turnId, inputItems);
     };
@@ -331,7 +341,7 @@ export class CodexResponsesProxy {
       const useWebSocket = Boolean(wsImpl) && transport !== 'http';
       const allowHttpFallback = transport === 'auto';
       if (useWebSocket) {
-        const wsState = { tracker: null, stream: null, forwardedFailure: false };
+        wsState = { tracker: null, stream: null, forwardedFailure: false };
         const payloadState = { payload };
         try {
           await this.#runWebSocket({
@@ -492,12 +502,15 @@ export class CodexResponsesProxy {
             'content-type': 'text/event-stream; charset=utf-8',
             'cache-control': 'no-cache',
             'x-accel-buffering': 'no',
+          }, {
+            holdMs: this.streamHoldMs,
+            onCommit: () => { diag.committedMs ??= ms(); },
           });
           // DeferredStream 延迟提交响应头期间不发送空事件；提交后定期发注释，
           // 避免下游按空闲超时断开长时间没有正文的 Responses 回合。
           // 上游分片可能停在半个事件中间（tracker.buffer 非空），这时插入注释会拆坏这个事件。
           keepAlive = setInterval(() => {
-            if (stream.committed && !res.destroyed && !tracker.buffer) stream.write(': keep-alive\n\n');
+            if (stream.committed && !res.destroyed && !tracker.buffer) stream.writeComment(': keep-alive\n\n');
           }, KEEP_ALIVE_MS);
           keepAlive.unref?.();
         }
@@ -759,307 +772,369 @@ export class CodexResponsesProxy {
     allowPriorityAutoStandard = false,
   }) {
     let retriedStale = false;
+    let retriedFresh = false;
     let refreshedAuth = false;
     let retriedOverload = false;
+    let wsStream = null;
+    let wsKeepAlive = null;
 
-    for (;;) {
-      const activePayload = payloadState.payload;
-      const poolThread = threadKey || STATELESS_WS_POOL_THREAD;
-      const wsKey = !fastCheck ? `${account.id}\0${account.proxy || 'direct'}\0${poolThread}\0${activePayload.service_tier || 'auto'}` : null;
-      const routingScope = this.#routingScope(account, activePayload.service_tier);
-      const auth = authState.auth;
-      req.log?.upstreamRequest?.({ userAgent, userAgentRewritten, systemMessagesConverted });
-      diag.phase = 'connecting';
-      diag.transport = 'websocket';
-      diag.attempts++;
-      diag.requestMs ??= ms();
-      let entry = wsKey ? this.wsPool.checkout(wsKey, auth.accessToken) : null;
-      const reused = Boolean(entry);
-      const syntheticSessionId = (!fastCheck && !threadKey) ? (entry?.syntheticSessionId || randomUUID()) : null;
-      const effectiveClientHeaders = syntheticSessionId
-        ? withSyntheticSessionHeaders(clientHeaders, syntheticSessionId)
-        : clientHeaders;
-      const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, this.httpUrl);
-      const headers = this.#wsHeaders(effectiveClientHeaders, auth, userAgent, activePayload, routing.header, sessionTurnState, {
-        installationId,
-        pinInstallationId,
-        sanitizeDeviceMetadata,
-      });
-      diag.wire = {
-        originator: headers.originator,
-        version: clip(headers.version, 40),
-        routingHint: clip(headers['x-codex-routing-hint'], 120),
-        installationId: Boolean(headers['x-codex-installation-id']),
-      };
-      diag.routing = { sent: routing.names, received: [], cfRay: null };
-
-      if (!entry) {
-        try {
-          entry = await openWebSocket(
-            wsImpl,
-            this.wsUrl,
-            headers,
-            abort.signal,
-            fastCheck ? FAST_CHECK_TIMEOUT_MS : WS_CONNECT_TIMEOUT_MS,
-            auth.accessToken,
-            account.proxy || null,
-            syntheticSessionId,
-          );
-        } catch (err) {
-          if (!abort.signal.aborted && !res.destroyed && err?.upstreamStatus === 401) {
-            if (!fastCheck && !refreshedAuth) {
-              refreshedAuth = true;
-              try {
-                authState.auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
-              } catch (refreshErr) {
-                if (refreshErr?.code === 'responses_auth_unavailable') {
-                  this.accounts.markAuthInvalidated?.(account.id, refreshErr.message);
-                }
-                throw refreshErr;
-              }
-              secrets.push(authState.auth.accessToken);
-              continue;
-            }
-            const reason = err.upstreamMessage || err.message || '账号登录凭据已失效，请重新登录';
-            this.accounts.markAuthInvalidated?.(account.id, reason);
-            const authErr = httpError(503, reason, 'account_auth_failed');
-            authErr.upstreamStatus = 401;
-            if (err.upstreamCode) authErr.upstreamCode = err.upstreamCode;
-            throw authErr;
-          }
-          if (!abort.signal.aborted && !res.destroyed) {
-            const rawRa = err?.handshakeHeaders?.['retry-after'];
-            const ra = Array.isArray(rawRa) ? rawRa[0] : rawRa;
-            if (ra != null && String(ra).trim()) {
-              err.retryAfter = String(ra).trim();
-              diag.retryAfter = clip(err.retryAfter, 40);
-            }
-            if (err?.upstreamStatus === 503 || err?.upstreamStatus === 429) {
-              diag.status = err.upstreamStatus;
-              err.status ||= err.upstreamStatus;
-              err.code ||= err.upstreamCode || (err.upstreamStatus === 429 ? 'rate_limit_exceeded' : 'server_is_overloaded');
-              if (err.upstreamStatus === 503 && allowPriorityAutoStandard && activePayload.service_tier === 'priority') {
-                this.#markPriorityDowngraded(account.id, activePayload.model, 'overloaded');
-              }
-            }
-            err.wsFallbackable = true;
-          }
-          throw err;
+    const resetStreamForRetry = () => {
+      // 响应头因保活提前发出但尚未向客户端写出任何 SSE 事件时，保留当前 wsStream 供重试无缝续写；
+      // 响应头尚未发出时先关闭定时器，避免重试握手期间提前提交响应头而阻断外层换号/回退。
+      if (wsStream && !wsStream.committed) {
+        wsStream.close();
+        if (wsKeepAlive) {
+          clearInterval(wsKeepAlive);
+          wsKeepAlive = null;
         }
+        wsStream = null;
+        wsState.stream = null;
       }
-      diag.wsReused = reused;
-      diag.status = 101;
-      diag.headersMs = ms();
+      wsState.tracker = null;
+    };
 
-      const wsTracker = new ResponsesTracker({ secrets });
-      wsState.tracker = wsTracker;
-      wsState.forwardedFailure = false;
-      diag.phase = 'waiting_output';
-
-      let wsStream = null;
-      let wsKeepAlive = null;
-      if (body.stream) {
-        wsStream = new DeferredStream(res, {
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache',
-          'x-accel-buffering': 'no',
+    try {
+      for (;;) {
+        const activePayload = payloadState.payload;
+        const poolThread = threadKey || STATELESS_WS_POOL_THREAD;
+        const wsKey = !fastCheck ? `${account.id}\0${account.proxy || 'direct'}\0${poolThread}\0${activePayload.service_tier || 'auto'}` : null;
+        const routingScope = this.#routingScope(account, activePayload.service_tier);
+        const auth = authState.auth;
+        req.log?.upstreamRequest?.({ userAgent, userAgentRewritten, systemMessagesConverted });
+        diag.phase = 'connecting';
+        diag.transport = 'websocket';
+        diag.attempts++;
+        diag.requestMs ??= ms();
+        let entry = wsKey ? this.wsPool.checkout(wsKey, auth.accessToken) : null;
+        const reused = Boolean(entry);
+        const syntheticSessionId = (!fastCheck && !threadKey) ? (entry?.syntheticSessionId || randomUUID()) : null;
+        const effectiveClientHeaders = syntheticSessionId
+          ? withSyntheticSessionHeaders(clientHeaders, syntheticSessionId)
+          : clientHeaders;
+        const routing = fastCheck ? { names: [] } : this.routingCookies.get(routingScope, this.httpUrl);
+        const headers = this.#wsHeaders(effectiveClientHeaders, auth, userAgent, activePayload, routing.header, sessionTurnState, {
+          installationId,
+          pinInstallationId,
+          sanitizeDeviceMetadata,
         });
-        wsKeepAlive = setInterval(() => {
-          if (wsStream.committed && !res.destroyed) wsStream.write(': keep-alive\n\n');
-        }, KEEP_ALIVE_MS);
-        wsKeepAlive.unref?.();
-      }
-      wsState.stream = wsStream;
+        diag.wire = {
+          originator: headers.originator,
+          version: clip(headers.version, 40),
+          routingHint: clip(headers['x-codex-routing-hint'], 120),
+          installationId: Boolean(headers['x-codex-installation-id']),
+        };
+        diag.routing = { sent: routing.names, received: [], cfRay: null };
 
-      const pump = attachWsTurn(entry, abort.signal);
-      let recycled = false;
-      try {
+        if (!entry) {
+          try {
+            entry = await openWebSocket(
+              wsImpl,
+              this.wsUrl,
+              headers,
+              abort.signal,
+              fastCheck ? FAST_CHECK_TIMEOUT_MS : WS_CONNECT_TIMEOUT_MS,
+              auth.accessToken,
+              account.proxy || null,
+              syntheticSessionId,
+            );
+          } catch (err) {
+            if (!abort.signal.aborted && !res.destroyed && err?.upstreamStatus === 401) {
+              if (!fastCheck && !refreshedAuth) {
+                refreshedAuth = true;
+                try {
+                  authState.auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+                } catch (refreshErr) {
+                  if (refreshErr?.code === 'responses_auth_unavailable') {
+                    this.accounts.markAuthInvalidated?.(account.id, refreshErr.message);
+                  }
+                  throw refreshErr;
+                }
+                secrets.push(authState.auth.accessToken);
+                continue;
+              }
+              const reason = err.upstreamMessage || err.message || '账号登录凭据已失效，请重新登录';
+              this.accounts.markAuthInvalidated?.(account.id, reason);
+              const authErr = httpError(503, reason, 'account_auth_failed');
+              authErr.upstreamStatus = 401;
+              if (err.upstreamCode) authErr.upstreamCode = err.upstreamCode;
+              throw authErr;
+            }
+            if (!abort.signal.aborted && !res.destroyed) {
+              const rawRa = err?.handshakeHeaders?.['retry-after'];
+              const ra = Array.isArray(rawRa) ? rawRa[0] : rawRa;
+              if (ra != null && String(ra).trim()) {
+                err.retryAfter = String(ra).trim();
+                diag.retryAfter = clip(err.retryAfter, 40);
+              }
+              if (err?.upstreamStatus === 503 || err?.upstreamStatus === 429) {
+                diag.status = err.upstreamStatus;
+                err.status ||= err.upstreamStatus;
+                err.code ||= err.upstreamCode || (err.upstreamStatus === 429 ? 'rate_limit_exceeded' : 'server_is_overloaded');
+                if (err.upstreamStatus === 503 && allowPriorityAutoStandard && activePayload.service_tier === 'priority') {
+                  this.#markPriorityDowngraded(account.id, activePayload.model, 'overloaded');
+                }
+              }
+              err.wsFallbackable = true;
+            }
+            throw err;
+          }
+        }
+        diag.wsReused = reused;
+        diag.status = 101;
+        diag.headersMs = ms();
+
+        const wsTracker = new ResponsesTracker({ secrets });
+        wsState.tracker = wsTracker;
+        wsState.forwardedFailure = false;
+        diag.phase = 'waiting_output';
+
+        if (body.stream && !wsStream) {
+          wsStream = new DeferredStream(res, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+            'x-accel-buffering': 'no',
+          }, {
+            holdMs: this.streamHoldMs,
+            onCommit: () => { diag.committedMs ??= ms(); },
+          });
+          wsKeepAlive = setInterval(() => {
+            if (wsStream.committed && !res.destroyed) wsStream.writeComment(': keep-alive\n\n');
+          }, KEEP_ALIVE_MS);
+          wsKeepAlive.unref?.();
+        }
+        wsState.stream = wsStream;
+
+        const pump = attachWsTurn(entry, abort.signal);
+        let activePing = null;
+        let lastPingOrMsgAt = Date.now();
+        let recycled = false;
         try {
-          entry.ws.send(JSON.stringify(wsCreateFrame(activePayload, effectiveClientHeaders, sessionTurnState, {
+          const frameText = JSON.stringify(wsCreateFrame(activePayload, effectiveClientHeaders, sessionTurnState, {
             installationId,
             pinInstallationId,
             sanitizeDeviceMetadata,
             originator: headers.originator,
-          })));
-        } catch (sendErr) {
-          throw Object.assign(new Error(`WebSocket 发送失败：${sendErr.message}`), { wsTransportError: true });
-        }
-
-        for await (const rawText of pump.messages) {
-          resetIdle();
-          diag.bytes += Buffer.byteLength(rawText, 'utf8');
-          diag.firstChunkMs ??= ms();
-          const eventType = wsTracker.feedMessage(rawText);
-          if (wsTracker.requestId) diag.requestId = clip(wsTracker.requestId, 80);
-          if (!fastCheck && wsTracker.turnState) {
-            sessionTurnState = this.#saveTurnState(account.id, turnStateScope, wsTracker.turnState, lockTurnStateOnce);
-          }
-          if (!fastCheck && wsTracker.pendingRateLimits.length > 0) {
-            for (const snap of wsTracker.pendingRateLimits.splice(0)) {
-              this.accounts.observeRateLimits?.(account.id, snap);
+          }));
+          try {
+            if (entry.ws instanceof ProxiedWebSocket) {
+              entry.ws.send(frameText, (writeErr) => {
+                if (!writeErr) diag.wsSendMs = ms();
+              });
+            } else {
+              entry.ws.send(frameText);
             }
-          }
-          if (wsStream && !wsStream.committed) {
-            Object.assign(wsStream.headers, wsTracker.safeResponseHeaders);
+          } catch (sendErr) {
+            throw Object.assign(new Error(`WebSocket 发送失败：${sendErr.message}`), { wsTransportError: true });
           }
 
-          const observedResponseId = wsTracker.response?.id || wsTracker.initial?.id;
-          if (observedResponseId) req.log?.responseId?.(observedResponseId);
-          const failure = wsTracker.failure;
-          if (wsTracker.output && diag.firstOutputMs == null) {
-            diag.firstOutputMs = ms();
-            req.log?.firstToken?.();
+          if (this.wsActivePingMs > 0 && typeof entry.ws.ping === 'function') {
+            const tickMs = Math.max(10, Math.min(this.wsActivePingMs, 15_000));
+            activePing = setInterval(() => {
+              if (!entry.isOpen() || abort.signal.aborted) return;
+              // 大请求体仍在向代理/上游冲刷期间不插队发 Ping；仅在发送缓冲清空后静默等待上游时保活。
+              if ((entry.ws.bufferedAmount || 0) > 0) return;
+              if (Date.now() - lastPingOrMsgAt < this.wsActivePingMs) return;
+              lastPingOrMsgAt = Date.now();
+              try { entry.ws.ping(); } catch {}
+            }, tickMs);
+            activePing.unref?.();
           }
-          if (!body.stream && wsTracker.error) {
-            throw this.#classifyWsFailure(wsTracker.error, req, wsTracker, wsStream);
-          }
-          if (WS_INTERNAL_EVENTS.has(eventType)) {
-            continue;
-          }
-          if (body.stream) {
-            if (res.destroyed) throw abortedError();
-            if (!wsStream.committed && failure && !wsTracker.failureAfterOutput) {
-              throw this.#classifyWsFailure(failure, req, wsTracker, wsStream);
+
+          for await (const rawText of pump.messages) {
+            resetIdle();
+            lastPingOrMsgAt = Date.now();
+            diag.bytes += Buffer.byteLength(rawText, 'utf8');
+            diag.firstChunkMs ??= ms();
+            const eventType = wsTracker.feedMessage(rawText);
+            if (wsTracker.requestId) diag.requestId = clip(wsTracker.requestId, 80);
+            if (!fastCheck && wsTracker.turnState) {
+              sessionTurnState = this.#saveTurnState(account.id, turnStateScope, wsTracker.turnState, lockTurnStateOnce);
             }
-            const frame = formatSseFrame(eventType, rawText);
-            if (!(wsTracker.output ? wsStream.write(frame) : wsStream.hold(frame))) {
-              const waitStarted = Date.now();
-              diag.drainWaits = (diag.drainWaits || 0) + 1;
-              try {
-                await once(res, 'drain', { signal: abort.signal });
-              } finally {
-                diag.drainMs = (diag.drainMs || 0) + Date.now() - waitStarted;
+            if (!fastCheck && wsTracker.pendingRateLimits.length > 0) {
+              for (const snap of wsTracker.pendingRateLimits.splice(0)) {
+                this.accounts.observeRateLimits?.(account.id, snap);
               }
             }
-            if (wsStream.committed) {
-              diag.committedMs ??= ms();
-              diag.phase = 'streaming';
+            if (wsStream && !wsStream.committed) {
+              Object.assign(wsStream.headers, wsTracker.safeResponseHeaders);
+            }
+
+            const observedResponseId = wsTracker.response?.id || wsTracker.initial?.id;
+            if (observedResponseId) req.log?.responseId?.(observedResponseId);
+            const failure = wsTracker.failure;
+            if (wsTracker.output && diag.firstOutputMs == null) {
+              diag.firstOutputMs = ms();
+              req.log?.firstToken?.();
+            }
+            if (!body.stream && wsTracker.error) {
+              throw this.#classifyWsFailure(wsTracker.error, req, wsTracker, wsStream);
+            }
+            if (WS_INTERNAL_EVENTS.has(eventType)) {
+              continue;
+            }
+            if (body.stream) {
+              if (res.destroyed) throw abortedError();
+              if (!wsStream.dataWritten && failure && !wsTracker.failureAfterOutput) {
+                throw this.#classifyWsFailure(failure, req, wsTracker, wsStream);
+              }
+              const frame = formatSseFrame(eventType, rawText);
+              if (!(wsTracker.output ? wsStream.write(frame) : wsStream.hold(frame))) {
+                const waitStarted = Date.now();
+                diag.drainWaits = (diag.drainWaits || 0) + 1;
+                try {
+                  await once(res, 'drain', { signal: abort.signal });
+                } finally {
+                  diag.drainMs = (diag.drainMs || 0) + Date.now() - waitStarted;
+                }
+              }
+              if (wsStream.committed) {
+                diag.committedMs ??= ms();
+                if (wsStream.dataWritten) diag.phase = 'streaming';
+              }
+            }
+            if (wsTracker.failure && wsStream?.dataWritten) {
+              wsState.forwardedFailure = Boolean(wsTracker.error);
+              diag.phase = 'terminal';
+              diag.terminalMs = ms();
+              break;
+            }
+            if (wsTracker.response) {
+              diag.phase = 'terminal';
+              diag.terminalMs = ms();
+              break;
             }
           }
-          if (wsTracker.failure && wsStream?.committed) {
-            wsState.forwardedFailure = Boolean(wsTracker.error);
-            diag.phase = 'terminal';
-            diag.terminalMs = ms();
-            break;
-          }
-          if (wsTracker.response) {
-            diag.phase = 'terminal';
-            diag.terminalMs = ms();
-            break;
-          }
-        }
 
-        if (!wsTracker.response && !wsState.forwardedFailure) {
-          if (abort.signal.aborted) {
-            throw res.destroyed ? abortedError() : new Error('Codex Responses 上游响应超时');
+          if (!wsTracker.response && !wsState.forwardedFailure) {
+            if (abort.signal.aborted) {
+              throw res.destroyed ? abortedError() : new Error('Codex Responses 上游响应超时');
+            }
+            const closeErr = pump.error || new Error('Codex Responses WebSocket 连接在完成前关闭');
+            diag.closeReason = clip(closeErr.message, 200);
+            if (closeErr.wsCloseCode != null) diag.wsCloseCode = closeErr.wsCloseCode;
+            if (!wsStream?.dataWritten && !wsTracker.output) {
+              throw Object.assign(closeErr, { wsTransportError: true });
+            }
+            throw httpError(502, 'Codex Responses 上游连接中断', 'upstream_disconnected');
           }
-          const closeErr = pump.error || new Error('Codex Responses WebSocket 连接在完成前关闭');
-          if (!wsStream?.committed && !wsTracker.output) {
-            throw Object.assign(closeErr, { wsTransportError: true });
-          }
-          throw httpError(502, 'Codex Responses 上游连接中断', 'upstream_disconnected');
-        }
 
-        wsTracker.finish();
-        const tierMismatch = activePayload.service_tier && wsTracker.terminalTier !== activePayload.service_tier;
-        if (!fastCheck && tierMismatch) this.routingCookies.clear(routingScope);
-        let checkinKey = wsKey;
-        if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && tierMismatch && wsTracker.terminalTier) {
-          // 上游将 priority 降级回标准档（例如 Plus 账号）：记住该 (账号, 模型) 4 小时内改走标准档，
-          // 并把已建在标准池的健康 WebSocket 直接放入标准档连接池供下一回合立即复用。
-          this.#markPriorityDowngraded(account.id, activePayload.model, 'terminal_downgraded');
-          checkinKey = `${account.id}\0${account.proxy || 'direct'}\0${poolThread}\0auto`;
-        }
-        const canRecycle = Boolean(checkinKey) && !fastCheck && !abort.signal.aborted
-          && (!tierMismatch || checkinKey !== wsKey)
-          && wsTracker.response?.status === 'completed' && !wsTracker.error && entry.isOpen();
-        if (canRecycle) {
+          wsTracker.finish();
+          delete diag.closeReason;
+          delete diag.wsCloseCode;
+          const tierMismatch = activePayload.service_tier && wsTracker.terminalTier !== activePayload.service_tier;
+          if (!fastCheck && tierMismatch) this.routingCookies.clear(routingScope);
+          let checkinKey = wsKey;
+          if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && tierMismatch && wsTracker.terminalTier) {
+            // 上游将 priority 降级回标准档（例如 Plus 账号）：记住该 (账号, 模型) 4 小时内改走标准档，
+            // 并把已建在标准池的健康 WebSocket 直接放入标准档连接池供下一回合立即复用。
+            this.#markPriorityDowngraded(account.id, activePayload.model, 'terminal_downgraded');
+            checkinKey = `${account.id}\0${account.proxy || 'direct'}\0${poolThread}\0auto`;
+          }
+          const canRecycle = Boolean(checkinKey) && !fastCheck && !abort.signal.aborted
+            && (!tierMismatch || checkinKey !== wsKey)
+            && wsTracker.response?.status === 'completed' && !wsTracker.error && entry.isOpen();
+          if (canRecycle) {
+            pump.detach();
+            this.wsPool.checkin(checkinKey, entry);
+            recycled = true;
+          }
+          return;
+        } catch (err) {
           pump.detach();
-          this.wsPool.checkin(checkinKey, entry);
-          recycled = true;
-        }
-        return;
-      } catch (err) {
-        pump.detach();
-        // 下游已主动中断且本回合已拿到 response_id、尚未结束时，向 WebSocket 发生命周期中断指令，避免上游继续空跑消耗额度
-        if (abort.signal.aborted && !recycled && wsTracker.responseId && !wsTracker.response && entry.isOpen()) {
-          try {
-            entry.ws.send(JSON.stringify({
-              type: 'response.interrupt',
-              response_id: wsTracker.responseId,
-              mode: 'discard_partial_items',
-            }));
-          } catch {}
-        }
-        if (!recycled) entry.close();
-        if (wsKeepAlive) { clearInterval(wsKeepAlive); wsKeepAlive = null; }
+          if (activePing) {
+            clearInterval(activePing);
+            activePing = null;
+          }
+          // 下游已主动中断且本回合已拿到 response_id、尚未结束时，向 WebSocket 发生命周期中断指令，避免上游继续空跑消耗额度
+          if (abort.signal.aborted && !recycled && wsTracker.responseId && !wsTracker.response && entry.isOpen()) {
+            try {
+              entry.ws.send(JSON.stringify({
+                type: 'response.interrupt',
+                response_id: wsTracker.responseId,
+                mode: 'discard_partial_items',
+              }));
+            } catch {}
+          }
+          if (!recycled) entry.close();
 
-        const beforeOutput = !wsStream?.committed && !wsTracker.output && !abort.signal.aborted && !res.destroyed;
-        if (beforeOutput && !fastCheck && err?.upstreamStatus === 401 && !refreshedAuth) {
-          refreshedAuth = true;
-          wsStream?.close();
-          wsState.stream = null;
-          wsState.tracker = null;
-          try {
-            authState.auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
-          } catch (refreshErr) {
-            if (refreshErr?.code === 'responses_auth_unavailable') {
-              this.accounts.markAuthInvalidated?.(account.id, refreshErr.message);
+          const beforeClientData = !wsStream?.dataWritten && !wsTracker.output && !abort.signal.aborted && !res.destroyed;
+          const beforeHeaders = !wsStream?.committed && beforeClientData;
+          if (beforeClientData && !fastCheck && err?.upstreamStatus === 401 && !refreshedAuth) {
+            refreshedAuth = true;
+            resetStreamForRetry();
+            try {
+              authState.auth = await this.accounts.responsesAuth(account.id, { rejectedToken: auth.accessToken });
+            } catch (refreshErr) {
+              if (refreshErr?.code === 'responses_auth_unavailable') {
+                this.accounts.markAuthInvalidated?.(account.id, refreshErr.message);
+              }
+              throw refreshErr;
             }
-            throw refreshErr;
-          }
-          secrets.push(authState.auth.accessToken);
-          continue;
-        }
-        if (err?.upstreamStatus === 401 && (refreshedAuth || err?.code === 'token_revoked')) {
-          this.accounts.markAuthInvalidated?.(account.id, err.message);
-        }
-        if (err?.retryAfter != null && String(err.retryAfter).trim()) {
-          diag.retryAfter = clip(String(err.retryAfter).trim(), 40);
-        }
-        if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && isOverloaded(err, err.status)) {
-          this.#markPriorityDowngraded(account.id, activePayload.model, 'overloaded');
-        }
-        if (beforeOutput && !fastCheck && !req.accountRetry?.overloadInPlace && isOverloaded(err, err.status) && !retriedOverload) {
-          retriedOverload = true;
-          if (allowPriorityAutoStandard && activePayload.service_tier === 'priority') {
-            const { service_tier: _dropped, ...rest } = activePayload;
-            payloadState.payload = routingFieldsFirst(rest);
-            diag.tier.sent = null;
-            diag.priorityAutoStandard = true;
-          }
-          const waited = await waitForOverloadRetry({
-            get: (name) => (String(name).toLowerCase() === 'retry-after' ? err.retryAfter ?? null : null),
-          }, abort.signal);
-          if (waited) {
-            wsStream?.close();
-            wsState.stream = null;
-            wsState.tracker = null;
+            secrets.push(authState.auth.accessToken);
             continue;
           }
-        }
-        const recoverableWsCode = WS_RECOVERABLE_ERROR_CODES.has(err?.code);
-        const canRetryFresh = reused && !retriedStale && beforeOutput
-          && (err?.wsTransportError || recoverableWsCode)
-          && (wsTracker.events === 0 || recoverableWsCode);
-        if (canRetryFresh) {
-          wsStream?.close();
-          wsState.stream = null;
-          wsState.tracker = null;
-          retriedStale = true;
-          continue;
-        }
-        if ((err?.wsTransportError || recoverableWsCode) && beforeOutput) {
-          err.wsFallbackable = true;
-        }
-        throw err;
-      } finally {
-        if (wsKeepAlive) clearInterval(wsKeepAlive);
-        if (!recycled) {
-          pump.detach();
-          entry.close();
+          if (err?.upstreamStatus === 401 && (refreshedAuth || err?.code === 'token_revoked')) {
+            this.accounts.markAuthInvalidated?.(account.id, err.message);
+          }
+          if (err?.retryAfter != null && String(err.retryAfter).trim()) {
+            diag.retryAfter = clip(String(err.retryAfter).trim(), 40);
+          }
+          if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && isOverloaded(err, err.status)) {
+            this.#markPriorityDowngraded(account.id, activePayload.model, 'overloaded');
+          }
+          // 响应头尚未发出且开启了外层换号时，把 503 交给 failover.js 处理；
+          // 若响应头已因保活发出（外层无法再换号），但尚未写出任何 SSE 事件，则在本连接内短暂等待后重试一次。
+          const allowInlineOverload = !req.accountRetry?.overloadInPlace || Boolean(wsStream?.committed);
+          if (beforeClientData && !fastCheck && allowInlineOverload && isOverloaded(err, err.status) && !retriedOverload) {
+            retriedOverload = true;
+            if (allowPriorityAutoStandard && activePayload.service_tier === 'priority') {
+              const { service_tier: _dropped, ...rest } = activePayload;
+              payloadState.payload = routingFieldsFirst(rest);
+              diag.tier.sent = null;
+              diag.priorityAutoStandard = true;
+            }
+            const waited = await waitForOverloadRetry({
+              get: (name) => (String(name).toLowerCase() === 'retry-after' ? err.retryAfter ?? null : null),
+            }, abort.signal);
+            if (waited) {
+              resetStreamForRetry();
+              continue;
+            }
+          }
+          const recoverableWsCode = WS_RECOVERABLE_ERROR_CODES.has(err?.code);
+          const canRetryStale = reused && !retriedStale && beforeClientData
+            && (err?.wsTransportError || recoverableWsCode)
+            && (wsTracker.events === 0 || recoverableWsCode);
+          if (canRetryStale) {
+            resetStreamForRetry();
+            retriedStale = true;
+            continue;
+          }
+          const canRetryFresh = !reused && !retriedFresh && !fastCheck && beforeClientData
+            && err?.wsTransportError && wsTracker.events === 0
+            && err?.code !== 'proxy_error' && err?.upstreamStatus == null;
+          if (canRetryFresh) {
+            resetStreamForRetry();
+            retriedFresh = true;
+            continue;
+          }
+          if ((err?.wsTransportError || recoverableWsCode) && beforeHeaders) {
+            err.wsFallbackable = true;
+          }
+          if (err?.wsTransportError && res.headersSent && !err.status) {
+            throw httpError(502, 'Codex Responses 上游连接中断', 'upstream_disconnected');
+          }
+          throw err;
+        } finally {
+          if (activePing) clearInterval(activePing);
+          if (!recycled) {
+            pump.detach();
+            entry.close();
+          }
         }
       }
+    } finally {
+      if (wsKeepAlive) clearInterval(wsKeepAlive);
     }
   }
 
@@ -1668,7 +1743,11 @@ function attachWsTurn(entry, signal) {
     if (rawErr?.code === 'proxy_error') {
       error ||= rawErr;
     } else {
-      error ||= new Error(`WebSocket 错误：${rawErr?.message || event?.message || '连接中断'}`);
+      const errCode = rawErr?.code ? ` (${rawErr.code})` : '';
+      error ||= Object.assign(
+        new Error(`WebSocket 错误：${rawErr?.message || event?.message || '连接中断'}${errCode}`),
+        rawErr?.code ? { wsSocketError: rawErr.code } : {},
+      );
     }
     done = true;
     wake();
@@ -1676,7 +1755,12 @@ function attachWsTurn(entry, signal) {
   const onClose = (event) => {
     if (detached || done) return;
     entry.open = false;
-    error ||= new Error(`WebSocket 连接关闭（${event?.code ?? ''}${event?.reason ? ` ${event.reason}` : ''}）`);
+    const closeCode = Number.isInteger(event?.code) ? event.code : null;
+    const reason = event?.reason ? ` ${event.reason}` : '';
+    error ||= Object.assign(
+      new Error(`WebSocket 连接关闭（${closeCode ?? ''}${reason}）`),
+      closeCode != null ? { wsCloseCode: closeCode } : {},
+    );
     done = true;
     wake();
   };
@@ -2115,9 +2199,15 @@ function rememberAbort(threadKey, entry, turnId, items) {
 function linkFollowUp(entry, threadKey, startedAt, turnId, items) {
   const prev = threadKey && recentAborts.get(threadKey);
   if (!prev) return;
-  recentAborts.delete(threadKey);
   const gapMs = startedAt - prev.at;
-  if (gapMs > FOLLOW_UP_WINDOW_MS) return;
+  if (gapMs > FOLLOW_UP_WINDOW_MS) {
+    recentAborts.delete(threadKey);
+    return;
+  }
+  // 当前请求在上一个请求断开前就已经发起（例如大请求体读取耗时很长、并发重叠），
+  // 不算“断开后的后续请求”，避免记录负间隔并保留 recentAborts 给真正断开后发起的请求。
+  if (gapMs < 0) return;
+  recentAborts.delete(threadKey);
   const link = {
     gapMs,
     sameTurn: prev.turnId && turnId ? prev.turnId === turnId : null,
