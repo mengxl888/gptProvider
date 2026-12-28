@@ -1203,9 +1203,7 @@ export class CodexResponsesProxy {
     const headers = this.#headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState, opts);
     delete headers['content-type'];
     delete headers.accept;
-    const beta = typeof headers['openai-beta'] === 'string' ? headers['openai-beta'].trim() : '';
-    headers['openai-beta'] = !beta ? WEBSOCKET_BETA
-      : beta.includes('responses_websockets=') ? beta : `${beta}, ${WEBSOCKET_BETA}`;
+    headers['openai-beta'] = wsBetaHeader(headers['openai-beta']);
     return headers;
   }
 
@@ -1490,6 +1488,19 @@ function withSyntheticSessionHeaders(clientHeaders = {}, syntheticSessionId) {
     ...(hasThread ? {} : { 'thread-id': syntheticSessionId }),
     ...(hasReqId ? {} : { 'x-client-request-id': syntheticSessionId }),
   };
+}
+
+// WebSocket v2 握手必须携带与本网关帧协议一致的 responses_websockets=2026-02-06：
+// 1. 下游 HTTP 客户端常发 `openai-beta: responses=experimental`（HTTP 专用），若拼接进 WS 握手头，
+//    ChatGPT 后端会在返回 codex.response.metadata 后立即以 RFC 6455 1011 关闭连接；
+// 2. 下游若带旧版 `responses_websockets=2026-02-04`，上游会以 HTTP 426 拒绝握手。
+export function wsBetaHeader(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return WEBSOCKET_BETA;
+  const extras = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part && !/^responses(?:_websockets)?=/i.test(part));
+  return [...extras, WEBSOCKET_BETA].join(', ');
 }
 
 function formatSseFrame(eventType, rawJson) {

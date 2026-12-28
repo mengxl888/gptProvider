@@ -899,3 +899,39 @@ test('active WebSocket turn sends periodic Ping keepalives while silent and skip
   assert.ok(activeWs);
   proxy.closeSessions();
 });
+
+test('WebSocket handshake strips HTTP-only responses=experimental and upgrades legacy responses_websockets beta headers', async () => {
+  const { FakeWebSocket, sockets } = createMockWebSocketClass({
+    onSend(ws) {
+      for (const ev of completedEvents('resp_beta_clean', 'default', 'ok')) {
+        queueMicrotask(() => ws.emitJson(ev));
+      }
+    },
+  });
+  const h = wsHarness({ WebSocketImpl: FakeWebSocket });
+
+  // 1. HTTP-only `responses=experimental` must not be concatenated with responses_websockets (which causes upstream WS close 1011)
+  await h.proxy.handle(
+    request({ 'thread-id': 'thr-beta-1', 'openai-beta': 'responses=experimental' }),
+    new ResponseSink(),
+    toolBody({ stream: false }),
+  );
+  assert.equal(sockets[0].options.headers['openai-beta'], 'responses_websockets=2026-02-06');
+
+  // 2. Legacy `responses_websockets=2026-02-04` must be upgraded to 2026-02-06 instead of causing HTTP 426
+  await h.proxy.handle(
+    request({ 'thread-id': 'thr-beta-2', 'openai-beta': 'responses_websockets=2026-02-04' }),
+    new ResponseSink(),
+    toolBody({ stream: false }),
+  );
+  assert.equal(sockets[1].options.headers['openai-beta'], 'responses_websockets=2026-02-06');
+
+  // 3. Unrelated custom beta tokens are preserved alongside responses_websockets=2026-02-06
+  await h.proxy.handle(
+    request({ 'thread-id': 'thr-beta-3', 'openai-beta': 'custom=v1, responses=experimental' }),
+    new ResponseSink(),
+    toolBody({ stream: false }),
+  );
+  assert.equal(sockets[2].options.headers['openai-beta'], 'custom=v1, responses_websockets=2026-02-06');
+  h.proxy.closeSessions();
+});
