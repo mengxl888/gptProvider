@@ -1,4 +1,5 @@
-// 极简 JSON 持久化：data/store.json。写入先写临时文件再改名，避免写一半损坏。
+// 极简 JSON 持久化：data/store.json。写入先写临时文件并 fsync，同时保留 .bak 备份后再原子改名，
+// 避免 XFS/ext4 等文件系统在异常断电或硬重启时出现 0 字节文件导致启动崩溃。
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -49,15 +50,40 @@ export const CHANNELS = ['codex', 'openai'];
 export class Store {
   constructor(dataDir) {
     this.file = path.join(dataDir, 'store.json');
+    this.backupFile = `${this.file}.bak`;
+    this.tmpFile = `${this.file}.tmp`;
     fs.mkdirSync(dataDir, { recursive: true });
     this.data = this.#load();
   }
 
-  #load() {
-    let data = {};
+  #readExisting() {
     if (fs.existsSync(this.file)) {
-      data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const parsed = tryParseJsonFile(this.file);
+      if (parsed.ok) return parsed.data;
+      // 主文件存在但为空或损坏（如宿主机硬重启丢盘缓存）：优先尝试从 .bak / .tmp 自动恢复。
+      for (const candidate of [this.backupFile, this.tmpFile]) {
+        const recovered = tryParseJsonFile(candidate);
+        if (recovered.ok) {
+          const corruptCopy = `${this.file}.corrupt.${Date.now()}`;
+          try { fs.renameSync(this.file, corruptCopy); } catch {}
+          console.warn(`[store] ${path.basename(this.file)} 损坏或为空（${parsed.error.message}），已自动从 ${path.basename(candidate)} 恢复`);
+          return recovered.data;
+        }
+      }
+      throw new Error(`无法读取 ${this.file}（文件为空或 JSON 损坏，且没有可用的备份文件）：${parsed.error.message}`, { cause: parsed.error });
     }
+    for (const candidate of [this.backupFile, this.tmpFile]) {
+      const recovered = tryParseJsonFile(candidate);
+      if (recovered.ok) {
+        console.warn(`[store] ${path.basename(this.file)} 缺失，已自动从 ${path.basename(candidate)} 恢复`);
+        return recovered.data;
+      }
+    }
+    return {};
+  }
+
+  #load() {
+    const data = this.#readExisting();
     data.adminToken ||= `adm-${crypto.randomBytes(24).toString('base64url')}`;
     data.apiKeys ||= [];
     data.accounts ||= [];
@@ -84,10 +110,26 @@ export class Store {
     return data;
   }
 
+  #snapshotBackup() {
+    try {
+      const st = fs.statSync(this.file);
+      if (!st.isFile() || st.size === 0) return;
+      const bakTmp = `${this.backupFile}.tmp`;
+      try { fs.rmSync(bakTmp, { force: true }); } catch {}
+      try {
+        fs.linkSync(this.file, bakTmp);
+      } catch {
+        writeFileDurable(bakTmp, fs.readFileSync(this.file));
+      }
+      fs.renameSync(bakTmp, this.backupFile);
+    } catch {}
+  }
+
   #write(data) {
-    const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
-    fs.renameSync(tmp, this.file);
+    writeFileDurable(this.tmpFile, JSON.stringify(data, null, 2));
+    this.#snapshotBackup();
+    fs.renameSync(this.tmpFile, this.file);
+    fsyncDir(path.dirname(this.file));
   }
 
   save() {
@@ -212,6 +254,44 @@ function validLimit(value) {
 
 function hashKey(key) {
   return crypto.createHash('sha256').update(key).digest('hex');
+}
+
+function tryParseJsonFile(file) {
+  if (!fs.existsSync(file)) return { ok: false, missing: true };
+  try {
+    const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, error: new Error('根对象不是 JSON Object') };
+    }
+    return { ok: true, data };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+function writeFileDurable(file, content) {
+  const fd = fs.openSync(file, 'w');
+  try {
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function fsyncDir(dir) {
+  let fd;
+  try {
+    fd = fs.openSync(dir, 'r');
+    fs.fsyncSync(fd);
+  } catch {
+    // Windows 或部分虚拟文件系统不支持目录 fsync，忽略即可
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
 }
 
 export function safeEqual(a, b) {
