@@ -721,4 +721,13 @@ test('public/admin.html inline JavaScript compiles cleanly without syntax errors
   assert.match(ctx.out.cell1, /共用 IP（\+1）/);
   assert.match(ctx.out.bar1, /共用 IP（\+1）/);
   assert.doesNotMatch(ctx.out.cell3, /共用 IP/);
+
+  // 校验账号一键复制与批量复制控件及逻辑存在且兼容未登录账号（回退复制备注名）
+  assert.match(html, /id="acc-copy-visible"/);
+  assert.match(html, /data-acc="copy"/);
+  const copyHelper = match[1].match(/const accountCopyValue =[\s\S]*?\n\}/);
+  assert.ok(copyHelper, 'accountCopyValue helper exists in public/admin.html');
+  const copyCtx = { icon: () => '' };
+  vm.runInNewContext(`${copyHelper[0]}; this.out = [accountCopyValue({ email: 'u@example.com', label: 'remark' }), accountCopyValue({ email: null, label: 'pending@icloud.com' }), accountCopyValue({ email: '', label: '' })];`, copyCtx);
+  assert.deepEqual([...copyCtx.out], ['u@example.com', 'pending@icloud.com', '']);
 });

@@ -340,10 +340,20 @@ details.notes-box summary { cursor: pointer; color: var(--accent); }
 .acc-compact-table tr.acc-row { cursor: pointer; transition: background .1s; }
 .acc-compact-table tr.acc-row.disabled { opacity: .62; }
 .acc-compact-table tr.acc-row.active td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
-.acc-compact-who { display: flex; flex-direction: column; gap: 2px; min-width: 170px; max-width: 340px; }
-.acc-compact-who .main-line { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text); }
+.acc-compact-who { display: flex; flex-direction: column; gap: 2px; min-width: 190px; max-width: 380px; }
+.acc-compact-who .main-line { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text); min-width: 0; }
 .acc-compact-who .main-line .em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acc-compact-who .sub-line { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-copy-btn { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; margin: -2px -4px; padding: 2px 5px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: background .12s, border-color .12s, color .12s; }
+.acc-copy-btn:hover { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--accent); }
+.acc-copy-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.acc-copy-btn .em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-copy-btn .copy-ico { display: inline-flex; align-items: center; flex: none; color: var(--muted); opacity: .72; transition: color .12s, opacity .12s; }
+.acc-copy-btn .copy-ico svg.i { width: 13px; height: 13px; }
+.acc-copy-btn:hover .copy-ico { color: var(--accent); opacity: 1; }
+.acc-copy-btn.copied, .acc-copy-btn.copied .copy-ico { color: var(--success); opacity: 1; }
+.acc-copy-btn.copied { background: var(--success-soft); border-color: color-mix(in srgb, var(--success) 35%, transparent); }
+.account-top .acc-copy-btn { flex: 1 1 auto; font-weight: 620; }
 .acc-mini-quota { min-width: 124px; max-width: 220px; display: flex; flex-direction: column; gap: 4px; }
 .acc-mini-quota .top { display: flex; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--text-2); }
 .proxy-input-row { display: grid; grid-template-columns: 148px minmax(0, 1fr); gap: 8px; }
@@ -690,6 +700,7 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
             <option value="quota_desc">已用额度从高到低</option>
             <option value="requests_desc">请求量从多到少</option>
           </select>
+          <button type="button" class="btn sm" id="acc-copy-visible" title="一键复制当前筛选结果中的全部账号（每行一个）"><svg class="i" data-icon="copy"></svg>复制列表</button>
           <div class="segmented" id="acc-view-mode" title="切换精简表格模式或详细卡片模式">
             <button type="button" data-view-mode="compact"><svg class="i" data-icon="list" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px"></svg>精简模式</button>
             <button type="button" data-view-mode="cards"><svg class="i" data-icon="grid" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px"></svg>详细卡片</button>
@@ -1499,10 +1510,10 @@ const planName = (p) => PLAN[p] || p || '';
 const LIMIT_NAME = { codex: 'Codex', image_gen: '生图', imagegen_premium: '高级生图' };
 const activeAccount = () => S.state?.accounts.find((a) => a.id === S.state.activeAccountId) || null;
 
-async function copyText(text) {
+async function copyText(text, message = '已复制') {
   try { await navigator.clipboard.writeText(text); }
   catch { const t = document.createElement('textarea'); t.value = text; document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); }
-  toast('已复制');
+  toast(message);
 }
 
 // ============ 启动 / 鉴权 ============
@@ -2140,6 +2151,19 @@ function strategyDescText(st) {
 }
 // 与服务端 accountPicker.js 一致：没写权重按 1；轮询只在能接请求（已登录、没停用）、权重大于 0 的账号之间分配
 const accountWeight = (a) => (Number.isInteger(a.weight) ? a.weight : 1);
+const accountCopyValue = (a) => String(a?.email || a?.label || '').trim();
+let lastVisibleAccounts = [];
+function flashCopiedButton(btn) {
+  if (!btn) return;
+  const ico = btn.querySelector('.copy-ico');
+  btn.classList.add('copied');
+  if (ico) ico.innerHTML = icon('check');
+  clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    btn.classList.remove('copied');
+    if (ico) ico.innerHTML = icon('copy');
+  }, 1400);
+}
 const COOLDOWN_REASON = { usage_limit: '额度已满避让', rate_limit: '429 限流避让', proxy_error: '代理异常冷却', auth_error: '鉴权波动冷却', overloaded: '上游过载避让', transport_error: '连接异常冷却' };
 const isAccountCooling = (a, now = Date.now()) => Boolean(a?.coolingUntil && a.coolingUntil > now);
 const accountInflight = (a) => (a?.queue?.active || 0) + (a?.queue?.subagentActive || 0);
@@ -2470,6 +2494,13 @@ function renderAccounts() {
     now,
   );
   const shares = accountShares(st);
+  lastVisibleAccounts = visibleAccounts;
+  const copyVisibleBtn = $('acc-copy-visible');
+  if (copyVisibleBtn) {
+    const copyableCount = new Set(visibleAccounts.map(accountCopyValue).filter(Boolean)).size;
+    copyVisibleBtn.disabled = copyableCount === 0;
+    copyVisibleBtn.title = copyableCount ? `一键复制当前列表中的 ${copyableCount} 个账号（每行一个）` : '当前列表没有可复制的账号';
+  }
 
   $('account-compact-card').hidden = viewMode !== 'compact';
   $('account-grid').hidden = viewMode === 'compact';
@@ -2511,15 +2542,26 @@ function renderAccounts() {
            <div class="small muted num" style="margin-top:2px" title="${CACHE_TIP}">缓存 ${fmtPct(cRate)}</div>`
         : '<span class="muted small">暂无请求</span>';
 
-      return `<tr class="acc-row ${active ? 'active' : ''} ${disabled ? 'disabled' : ''}" data-acc-row="${esc(a.id)}" title="点击配置此账号的专属代理 IP、备注、权重与绑定 Key">
+      const copyVal = accountCopyValue(a);
+      const displayMain = a.email || a.label || '尚未登录';
+      const showSubLabel = Boolean(a.email && a.label && a.label !== a.email);
+      const subParts = [
+        showSubLabel ? esc(a.label) : (!a.email && !a.error ? `<span class="mono">ID: ${esc(a.id)}</span>` : ''),
+        a.error ? `<span style="color:var(--danger)">${esc(a.error)}</span>` : '',
+      ].filter(Boolean).join(' · ');
+
+      return `<tr class="acc-row ${active ? 'active' : ''} ${disabled ? 'disabled' : ''}" data-acc-row="${esc(a.id)}" title="点击行内空白处配置专属代理 IP、备注、权重与绑定 Key">
         <td>
           <div class="acc-compact-who">
             <div class="main-line">
-              <span class="em" title="${esc(a.email || a.label)}">${esc(a.email || '尚未登录')}</span>
+              ${copyVal
+                ? `<button type="button" class="acc-copy-btn" data-acc="copy" data-id="${esc(a.id)}" title="一键复制账号：${esc(copyVal)}"><span class="em">${esc(displayMain)}</span><span class="copy-ico" aria-hidden="true">${icon('copy')}</span></button>`
+                : `<span class="em">${esc(displayMain)}</span>`}
+              ${!a.email ? '<span class="badge">未登录</span>' : ''}
               ${a.planType ? `<span class="badge accent">${esc(planName(a.planType))}</span>` : ''}
               ${active ? `<span class="badge accent">${rotating ? '默认' : '当前'}</span>` : ''}
             </div>
-            <div class="sub-line" title="${esc(`${a.label} · ID: ${a.id}`)}">${esc(a.label)}${a.error ? ` · <span style="color:var(--danger)">${esc(a.error)}</span>` : ''}</div>
+            ${subParts ? `<div class="sub-line" title="${esc(`${a.label} · ID: ${a.id}`)}">${subParts}</div>` : ''}
           </div>
         </td>
         <td>${compactRuntimeCell(a, st.settings, now)}</td>
@@ -2555,10 +2597,15 @@ function renderAccounts() {
           weight === 0 ? '不参与轮询' : `${strategy === 'weighted' ? `权重 ${weight}` : '参与轮询'}${share ? ` · ${Math.round(share * 100)}%` : ''}`}</button>`
         : '';
       const disabled = a.enabled === false;
+      const copyVal = accountCopyValue(a);
+      const displayMain = a.email || a.label || '尚未登录';
       return `<div class="card account-card clickable ${active ? 'active' : ''} ${disabled ? 'disabled' : ''}" data-acc-card="${esc(a.id)}">
         <div class="account-top">
           <span class="badge provider">Codex</span>
-          <div class="title" title="${esc(`${a.email || a.label}（点击配置代理 IP）`)}">${esc(a.email || '尚未登录')}</div>
+          ${copyVal
+            ? `<button type="button" class="acc-copy-btn" data-acc="copy" data-id="${esc(a.id)}" title="一键复制账号：${esc(copyVal)}"><span class="em">${esc(displayMain)}</span><span class="copy-ico" aria-hidden="true">${icon('copy')}</span></button>`
+            : `<div class="title" title="${esc(`${a.email || a.label}（点击配置代理 IP）`)}">${esc(displayMain)}</div>`}
+          ${!a.email ? '<span class="badge">未登录</span>' : ''}
           ${a.planType ? `<span class="badge accent">${esc(planName(a.planType))}</span>` : ''}
           ${active ? `<span class="badge accent" title="${rotating ? '模型列表用这个账号；没有可轮询的账号时也用它' : ''}">${rotating ? '默认' : '当前使用'}</span>` : ''}
           ${accountBadge(a)}
@@ -2611,7 +2658,8 @@ function renderAccounts() {
 const handleAccountAction = run(async (e) => {
   const btn = e.target.closest('[data-acc]');
   if (!btn) {
-    // 点击整张卡片空白/标题区域或精简表格整行时，直接打开该账号的代理 IP 与属性配置弹窗
+    // 正在拖选文本或点击交互控件时不误触弹窗；点击行/卡片空白处则打开代理与属性配置弹窗
+    if (window.getSelection?.()?.toString().trim()) return;
     if (e.target.closest('button, a, input, select, textarea, summary, details, .quota-reset, .fast-bench')) return;
     const holder = e.target.closest('[data-acc-row], [data-acc-card]');
     if (!holder) return;
@@ -2623,6 +2671,12 @@ const handleAccountAction = run(async (e) => {
   const id = btn.dataset.id, a = S.state.accounts.find((x) => x.id === id);
   if (!a) return;
   const act = btn.dataset.acc;
+  if (act === 'copy') {
+    const val = accountCopyValue(a);
+    if (!val) return toast('该账号暂无可复制的邮箱或备注', 'error');
+    flashCopiedButton(btn);
+    return copyText(val, `已复制：${val}`);
+  }
   if (act === 'config') return openAccountConfig(a);
   if (act === 'query-reset' || act === 'consume-reset') return accountQuotaReset(a, act === 'consume-reset');
   if (act === 'export') return downloadAccount(id);
@@ -2696,6 +2750,11 @@ $('acc-view-mode').addEventListener('click', (e) => {
   writePref('acc-view', S.accUi.view);
   renderAccounts();
 });
+$('acc-copy-visible').addEventListener('click', () => {
+  const items = [...new Set(lastVisibleAccounts.map(accountCopyValue).filter(Boolean))];
+  if (!items.length) return toast('当前列表没有可复制的账号', 'error');
+  copyText(items.join('\n'), `已复制 ${items.length} 个账号`);
+});
 function toggleAccountPolicy(force) {
   S.accUi.policyOpen = typeof force === 'boolean' ? force : !S.accUi.policyOpen;
   writePref('acc-policy-open', S.accUi.policyOpen ? '1' : '0');
@@ -2762,11 +2821,13 @@ function openAccountConfig(a) {
   const rotating = (S.state.settings.accountStrategy || 'active') !== 'active';
   const active = a.id === S.state.activeAccountId;
   $('acc-cfg-title').textContent = `配置「${a.email || a.label}」`;
-  $('acc-cfg-sub').textContent = [
+  const cfgCopyVal = accountCopyValue(a);
+  const cfgMeta = [
     a.email ? `邮箱：${a.email}` : '尚未完成登录',
     a.planType ? `套餐：${planName(a.planType)}` : '',
     `内部 ID：${a.id}`,
   ].filter(Boolean).join(' · ');
+  $('acc-cfg-sub').innerHTML = `${esc(cfgMeta)}${cfgCopyVal ? ` <button type="button" class="btn sm ghost" data-copy="${esc(cfgCopyVal)}" style="height:22px;padding:0 6px;font-size:11.5px;margin-left:4px">${icon('copy')}复制账号</button>` : ''}`;
   $('acc-cfg-label').value = a.label || '';
   $('acc-cfg-weight').value = accountWeight(a);
   $('acc-cfg-enabled').checked = a.enabled !== false;
