@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { DEFAULT_QUOTA_PAUSE_PERCENT, quotaPausePercent } from './codex/accountPicker.js';
 import { DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_PER_MINUTE } from './codex/accountQueue.js';
 import { DEFAULT_USER_AGENT_MODE, USER_AGENT_MODES } from './codex/clientCompatibility.js';
 import { DEFAULT_RESPONSES_TRANSPORT, RESPONSES_TRANSPORTS } from './codex/responsesProxy.js';
@@ -26,8 +27,9 @@ const DEFAULT_SETTINGS = {
   routingMode: 'legacy',
   upstreamStrategy: 'priority',
   quotaTimeZone: 'Asia/Shanghai',
-  // 账号 Codex 额度用满时自动停用（不再分配请求，「当前账号」策略下改用其他账号），额度重置后自动恢复
+  // 账号 Codex 额度达到停用阈值（默认 99%）时自动停用（不再分配请求，「当前账号」策略下改用其他账号），额度重置后自动恢复
   autoDisableOnQuota: true,
+  quotaDisablePercent: DEFAULT_QUOTA_PAUSE_PERCENT,
   // 账号限额（见 codex/accountQueue.js）：并发和每分钟开始的请求数，0 不限；满载时先换有余量的账号，都满了才走兜底，不排队。
   accountMaxConcurrent: DEFAULT_MAX_CONCURRENT,
   accountMaxRequestsPerMinute: DEFAULT_MAX_PER_MINUTE,
@@ -100,6 +102,7 @@ export class Store {
     }
     if (!USER_AGENT_MODES.includes(data.settings.userAgentMode)) data.settings.userAgentMode = DEFAULT_USER_AGENT_MODE;
     if (!RESPONSES_TRANSPORTS.includes(data.settings.responsesTransport)) data.settings.responsesTransport = DEFAULT_RESPONSES_TRANSPORT;
+    data.settings.quotaDisablePercent = quotaPausePercent(data.settings.quotaDisablePercent);
     data.modelCatalog ||= {};
     data.images ||= [];
     data.upstreams ||= [];

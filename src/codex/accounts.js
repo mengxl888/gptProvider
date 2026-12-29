@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { AccountPicker, KeyBindings, accountUsable, accountWeight, compareIdleLoad, limitExhausted } from './accountPicker.js';
+import { AccountPicker, KeyBindings, accountUsable, accountWeight, compareIdleLoad, limitExhausted, quotaPausePercent } from './accountPicker.js';
 import { AccountQueue } from './accountQueue.js';
 import { AppServerClient } from './appServer.js';
 import { observeAppServerUserAgent } from './clientCompatibility.js';
@@ -238,7 +238,7 @@ export class AccountManager {
         proxy: proxySummary(a.proxy),
         proxyCheck: a.proxyCheck || null,
         usable: this.usable(a),
-        quotaPaused: a.status === 'ready' && a.enabled !== false && this.#pauseExhausted() && limitExhausted(a),
+        quotaPaused: a.status === 'ready' && a.enabled !== false && this.#pauseExhausted() && limitExhausted(a, now, this.#quotaThreshold()),
         coolingUntil: cooling ? cooling.until : null,
         cooldownReason: cooling ? cooling.reason : null,
         cooldownModel: cooling?.model ?? null,
@@ -1290,9 +1290,13 @@ export class AccountManager {
     return Boolean(this.store.data.settings.autoDisableOnQuota);
   }
 
-  // 账号现在能不能接请求：已登录、没有手动停用、没有因为额度用完被自动停用。
+  #quotaThreshold() {
+    return quotaPausePercent(this.store.data.settings.quotaDisablePercent);
+  }
+
+  // 账号现在能不能接请求：已登录、没有手动停用、没有因为额度达到停用阈值被自动停用。
   usable(account) {
-    return accountUsable(account, { pauseExhausted: this.#pauseExhausted() });
+    return accountUsable(account, { pauseExhausted: this.#pauseExhausted(), quotaThreshold: this.#quotaThreshold() });
   }
 
   // 请求遇到 429 后尽快刷新这个账号的额度：额度真的用完时「额度用完自动停用」立即生效，不用等后台定时刷新。
@@ -1716,7 +1720,7 @@ export class AccountManager {
     const account = this.store.getAccount(entry.accountId);
     if (!account || !this.usable(account) || accountWeight(account) <= 0) return null;
     if (needsImage && !this.supportsImageGeneration(account)) return null;
-    if (limitExhausted(account, now) || this.isCooling(account.id, now, model) || !hasRoom(account.id)) return null;
+    if (limitExhausted(account, now, this.#quotaThreshold()) || this.isCooling(account.id, now, model) || !hasRoom(account.id)) return null;
     return account;
   }
 
@@ -1824,7 +1828,7 @@ export class AccountManager {
       const pool = eligible.length ? eligible : [picked];
       const unshielded = pool.filter((a) => !this.isCoolingShielded(a.id, now, model));
       if (unshielded.length) {
-        const fresh = unshielded.filter((a) => !limitExhausted(a, now));
+        const fresh = unshielded.filter((a) => !limitExhausted(a, now, this.#quotaThreshold()));
         const base = fresh.length ? fresh : unshielded;
         const open = base.filter((a) => hasRoom(a.id));
         const candidates = [...(open.length ? open : base)];
@@ -1859,6 +1863,7 @@ export class AccountManager {
       now,
       note,
       pauseExhausted: this.#pauseExhausted(),
+      quotaThreshold: this.#quotaThreshold(),
       filter: needsImage ? (a) => this.supportsImageGeneration(a) : undefined,
     };
     // 手动固定绑定的 Key 即便在非 api_key 全局策略下也优先走其指定账号
@@ -1908,7 +1913,7 @@ export class AccountManager {
     if (untried.length && !unshielded.length) {
       throw this.coolingShieldError(untried, model, now);
     }
-    const fresh = unshielded.filter((a) => !limitExhausted(a, now));
+    const fresh = unshielded.filter((a) => !limitExhausted(a, now, this.#quotaThreshold()));
     const base = fresh.length ? fresh : unshielded;
     const open = base.filter((a) => hasRoom(a.id));
     const candidates = [...(open.length ? open : base)];

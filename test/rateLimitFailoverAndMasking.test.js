@@ -13,6 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
+import { handleAdmin } from '../src/admin/routes.js';
 import { AccountManager, httpError } from '../src/codex/accounts.js';
 import { CodexResponsesProxy } from '../src/codex/responsesProxy.js';
 import { runWithFailover } from '../src/failover.js';
@@ -561,4 +562,58 @@ test('real HTTP server remaps upstream 429 to HTTP 502 for sub2api while recordi
   const logs = await logsRes.json();
   assert.equal(logs.data[0].http_status, 429, 'admin request log preserves real upstream 429 status');
   assert.match(logs.data[0].error_message, /The usage limit has been reached/);
+});
+
+test('quotaDisablePercent defaults to 99% to auto-pause accounts before hitting 429, and is configurable via admin settings', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-99-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const future = Date.now() / 1000 + 3600;
+  const store = new Store(dir);
+  assert.equal(store.data.settings.quotaDisablePercent, 99);
+  store.data.accounts = [
+    { id: 'a99', label: 'A99', email: 'a99@example.invalid', status: 'ready', enabled: true, weight: 1, planType: 'plus', rateLimits: { primary: { usedPercent: 99, resetsAt: future } } },
+    { id: 'a98', label: 'A98', email: 'a98@example.invalid', status: 'ready', enabled: true, weight: 1, planType: 'plus', rateLimits: { primary: { usedPercent: 98, resetsAt: future } } },
+  ];
+  store.data.activeAccountId = 'a99';
+  store.save();
+
+  const manager = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: new Set() });
+  t.after(() => manager.shutdown());
+  const upstreams = new UpstreamManager({ store, codex: { version: '0.179.0' } });
+  const router = new PoolRouter({ store, accounts: manager, upstreams });
+
+  // At default 99%, a99 is immediately paused while a98 stays usable in both AccountManager and PoolRouter
+  assert.equal(manager.usable(store.getAccount('a99')), false);
+  assert.equal(manager.usable(store.getAccount('a98')), true);
+  assert.equal(manager.list().find((a) => a.id === 'a99').quotaPaused, true);
+  assert.equal(manager.list().find((a) => a.id === 'a98').quotaPaused, false);
+  assert.equal(manager.pickAccount().id, 'a98');
+  assert.deepEqual(router.candidates({ body: { model: 'gpt-6.3-astra' } }).map((n) => n.id), ['a98']);
+
+  // Admin PUT /settings updates quotaDisablePercent to 95 -> both a99 and a98 auto-pause
+  let out;
+  await handleAdmin(
+    { method: 'PUT' },
+    { writeHead() {}, end(txt) { out = JSON.parse(txt); } },
+    new URL('http://localhost/admin/api/settings'),
+    { quotaDisablePercent: 95 },
+    { store, accounts: manager, upstreams },
+  );
+  assert.equal(out.settings.quotaDisablePercent, 95);
+  assert.equal(manager.usable(store.getAccount('a98')), false);
+  assert.deepEqual(router.candidates({ body: { model: 'gpt-6.3-astra' } }).map((n) => n.id), []);
+
+  // Out-of-range values are rejected cleanly
+  for (const invalid of [49, 101, 95.5, 'bad']) {
+    await assert.rejects(
+      handleAdmin(
+        { method: 'PUT' },
+        { writeHead() {}, end() {} },
+        new URL('http://localhost/admin/api/settings'),
+        { quotaDisablePercent: invalid },
+        { store, accounts: manager, upstreams },
+      ),
+      { status: 400 },
+    );
+  }
 });

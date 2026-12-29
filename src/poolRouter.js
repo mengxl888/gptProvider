@@ -57,8 +57,11 @@ export class PoolRouter {
       || (Array.isArray(body.tools) && body.tools.some((tool) => tool?.type === 'image_generation'));
     const model = body.model || (needsImage ? 'gpt-image-2' : settings.defaultModel || DEFAULT_MODEL);
     const accounts = ACCOUNT_ENDPOINTS.has(endpoint) ? this.store.data.accounts.filter((account) => {
-      if (!accountUsable(account, { pauseExhausted: settings.autoDisableOnQuota !== false, now: this.now() })
-        || accountWeight(account) <= 0) return false;
+      if (!accountUsable(account, {
+        pauseExhausted: settings.autoDisableOnQuota !== false,
+        quotaThreshold: settings.quotaDisablePercent,
+        now: this.now(),
+      }) || accountWeight(account) <= 0) return false;
       if (needsImage && !this.accounts.supportsImageGeneration(account)) return false;
       return this.supportsModel(account, model);
     }).map((record) => ({ type: 'account', id: record.id, record, weight: accountWeight(record) })) : [];

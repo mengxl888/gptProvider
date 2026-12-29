@@ -44,12 +44,20 @@ test('accounts whose Codex limit is used up are skipped while another account ha
   const now = Date.UTC(2026, 9, 30);
   const future = now / 1000 + 3600;
   const full = acct('full', { rateLimits: { primary: { usedPercent: 100, resetsAt: future } } });
+  const nearFull = acct('nearFull', { rateLimits: { primary: { usedPercent: 99, resetsAt: future } } });
+  const ok98 = acct('ok98', { rateLimits: { primary: { usedPercent: 98, resetsAt: future } } });
   const fine = acct('fine', { rateLimits: { primary: { usedPercent: 40, resetsAt: future } } });
   assert.equal(limitExhausted(full, now), true);
-  assert.equal(limitExhausted(acct('reset', { rateLimits: { primary: { usedPercent: 100, resetsAt: now / 1000 - 1 } } }), now), false);
+  assert.equal(limitExhausted(nearFull, now), true, 'default 99% threshold pauses accounts before hitting 100%');
+  assert.equal(limitExhausted(ok98, now), false);
+  assert.equal(limitExhausted(nearFull, now, 100), false, 'custom 100% threshold allows 99%');
+  assert.equal(limitExhausted(ok98, now, 95), true, 'custom 95% threshold pauses 98%');
+  assert.equal(limitExhausted(acct('reset', { rateLimits: { primary: { usedPercent: 99, resetsAt: now / 1000 - 1 } } }), now), false);
   assert.equal(limitExhausted(acct('img', { rateLimitsByLimitId: { codex: { primary: { usedPercent: 10 } }, image_gen: { primary: { usedPercent: 100 } } } }), now), false);
   const picker = new AccountPicker();
-  assert.deepEqual(new Set(pickMany(picker, [full, fine], { strategy: 'even', now }, 4).map((a) => a.id)), new Set(['fine']));
+  assert.deepEqual(new Set(pickMany(picker, [full, nearFull, fine], { strategy: 'even', now }, 4).map((a) => a.id)), new Set(['fine']));
+  assert.equal(accountUsable(nearFull, { pauseExhausted: true, now }), false, '99% account auto-pauses when autoDisableOnQuota is enabled');
+  assert.equal(accountUsable(ok98, { pauseExhausted: true, now }), true);
   // 全部用满时仍然分配，让上游返回真实的额度错误
   assert.ok(picker.pick([full], { strategy: 'even', now }));
 });

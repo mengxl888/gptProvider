@@ -671,7 +671,7 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
             <div class="control"><label class="switch"><input type="checkbox" id="set-acc-page-retry"><span></span></label></div>
           </div>
           <div class="setting">
-            <div class="desc"><b>额度用完自动停用</b><span>账号的 Codex 额度用满时自动停用、不再分配请求（「当前账号」策略下改用其他可用账号），额度重置后自动恢复。关闭时额度用满的账号只在轮询中暂时跳过，没有别的账号时仍会用它。</span></div>
+            <div class="desc"><b>额度到达阈值自动停用</b><span>账号的 Codex 主额度已用达到<input class="input inline-num" type="number" min="50" max="100" step="1" id="set-quota-disable-percent" aria-label="自动停用额度阈值">%（默认 99%）时立即停用、不再分配请求，提前避开 100% 触发 429，额度重置后自动恢复。关闭时达阈值的账号只在轮询中暂时跳过。</span></div>
             <div class="control"><label class="switch"><input type="checkbox" id="set-auto-disable"><span></span></label></div>
           </div>
           <div class="setting">
@@ -1048,7 +1048,7 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
             <div class="control"><label class="switch"><input type="checkbox" id="set-account-retry"><span></span></label></div>
           </div>
           <div class="setting">
-            <div class="desc"><b>额度用完自动停用</b><span>账号的 Codex 额度用满时自动停用、不再分配请求（「当前账号」策略下改用其他可用账号），额度重置后自动恢复。关闭时额度用满的账号只在轮询中暂时跳过，没有别的账号时仍会用它。</span></div>
+            <div class="desc"><b>额度到达阈值自动停用</b><span>账号的 Codex 主额度已用达到<input class="input inline-num" type="number" min="50" max="100" step="1" id="set-settings-quota-disable-percent" aria-label="自动停用额度阈值">%（默认 99%）时立即停用、不再分配请求，提前避开 100% 触发 429，额度重置后自动恢复。关闭时达阈值的账号只在轮询中暂时跳过。</span></div>
             <div class="control"><label class="switch"><input type="checkbox" id="set-settings-auto-disable"><span></span></label></div>
           </div>
           <div class="setting">
@@ -2417,6 +2417,9 @@ function renderAccounts() {
   $('strategy-desc').textContent = strategyDescText(st);
   $('set-acc-page-retry').checked = Boolean(st.settings.accountRetry);
   $('set-auto-disable').checked = Boolean(st.settings.autoDisableOnQuota);
+  const quotaPctInput = $('set-quota-disable-percent');
+  const quotaDisablePct = Number.isInteger(st.settings.quotaDisablePercent) ? st.settings.quotaDisablePercent : 99;
+  if (document.activeElement !== quotaPctInput) quotaPctInput.value = quotaDisablePct;
   const concurrentInput = $('set-max-concurrent');
   if (document.activeElement !== concurrentInput) concurrentInput.value = st.settings.accountMaxConcurrent ?? 0;
   const perMinuteInput = $('set-max-per-minute');
@@ -2433,7 +2436,7 @@ function renderAccounts() {
   $('acc-policy-summary').innerHTML = [
     `<span class="acc-policy-tag accent"><b>${esc(STRATEGY_LABEL[strategy] || strategy)}</b></span>`,
     `<span class="acc-policy-tag ${retryOn ? 'ok' : retryWarn ? 'warn' : ''}">异常切号：${retryOn ? '已开启' : '未开启'}</span>`,
-    `<span class="acc-policy-tag">用满停用：${autoDisableOn ? '开' : '关'}</span>`,
+    `<span class="acc-policy-tag">额度停用：${autoDisableOn ? `≥${quotaDisablePct}%` : '关'}</span>`,
     `<span class="acc-policy-tag">限额：${esc(concText)} · ${esc(rpmText)}</span>`,
   ].join('');
   const policyOpen = Boolean(S.accUi.policyOpen);
@@ -2926,9 +2929,21 @@ $('set-strategy').addEventListener('click', run(async (e) => {
 }));
 $('set-auto-disable').addEventListener('change', run(async (e) => {
   await api('PUT', '/settings', { autoDisableOnQuota: e.target.checked });
-  toast(e.target.checked ? '已开启：额度用完自动停用' : '已关闭：额度用完自动停用');
+  toast(e.target.checked ? '已开启：额度到达阈值自动停用' : '已关闭：额度到达阈值自动停用');
   await refreshState();
 }));
+const onQuotaDisablePercentChange = run(async (e) => {
+  const value = Number(e.target.value);
+  if (e.target.value.trim() === '' || !Number.isInteger(value) || value < 50 || value > 100) {
+    e.target.value = Number.isInteger(S.state.settings.quotaDisablePercent) ? S.state.settings.quotaDisablePercent : 99;
+    return toast('请填 50–100 的整数', 'error');
+  }
+  await api('PUT', '/settings', { quotaDisablePercent: value });
+  toast(`已保存：额度达到 ${value}% 时自动停用`);
+  await refreshState();
+});
+$('set-quota-disable-percent').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+$('set-quota-disable-percent').addEventListener('change', onQuotaDisablePercentChange);
 const onMaxConcurrentChange = run(async (e) => {
   const value = Number(e.target.value);
   if (e.target.value.trim() === '' || !Number.isInteger(value) || value < 0 || value > 100) {
@@ -4524,6 +4539,8 @@ function renderSettings() {
   $('settings-strategy-desc').textContent = strategyDescText(S.state);
   $('set-account-retry').checked = Boolean(s.accountRetry);
   $('set-settings-auto-disable').checked = Boolean(s.autoDisableOnQuota);
+  const setQuotaPct = $('set-settings-quota-disable-percent');
+  if (document.activeElement !== setQuotaPct) setQuotaPct.value = Number.isInteger(s.quotaDisablePercent) ? s.quotaDisablePercent : 99;
   const setConc = $('set-settings-max-concurrent');
   if (document.activeElement !== setConc) setConc.value = s.accountMaxConcurrent ?? 0;
   const setRpm = $('set-settings-max-per-minute');
@@ -4587,6 +4604,8 @@ $('set-chat-image').addEventListener('change', (e) => saveSettings({ chatImageGe
 $('set-settings-strategy').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && !b.classList.contains('on')) saveSettings({ accountStrategy: b.dataset.v }); });
 $('set-account-retry').addEventListener('change', (e) => saveSettings({ accountRetry: e.target.checked }));
 $('set-settings-auto-disable').addEventListener('change', (e) => saveSettings({ autoDisableOnQuota: e.target.checked }));
+$('set-settings-quota-disable-percent').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+$('set-settings-quota-disable-percent').addEventListener('change', onQuotaDisablePercentChange);
 $('set-settings-max-concurrent').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
 $('set-settings-max-concurrent').addEventListener('change', onMaxConcurrentChange);
 $('set-settings-max-per-minute').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });

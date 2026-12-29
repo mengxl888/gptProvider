@@ -15,7 +15,7 @@
 
 import crypto from 'node:crypto';
 
-import { limitExhausted, topLimitWindow } from './codex/accountPicker.js';
+import { limitExhausted, quotaPausePercent, topLimitWindow } from './codex/accountPicker.js';
 import { httpError } from './codex/accounts.js';
 import { NO_RETRY_CODES } from './failover.js';
 
@@ -274,14 +274,18 @@ export class AlertMonitor {
 
     if (rules.quota.enabled) {
       const paused = Boolean(this.store.data.settings.autoDisableOnQuota);
+      const pauseThreshold = quotaPausePercent(this.store.data.settings.quotaDisablePercent);
       for (const a of accounts) {
         if (a.status !== 'ready' || a.enabled === false) continue;
         const top = topLimitWindow(a, now);
         if (!top || top.usedPercent < rules.quota.percent) continue;
         const reset = top.resetsAt ? `，预计 ${fmtTime(top.resetsAt * 1000, this.config.timeZone)} 重置` : '';
-        const exhausted = limitExhausted(a, now);
+        const exhausted = limitExhausted(a, now, pauseThreshold);
+        const exhaustedText = top.usedPercent >= 100
+          ? `Codex 额度已用完${paused ? '，已自动停用，不再分配请求' : ''}${reset}`
+          : `Codex 额度已用 ${Math.round(top.usedPercent)}%（已达 ${pauseThreshold}% 停用阈值）${paused ? '，已自动停用，不再分配请求' : ''}${reset}`;
         set(`quota:${a.id}`, 'quota', a.id, exhausted
-          ? { level: 2, title: '账号额度已用完', subject: accountSubject(a), detail: `Codex 额度已用完${paused ? '，已自动停用，不再分配请求' : ''}${reset}` }
+          ? { level: 2, title: '账号额度已用完', subject: accountSubject(a), detail: exhaustedText }
           : { title: '账号额度快用完了', subject: accountSubject(a), detail: `Codex 额度已用 ${Math.round(top.usedPercent)}%（阈值 ${rules.quota.percent}%）${reset}` });
       }
     }
@@ -548,7 +552,7 @@ function upstreamSubject(u) {
 function accountState(a, settings, now) {
   if (a.status !== 'ready') return a.status === 'expired' ? '登录失效' : a.status === 'pending' ? '登录中' : '登录失败';
   if (a.enabled === false) return '已停用';
-  if (settings.autoDisableOnQuota && limitExhausted(a, now)) return '额度用完，已自动停用';
+  if (settings.autoDisableOnQuota && limitExhausted(a, now, settings.quotaDisablePercent)) return '额度用完，已自动停用';
   return '可用';
 }
 

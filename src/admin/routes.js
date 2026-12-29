@@ -1,6 +1,6 @@
 // 管理后台 API：/admin/api/*，需要 Authorization: Bearer <adminToken>。
 
-import { MAX_WEIGHT, STRATEGIES } from '../codex/accountPicker.js';
+import { MAX_QUOTA_PAUSE_PERCENT, MAX_WEIGHT, MIN_QUOTA_PAUSE_PERCENT, STRATEGIES } from '../codex/accountPicker.js';
 import { MAX_PER_MINUTE_LIMIT, MAX_QUEUE_LIMIT } from '../codex/accountQueue.js';
 import { BACKGROUND_REFRESH_MS, httpError } from '../codex/accounts.js';
 import { sendJson } from '../http.js';
@@ -398,6 +398,13 @@ export async function handleAdmin(req, res, url, body, ctx) {
       settings.fallbackModels = normalizeBackupModels(ids);
     }
     if ('autoDisableOnQuota' in body) settings.autoDisableOnQuota = Boolean(body.autoDisableOnQuota);
+    if ('quotaDisablePercent' in body) {
+      const n = Number(body.quotaDisablePercent);
+      if (!Number.isInteger(n) || n < MIN_QUOTA_PAUSE_PERCENT || n > MAX_QUOTA_PAUSE_PERCENT) {
+        throw httpError(400, `额度自动停用阈值必须是 ${MIN_QUOTA_PAUSE_PERCENT}–${MAX_QUOTA_PAUSE_PERCENT} 的整数`, 'invalid_parameter');
+      }
+      settings.quotaDisablePercent = n;
+    }
     if ('accountMaxConcurrent' in body) {
       const n = body.accountMaxConcurrent;
       if (!Number.isInteger(n) || n < 0 || n > MAX_QUEUE_LIMIT) {

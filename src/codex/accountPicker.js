@@ -15,6 +15,16 @@ import crypto from 'node:crypto';
 export const STRATEGIES = ['active', 'even', 'weighted', 'api_key'];
 export const DEFAULT_WEIGHT = 1;
 export const MAX_WEIGHT = 100;
+// 默认在 Codex 主额度已用达到 99% 时提前停用避让，避免踩到 100% 触发 429 限流。
+export const DEFAULT_QUOTA_PAUSE_PERCENT = 99;
+export const MIN_QUOTA_PAUSE_PERCENT = 50;
+export const MAX_QUOTA_PAUSE_PERCENT = 100;
+
+export function quotaPausePercent(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= MIN_QUOTA_PAUSE_PERCENT && n <= MAX_QUOTA_PAUSE_PERCENT
+    ? n : DEFAULT_QUOTA_PAUSE_PERCENT;
+}
 
 export function accountWeight(account) {
   const w = account?.weight;
@@ -22,8 +32,9 @@ export function accountWeight(account) {
 }
 
 // 只看 Codex 主额度（生图额度用满不影响对话）；resetsAt 是秒级时间戳。
-export function limitExhausted(account, now = Date.now()) {
-  return (topLimitWindow(account, now)?.usedPercent ?? 0) >= 100;
+// 默认已用达到 99% 即视为额度用尽，提前避开 100% 触发 429。
+export function limitExhausted(account, now = Date.now(), threshold = DEFAULT_QUOTA_PAUSE_PERCENT) {
+  return (topLimitWindow(account, now)?.usedPercent ?? 0) >= quotaPausePercent(threshold);
 }
 
 // Codex 主额度里已用比例最高的窗口（primary / secondary），已经过了重置时间的不算；没有额度信息时为 null。
@@ -34,9 +45,9 @@ export function topLimitWindow(account, now = Date.now()) {
     .reduce((top, w) => (!top || w.usedPercent > top.usedPercent ? w : top), null);
 }
 
-// 账号能不能接请求：已登录、没有手动停用；pauseExhausted 时额度用满的也不能用。
-export function accountUsable(account, { pauseExhausted = false, now = Date.now() } = {}) {
-  return account?.status === 'ready' && account.enabled !== false && !(pauseExhausted && limitExhausted(account, now));
+// 账号能不能接请求：已登录、没有手动停用；pauseExhausted 时额度达到停用阈值（默认 99%）的也不能用。
+export function accountUsable(account, { pauseExhausted = false, quotaThreshold = DEFAULT_QUOTA_PAUSE_PERCENT, now = Date.now() } = {}) {
+  return account?.status === 'ready' && account.enabled !== false && !(pauseExhausted && limitExhausted(account, now, quotaThreshold));
 }
 
 // 同一会话的请求都带着同一个标识：Responses 的 prompt_cache_key，或 Codex 发的会话请求头。
@@ -53,11 +64,11 @@ export class AccountPicker {
   // note 是可选的输出：首选账号（会话 / Key 固定的账号）因为限额满了或处于异常冷却被跳过时记下 note.skipped = 账号 id。
   pick(accounts, {
     strategy, filter = () => true, affinityKey: key = null, apiKeyId = null, bindings = null,
-    pauseExhausted = false, now = Date.now(), hasRoom = () => true, loadOf = null, isCooling = () => false, note = null,
+    pauseExhausted = false, quotaThreshold = DEFAULT_QUOTA_PAUSE_PERCENT, now = Date.now(), hasRoom = () => true, loadOf = null, isCooling = () => false, note = null,
   }) {
-    const general = accounts.filter((a) => accountUsable(a, { pauseExhausted, now }) && accountWeight(a) > 0);
+    const general = accounts.filter((a) => accountUsable(a, { pauseExhausted, quotaThreshold, now }) && accountWeight(a) > 0);
     let pool = general.filter(filter);
-    const fresh = pool.filter((a) => !limitExhausted(a, now));
+    const fresh = pool.filter((a) => !limitExhausted(a, now, quotaThreshold));
     if (fresh.length) pool = fresh;
     if (!pool.length) return null;
     if (apiKeyId && bindings && (strategy === 'api_key' || bindings.isPinned?.(apiKeyId))) {
