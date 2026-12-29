@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { accountUsable, accountWeight, affinityKey } from './codex/accountPicker.js';
 import { httpError } from './codex/accounts.js';
 import { backupModelsFor, clearHeaders, DEFAULT_MODEL, isOverloadError, MAX_ACCOUNT_ATTEMPTS, retryable, sameAccountRetryDelay, waitForAccountRetry } from './failover.js';
+import { canRetryStream } from './http.js';
 import { subagentLimitExempt } from './codex/responsesProxy.js';
 import { isImageModel } from './openai/images.js';
 
@@ -228,13 +229,13 @@ export class PoolRouter {
               continue;
             }
             if (owner) {
-              if (err.aborted || res.headersSent || res.destroyed) throw err;
+              if (err.aborted || !canRetryStream(res)) throw err;
               throw httpError(err.status || 502, `续聊所属节点请求失败，不能改用其他节点：${err.message}`, 'response_continuation_failed');
             }
             // Provider balance errors belong to this API node. The downstream
             // key's monthly quota was already checked before entering the pool.
             const providerQuota = target.type === 'upstream' && err.code === 'insufficient_quota'
-              && [402, 429].includes(err.status) && !err.aborted && !res.headersSent && !res.destroyed;
+              && [402, 429].includes(err.status) && !err.aborted && canRetryStream(res);
             if (!providerQuota && !retryable(err, res)) throw err;
             // Validation before account allocation is independent of the node;
             // do not send malformed requests to more accounts or paid APIs.

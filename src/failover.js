@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { overloadRetryDelay } from './codex/responseRetry.js';
+import { canRetryStream } from './http.js';
 
 // Codex 账号渠道请求失败、还没向客户端写出任何内容时的兜底，按顺序：
 //   0. 对话/Responses 过载时先用原账号、原模型重试，最多两次；可换账号时优先换，剩余备用模型仍可作为兜底。
@@ -20,9 +21,9 @@ export const DEFAULT_MODEL = 'gpt-6.1-sol';
 export const MAX_ACCOUNT_ATTEMPTS = 3;
 const MAX_SAME_ACCOUNT_RETRIES = 2;
 
-// 这次失败还能不能换个地方再试：响应还没开始、客户端没断开、是 4xx / 5xx，且不是换了也没用的错误。
+// 这次失败还能不能换个地方再试：还没向客户端写出真实数据、客户端没断开、是 4xx / 5xx，且不是换了也没用的错误。
 export function retryable(err, res) {
-  if (err?.aborted || res.headersSent || res.destroyed) return false;
+  if (err?.aborted || !canRetryStream(res)) return false;
   const status = err?.status || 500;
   if (status < 400 || status > 599 || status === 499) return false;
   return !NO_RETRY_CODES.has(err?.code);
@@ -149,7 +150,9 @@ export async function waitForAccountRetry(res, ms) {
 }
 
 // 失败的那次可能已经设置了 retry-after、x-request-id 等响应头，不能带到重试的响应里。
+// 若响应头已因保活提前发出（未写 SSE 数据），不能再调用 removeHeader 避免 ERR_HTTP_HEADERS_SENT。
 export function clearHeaders(res) {
+  if (res.headersSent) return;
   for (const header of res.getHeaderNames()) {
     if (header !== 'access-control-allow-origin') res.removeHeader(header);
   }

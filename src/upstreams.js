@@ -14,7 +14,15 @@ import { isOutputEvent } from './codex/responsesProxy.js';
 import { codexCliUserAgent, responsesUserAgent } from './codex/clientCompatibility.js';
 import { applyServiceTierPolicy } from './codex/serviceTier.js';
 import { clip } from './requestLog.js';
-import { sendJson } from './http.js';
+import {
+  clearRateLimitResponseHeaders,
+  endPreDataSseError,
+  formatDownstreamError,
+  getPreDataStreamState,
+  isUpstreamRateLimitError,
+  markStreamDataWritten,
+  sendJson,
+} from './http.js';
 import { parseMultipart } from './multipart.js';
 import { UpstreamQuota, validateUpstreamLimits } from './upstreamQuota.js';
 
@@ -332,63 +340,77 @@ export class UpstreamManager {
       stripUsageChunk = true;
     }
 
-    for (let i = 0; i < list.length; i++) {
-      const upstream = list[i];
-      // Another in-flight request may have consumed this node's remaining
-      // quota after candidates were collected. Recheck immediately before send.
-      if (!upstream.enabled || (!catalog && (weightOf(upstream) === 0 || this.quota.state(upstream).quotaBlocked))) continue;
-      const isLast = i === list.length - 1;
-      req.log?.account({ id: upstream.id, label: upstream.label });
-      req.log?.request({ serviceTier: initialTier });
-      let upstreamRes;
-      try {
-        upstreamRes = await send(upstream, req.method, subPath + (search || ''), body, headers, res);
-      } catch (err) {
-        if (err.aborted) throw err;
-        this.#fail(upstream, 0, `连接失败：${err.message}`);
-        if (!isLast) {
-          req.log?.failedAttempt?.(httpError(502, `连接上游失败：${err.message}`, 'upstream_unreachable'));
-          continue;
-        }
-        throw httpError(502, `连接上游失败：${err.message}`, 'upstream_unreachable');
-      }
-      if (throwOnError && upstreamRes.statusCode >= 400) {
-        const raw = await readAll(upstreamRes);
-        const info = parseJsonBody(raw, { embedding: subPath.replace(/\/$/, '') === '/embeddings' });
-        if (info.model) req.log?.resolvedModel(info.model);
-        if (info.usage) req.log?.usage(info.usage);
-        if (!tier && info.serviceTier != null) req.log?.request({ serviceTier: info.serviceTier });
-        const status = upstreamRes.statusCode;
-        const message = errorMessage(raw.toString('utf8'), status);
-        if (isFailover(status)) this.#fail(upstream, status, message, upstreamRes.headers);
-        let payload;
-        try { payload = JSON.parse(raw.toString('utf8')); } catch {}
-        throw httpError(status, message, payload?.error?.code || (isMissingModel(raw) ? 'model_not_found' : 'upstream_error'));
-      }
-      if (!isLast && retryMissingModel && model && (upstreamRes.statusCode === 400 || upstreamRes.statusCode === 404)) {
-        const raw = await readAll(upstreamRes);
-        if ((modelDetail && upstreamRes.statusCode === 404) || isMissingModel(raw)) {
-          req.log?.failedAttempt?.(httpError(upstreamRes.statusCode, errorMessage(raw.toString('utf8'), upstreamRes.statusCode), 'model_not_found'));
-          continue;
-        }
-        // 错误体读过后仍原样交给统一响应和日志处理。
-        upstreamRes = Object.assign(Readable.from([raw]), {
-          statusCode: upstreamRes.statusCode, headers: upstreamRes.headers, complete: true,
-        });
-      }
-      if (isFailover(upstreamRes.statusCode) && !isLast) {
-        const text = (await readAll(upstreamRes)).toString('utf8');
-        const info = parseJsonBody(Buffer.from(text), { embedding: subPath.replace(/\/$/, '') === '/embeddings' });
-        if (info.model) req.log?.resolvedModel(info.model);
-        if (info.usage) req.log?.usage(info.usage);
-        if (!tier && info.serviceTier != null) req.log?.request({ serviceTier: info.serviceTier });
-        this.#fail(upstream, upstreamRes.statusCode, errorMessage(text, upstreamRes.statusCode), upstreamRes.headers);
-        req.log?.failedAttempt?.(httpError(upstreamRes.statusCode, upstream.lastError, 'upstream_error'));
-        continue;
-      }
-      return this.#relay(upstream, upstreamRes, res, req.log, stripUsageChunk, tier, subPath, req.apiKeyId ?? null);
+    let preDataKeepAlive = null;
+    if (getPreDataStreamState(res)) {
+      preDataKeepAlive = setInterval(() => {
+        if (getPreDataStreamState(res) && !res.destroyed) res.write(': keep-alive\n\n');
+      }, 5_000);
+      preDataKeepAlive.unref?.();
     }
-    throw httpError(503, '候选 API 上游的每日额度已用完或已停用', 'no_upstream');
+
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const upstream = list[i];
+        // Another in-flight request may have consumed this node's remaining
+        // quota after candidates were collected. Recheck immediately before send.
+        if (!upstream.enabled || (!catalog && (weightOf(upstream) === 0 || this.quota.state(upstream).quotaBlocked))) continue;
+        const isLast = i === list.length - 1;
+        req.log?.account({ id: upstream.id, label: upstream.label });
+        req.log?.request({ serviceTier: initialTier });
+        let upstreamRes;
+        try {
+          upstreamRes = await send(upstream, req.method, subPath + (search || ''), body, headers, res);
+        } catch (err) {
+          if (err.aborted) throw err;
+          this.#fail(upstream, 0, `连接失败：${err.message}`);
+          if (!isLast) {
+            req.log?.failedAttempt?.(httpError(502, `连接上游失败：${err.message}`, 'upstream_unreachable'));
+            continue;
+          }
+          throw httpError(502, `连接上游失败：${err.message}`, 'upstream_unreachable');
+        }
+        if (throwOnError && upstreamRes.statusCode >= 400) {
+          const raw = await readAll(upstreamRes);
+          const info = parseJsonBody(raw, { embedding: subPath.replace(/\/$/, '') === '/embeddings' });
+          if (info.model) req.log?.resolvedModel(info.model);
+          if (info.usage) req.log?.usage(info.usage);
+          if (!tier && info.serviceTier != null) req.log?.request({ serviceTier: info.serviceTier });
+          const status = upstreamRes.statusCode;
+          const message = errorMessage(raw.toString('utf8'), status);
+          if (isFailover(status)) this.#fail(upstream, status, message, upstreamRes.headers);
+          let payload;
+          try { payload = JSON.parse(raw.toString('utf8')); } catch {}
+          throw httpError(status, message, payload?.error?.code || (isMissingModel(raw) ? 'model_not_found' : 'upstream_error'));
+        }
+        if (!isLast && retryMissingModel && model && (upstreamRes.statusCode === 400 || upstreamRes.statusCode === 404)) {
+          const raw = await readAll(upstreamRes);
+          if ((modelDetail && upstreamRes.statusCode === 404) || isMissingModel(raw)) {
+            req.log?.failedAttempt?.(httpError(upstreamRes.statusCode, errorMessage(raw.toString('utf8'), upstreamRes.statusCode), 'model_not_found'));
+            continue;
+          }
+          // 错误体读过后仍原样交给统一响应和日志处理。
+          upstreamRes = Object.assign(Readable.from([raw]), {
+            statusCode: upstreamRes.statusCode, headers: upstreamRes.headers, complete: true,
+          });
+        }
+        if (isFailover(upstreamRes.statusCode) && !isLast) {
+          const text = (await readAll(upstreamRes)).toString('utf8');
+          const info = parseJsonBody(Buffer.from(text), { embedding: subPath.replace(/\/$/, '') === '/embeddings' });
+          if (info.model) req.log?.resolvedModel(info.model);
+          if (info.usage) req.log?.usage(info.usage);
+          if (!tier && info.serviceTier != null) req.log?.request({ serviceTier: info.serviceTier });
+          this.#fail(upstream, upstreamRes.statusCode, errorMessage(text, upstreamRes.statusCode), upstreamRes.headers);
+          req.log?.failedAttempt?.(httpError(upstreamRes.statusCode, upstream.lastError, 'upstream_error'));
+          continue;
+        }
+        clearInterval(preDataKeepAlive);
+        preDataKeepAlive = null;
+        return await this.#relay(upstream, upstreamRes, res, req.log, stripUsageChunk, tier, subPath, req.apiKeyId ?? null);
+      }
+      throw httpError(503, '候选 API 上游的每日额度已用完或已停用', 'no_upstream');
+    } finally {
+      clearInterval(preDataKeepAlive);
+    }
   }
 
   // 把上游响应原样回写给下游，同时从里面取出用量、模型和错误用于日志
@@ -398,17 +420,61 @@ export class UpstreamManager {
       throw Object.assign(new Error('客户端已断开'), { aborted: true, status: 499 });
     }
     const status = upstreamRes.statusCode;
-    const headers = {};
-    for (const [k, v] of Object.entries(upstreamRes.headers)) {
-      if (!DROP_RESPONSE_HEADERS.has(k)) headers[k] = v;
-    }
-    res.writeHead(status, headers);
+    const preDataStream = getPreDataStreamState(res);
     const type = String(upstreamRes.headers['content-type'] || '');
+
+    // 1. 最后一个 API 上游返回 429，或在已发保活 SSE 头的回退链路上返回任意 4xx/5xx：
+    //    日志与冷却保留真实错误，发给下游时改写为非 429（HTTP 502 或 SSE error 帧），避免聚合网关停用整个通道。
+    if (status === 429 || (preDataStream && status >= 400)) {
+      const raw = await readAll(upstreamRes);
+      const info = parseJsonBody(raw, { embedding: subPath.replace(/\/$/, '') === '/embeddings' });
+      if (info.model) log?.resolvedModel(info.model);
+      if (info.usage) log?.usage(info.usage);
+      if (!tier && info.serviceTier != null) log?.request({ serviceTier: info.serviceTier });
+      const err = httpError(status, info.error || errorMessage(raw.toString('utf8'), status), info.errorCode || 'upstream_error');
+      log?.fail(err);
+      if (isFailover(status)) this.#fail(upstream, status, err.message, upstreamRes.headers);
+      if (preDataStream) {
+        endPreDataSseError(res, err);
+      } else {
+        const out = formatDownstreamError(err);
+        clearRateLimitResponseHeaders(res);
+        sendJson(res, out.status, {
+          error: {
+            message: out.message,
+            type: out.type,
+            code: out.code,
+          },
+        });
+      }
+      return;
+    }
+
+    // 2. 保活 SSE 头已发出但上游未返回事件流：读取内容避免二次 writeHead 崩坏响应。
+    if (preDataStream && !type.includes('text/event-stream')) {
+      const raw = await readAll(upstreamRes);
+      const info = parseJsonBody(raw, { embedding: subPath.replace(/\/$/, '') === '/embeddings' });
+      if (info.model) log?.resolvedModel(info.model);
+      if (info.usage) log?.usage(info.usage);
+      const err = httpError(502, info.error || 'API 上游未返回流式事件', info.errorCode || 'invalid_upstream_response');
+      log?.fail(err);
+      endPreDataSseError(res, err);
+      return;
+    }
+
+    if (!preDataStream) {
+      const headers = {};
+      for (const [k, v] of Object.entries(upstreamRes.headers)) {
+        if (!DROP_RESPONSE_HEADERS.has(k)) headers[k] = v;
+      }
+      res.writeHead(status, headers);
+    }
     const tracker = type.includes('text/event-stream') ? new SseTracker() : null;
     const filter = tracker && stripUsageChunk ? new UsageChunkFilter() : null;
     const json = !tracker && type.includes('json') ? [] : null;
     let jsonBytes = 0;
     let observedResponseId = null;
+    let sanitizedRateLimitSse = false;
     const rememberResponse = (info) => {
       if (subPath.replace(/\/$/, '') !== '/responses' || !info.responseId || info.responseId === observedResponseId) return;
       observedResponseId = info.responseId;
@@ -418,6 +484,7 @@ export class UpstreamManager {
     await new Promise((resolve, reject) => {
       const forward = (data) => {
         if (res.destroyed || !data.length) return;
+        markStreamDataWritten(res);
         if (!res.write(data)) {
           upstreamRes.pause();
           res.once('drain', () => upstreamRes.resume());
@@ -434,6 +501,17 @@ export class UpstreamManager {
           if (tier) recordResponsesTier(log, tier, info.earlyTier, info.terminalTier);
           else if (info.serviceTier != null) log?.request({ serviceTier: info.serviceTier });
           if (info.usage) log?.usage(info.usage);
+          if (info.error && isUpstreamRateLimitError({ status: info.errorStatus, code: info.errorCode, message: info.error })) {
+            if (!sanitizedRateLimitSse) {
+              sanitizedRateLimitSse = true;
+              const out = formatDownstreamError({ status: info.errorStatus || 429, code: info.errorCode, message: info.error });
+              const frame = subPath.replace(/\/$/, '') === '/chat/completions'
+                ? `data: ${JSON.stringify({ error: { message: out.message, type: out.type, code: out.code } })}\n\ndata: [DONE]\n\n`
+                : `event: error\ndata: ${JSON.stringify({ type: 'error', code: out.code, message: out.message })}\n\n`;
+              forward(Buffer.from(frame));
+            }
+            return;
+          }
           forward(filter ? filter.push(text) : chunk);
         } else {
           if (json && jsonBytes < MAX_TRACKED_JSON_BYTES) {
@@ -444,7 +522,7 @@ export class UpstreamManager {
         }
       });
       upstreamRes.on('end', () => {
-        if (filter) forward(filter.flush());
+        if (filter && !sanitizedRateLimitSse) forward(filter.flush());
         resolve();
       });
       upstreamRes.on('error', reject);
@@ -476,10 +554,10 @@ export class UpstreamManager {
     } else if (info.serviceTier != null) log?.request({ serviceTier: info.serviceTier });
     if (status >= 400 || info.error) {
       const err = new Error(info.error || `上游返回 HTTP ${status}`);
-      err.status = status >= 400 ? status : 502;
+      err.status = status >= 400 ? status : (info.errorStatus >= 400 ? info.errorStatus : 502);
       err.code = info.errorCode || 'upstream_error';
       log?.fail(err);
-      if (isFailover(status)) this.#fail(upstream, status, err.message, upstreamRes.headers);
+      if (isFailover(status) || isFailover(err.status)) this.#fail(upstream, status >= 400 ? status : err.status, err.message, upstreamRes.headers);
     } else {
       this.#cooldown.delete(upstream.id);
       this.#mark(upstream, 'ready', null);
@@ -527,16 +605,27 @@ function send(upstream, method, path, body, incomingHeaders, downstreamRes, time
   const lib = url.protocol === 'http:' ? http : https;
 
   return new Promise((resolve, reject) => {
-    const request = lib.request(url, { method, headers, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) }, resolve);
-    request.setTimeout(IDLE_TIMEOUT_MS, () => request.destroy(new Error('上游响应超时')));
-    request.on('error', reject);
-    // 下游在上游返回响应头之前就断开了，直接取消上游请求
-    downstreamRes?.on('close', () => {
-      if (!downstreamRes.headersSent) {
+    if (downstreamRes?.destroyed) {
+      return reject(Object.assign(new Error('客户端已断开'), { aborted: true, status: 499 }));
+    }
+    const onClose = () => {
+      if (!downstreamRes.writableFinished) {
         request.destroy();
         reject(Object.assign(new Error('客户端已断开'), { aborted: true, status: 499 }));
       }
+    };
+    const cleanup = () => downstreamRes?.off?.('close', onClose);
+    const request = lib.request(url, { method, headers, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) }, (response) => {
+      cleanup();
+      resolve(response);
     });
+    request.setTimeout(IDLE_TIMEOUT_MS, () => request.destroy(new Error('上游响应超时')));
+    request.on('error', (err) => {
+      cleanup();
+      reject(err);
+    });
+    // 下游在上游返回响应头之前就断开了，直接取消上游请求
+    downstreamRes?.on?.('close', onClose);
     request.end(body);
   });
 }
@@ -561,7 +650,7 @@ class SseTracker {
     this.decoder = new StringDecoder('utf8');
     this.buffer = '';
     this.outputItems = new Map();
-    this.info = { model: null, responseId: null, usage: null, serviceTier: null, earlyTier: null, terminalTier: null, error: null, errorCode: null, output: false };
+    this.info = { model: null, responseId: null, usage: null, serviceTier: null, earlyTier: null, terminalTier: null, error: null, errorCode: null, errorStatus: null, output: false };
   }
 
   // 返回这一块解码后的文本，过滤用量块时要用
@@ -606,6 +695,8 @@ class SseTracker {
     if (error) {
       this.info.error = error.message || JSON.stringify(error);
       this.info.errorCode = error.code || error.type || null;
+      const rawStatus = Number.isInteger(event.status) ? event.status : (Number.isInteger(event.status_code) ? event.status_code : null);
+      if (rawStatus != null) this.info.errorStatus = rawStatus;
     }
   }
 

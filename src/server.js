@@ -11,7 +11,13 @@ import { ItemReferenceCache } from './codex/itemReferenceCache.js';
 import { CodexResponsesProxy } from './codex/responsesProxy.js';
 import { FastBenchmark } from './codex/fastBenchmark.js';
 import { config, exposedBeyondLoopback, hostFromHeader, isAllowedHostHeader } from './config.js';
-import { sendJson } from './http.js';
+import {
+  clearRateLimitResponseHeaders,
+  endPreDataSseError,
+  formatDownstreamError,
+  getPreDataStreamState,
+  sendJson,
+} from './http.js';
 import { ImageLibrary } from './images.js';
 import { startLoginCallbackForward } from './loginForward.js';
 import { handleChatCompletions } from './openai/chat.js';
@@ -314,6 +320,7 @@ function checkQuota(keyRecord) {
   if (used >= limit) {
     const err = httpError(429, `这个 API Key 本月的 Token 额度已用完（已用 ${used} / 上限 ${limit}），下月 1 日恢复`, 'insufficient_quota');
     err.type = 'insufficient_quota';
+    err.downstreamQuota = true;
     throw err;
   }
 }
@@ -353,9 +360,12 @@ function sendCors(res) {
 
 function sendError(res, err) {
   if (res.destroyed) return;
-  const status = err.status || 500;
   if (!err.status) console.error('[gateway]', err);
   if (res.headersSent) {
+    if (getPreDataStreamState(res)) {
+      endPreDataSseError(res, err);
+      return;
+    }
     res.destroy();
     return;
   }
@@ -363,18 +373,21 @@ function sendError(res, err) {
     res.shouldKeepAlive = false;
     res.setHeader('connection', 'close');
   }
-  // 账号每分钟限额、冷却保护或上游返回 Retry-After 时透传给客户端，避免下游无脑高频重试
-  if (err.retryAfter != null && !res.getHeader('retry-after')) {
+  const out = formatDownstreamError(err);
+  if (out.suppressRetryAfter) {
+    clearRateLimitResponseHeaders(res);
+  } else if (err.retryAfter != null && !res.getHeader('retry-after')) {
+    // 账号每分钟限额、非 429 冷却保护或上游返回 Retry-After 时透传给客户端，避免下游无脑高频重试
     const retryText = String(err.retryAfter).trim();
     if (retryText && /^[\x20-\x7e]+$/.test(retryText)) res.setHeader('retry-after', retryText);
   }
-  sendJson(res, status, {
+  sendJson(res, out.status, {
     error: {
-      message: err.message,
-      type: err.type || (status >= 500 ? 'server_error' : 'invalid_request_error'),
-      code: err.code || null,
-      ...(err.param !== undefined ? { param: err.param } : {}),
-      ...(err.details ? { details: err.details } : {}),
+      message: out.message,
+      type: out.type,
+      code: out.code,
+      ...(out.param !== undefined ? { param: out.param } : {}),
+      ...(out.details ? { details: out.details } : {}),
     },
   });
 }

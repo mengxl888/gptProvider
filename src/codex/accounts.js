@@ -73,6 +73,20 @@ const SESSION_OVERLOAD_WINDOW_MS = 10 * 60_000;
 const SESSION_CONTAGION_MAX_ACCOUNTS = 2;
 const MAX_SESSION_OVERLOADS = 1000;
 const OVERLOAD_ERROR_CODES = new Set(['server_is_overloaded', 'server_overloaded', 'serverOverloaded', 'policy_capacity_unavailable']);
+const USAGE_LIMIT_ERROR_CODES = new Set([
+  'usage_limit_reached',
+  'usage_limit_exceeded',
+  'usageLimitExceeded',
+  'sessionBudgetExceeded',
+]);
+const USAGE_LIMIT_REFRESH_MIN_MS = 5_000;
+const USAGE_LIMIT_DEFAULT_COOLDOWN_MS = 5 * 60_000;
+
+function isUsageLimitAttempt(code, message) {
+  if (typeof code === 'string' && USAGE_LIMIT_ERROR_CODES.has(code)) return true;
+  if (typeof message === 'string' && /\busage[_ ]limit\b/i.test(message)) return true;
+  return false;
+}
 const CLIENT_ERROR_CODES = new Set([
   'invalid_json', 'request_body_too_large', 'request_aborted', 'insufficient_quota',
   'content_policy_violation', 'cyber_session_blocked', 'image_generation_rejected', 'invalid_parameter',
@@ -1282,9 +1296,11 @@ export class AccountManager {
   }
 
   // 请求遇到 429 后尽快刷新这个账号的额度：额度真的用完时「额度用完自动停用」立即生效，不用等后台定时刷新。
-  refreshAfterLimit(id) {
+  // 明确命中 usage_limit_reached 时缩短节流间隔至 5 秒，加速同步真实额度与自动停用状态。
+  refreshAfterLimit(id, { force = false } = {}) {
     const last = this.limitRefreshedAt.get(id) || 0;
-    if (this.suspended || Date.now() - last < LIMIT_REFRESH_MS || this.store.getAccount(id)?.status !== 'ready') return;
+    const minInterval = force ? USAGE_LIMIT_REFRESH_MIN_MS : LIMIT_REFRESH_MS;
+    if (this.suspended || Date.now() - last < minInterval || this.store.getAccount(id)?.status !== 'ready') return;
     this.limitRefreshedAt.set(id, Date.now());
     this.refreshStatus(id).catch(() => {});
   }
@@ -1432,20 +1448,25 @@ export class AccountManager {
     if (!list.length) return null;
     let earliestUntil = Infinity;
     let allRateLimit = true;
+    let allUsageLimit = true;
     for (const account of list) {
       const info = account ? this.#routingCooldown(account.id, now, model) : null;
       if (!info || !info.shield || info.until <= now) return null;
       if (info.until < earliestUntil) earliestUntil = info.until;
-      if (info.reason !== 'rate_limit') allRateLimit = false;
+      if (info.reason !== 'rate_limit' && info.reason !== 'usage_limit') allRateLimit = false;
+      if (info.reason !== 'usage_limit') allUsageLimit = false;
     }
     if (!Number.isFinite(earliestUntil)) return null;
     const retryAfter = Math.max(1, Math.ceil((earliestUntil - now) / 1000));
     const modelLabel = normalizeModelKey(model);
-    const err = allRateLimit
-      ? httpError(429, `所有可用账号当前均处于上游限流冷却保护中（约 ${retryAfter} 秒后恢复）`, 'rate_limit_exceeded')
-      : httpError(503, `所有可用账号当前均处于上游过载冷却保护中（${modelLabel ? `模型 ${modelLabel}，` : ''}约 ${retryAfter} 秒后恢复）`, 'server_is_overloaded');
+    const err = allUsageLimit
+      ? httpError(429, `所有可用账号当前均已达到额度上限冷却保护中（约 ${retryAfter} 秒后重试）`, 'usage_limit_reached')
+      : allRateLimit
+        ? httpError(429, `所有可用账号当前均处于上游限流冷却保护中（约 ${retryAfter} 秒后恢复）`, 'rate_limit_exceeded')
+        : httpError(503, `所有可用账号当前均处于上游过载冷却保护中（${modelLabel ? `模型 ${modelLabel}，` : ''}约 ${retryAfter} 秒后恢复）`, 'server_is_overloaded');
     err.retryAfter = retryAfter;
     err.coolingShield = true;
+    if (allUsageLimit) err.usageLimitReached = true;
     if (!allRateLimit) err.upstreamOverloaded = true;
     err.details = { coolingShield: true, retryAfter, ...(modelLabel ? { model: modelLabel } : {}) };
     return err;
@@ -1605,10 +1626,20 @@ export class AccountManager {
     let reason = null;
     let shield = false;
     if (status === 429) {
-      durationMs = retryMs != null ? Math.max(15_000, retryMs) : 30_000;
-      reason = 'rate_limit';
-      shield = Boolean((retryMs != null && retryMs > COOLING_SHIELD_MIN_RETRY_AFTER_MS) || failures >= 2);
-      this.refreshAfterLimit(id);
+      const isUsageLimit = isUsageLimitAttempt(code, event.message);
+      if (isUsageLimit) {
+        // 账号自身额度用尽（The usage limit has been reached）：立即开启冷却保护避让该账号并尽快刷新真实额度，
+        // 同时不联动冷却同代理出口 IP 下的其他健康账号。
+        durationMs = retryMs != null ? Math.max(60_000, retryMs) : USAGE_LIMIT_DEFAULT_COOLDOWN_MS;
+        reason = 'usage_limit';
+        shield = true;
+        this.refreshAfterLimit(id, { force: true });
+      } else {
+        durationMs = retryMs != null ? Math.max(15_000, retryMs) : 30_000;
+        reason = 'rate_limit';
+        shield = Boolean((retryMs != null && retryMs > COOLING_SHIELD_MIN_RETRY_AFTER_MS) || failures >= 2);
+        this.refreshAfterLimit(id);
+      }
     } else if (code === 'proxy_error') {
       durationMs = Math.min(120_000, 15_000 * (2 ** Math.min(failures - 1, 3)));
       reason = 'proxy_error';

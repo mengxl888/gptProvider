@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { affinityKey } from '../codex/accountPicker.js';
 import { httpError } from '../codex/accounts.js';
 import { finalReasoning, finalText, runTurn } from '../codex/turn.js';
-import { DeferredStream, sendJson } from '../http.js';
+import { DeferredStream, canRetryStream, formatDownstreamError, sendJson } from '../http.js';
 import { publicImageUrl } from '../images.js';
 import { IMAGE_MODEL_ID, isImageModel } from './images.js';
 import { turnServiceTier } from '../codex/serviceTier.js';
@@ -97,7 +97,7 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
     const saved = await images.save(image, { prompt, source, accountId: account.id, codexImagesDir });
     return saved ? `![image](${publicImageUrl(req, saved.record)})` : null;
   };
-  const meta = { id, created, model: imageMode ? IMAGE_MODEL_ID : model, body, onTurnError, saveImage, log: req.log, recordRetryError };
+  const meta = { id, created, model: imageMode ? IMAGE_MODEL_ID : model, body, onTurnError, saveImage, log: req.log, recordRetryError, allowPreDataThrow: Boolean(req.accountRetry) };
 
   if (body.stream) {
     await streamCompletion(res, client, turnArgs, meta);
@@ -134,14 +134,14 @@ export async function handleChatCompletions(req, res, body, ctx, source = 'chat'
   });
 }
 
-async function streamCompletion(res, client, turnArgs, { id, created, model, body, onTurnError, saveImage, log, recordRetryError }) {
+async function streamCompletion(res, client, turnArgs, { id, created, model, body, onTurnError, saveImage, log, recordRetryError, allowPreDataThrow = false }) {
   // 响应头等到第一段输出再发：在这之前失败，还能换账号或改用 API 上游重试。
   const stream = new DeferredStream(res, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache',
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
-  });
+  }, { sseKind: 'chat' });
   const data = (payload) => `data: ${JSON.stringify(payload)}\n\n`;
   const send = (payload) => {
     if (!res.destroyed) stream.write(data(payload));
@@ -165,8 +165,8 @@ async function streamCompletion(res, client, turnArgs, { id, created, model, bod
   let wroteReasoning = false;
   let imageCount = 0;
   const keepAlive = setInterval(() => {
-    if (!res.destroyed) stream.write(': keep-alive\n\n');
-  }, 15_000);
+    if (stream.committed && !res.destroyed) stream.writeComment(': keep-alive\n\n');
+  }, 5_000);
 
   try {
     const result = await runTurn(client, {
@@ -221,10 +221,11 @@ async function streamCompletion(res, client, turnArgs, { id, created, model, bod
     await queue;
     onTurnError(err);
     // 还没输出任何内容：按普通错误抛出，交给 failover.js 换账号或改用 API 上游。
-    if (!stream.committed) throw err;
-    // 流式响应的状态码已经是 200，失败要单独记到日志里。
+    if (!stream.committed || (allowPreDataThrow && canRetryStream(res))) throw err;
+    // 流式响应的状态码已经是 200，失败要单独记到日志里；发给下游的错误对 429/额度耗尽做非 429 改写。
     log?.fail(err);
-    send({ error: { message: err.message, type: 'codex_error', code: err.code || null } });
+    const out = formatDownstreamError(err);
+    send({ error: { message: out.message, type: out.remapped ? out.type : 'codex_error', code: out.code || null } });
   } finally {
     clearInterval(keepAlive);
     stream.close();

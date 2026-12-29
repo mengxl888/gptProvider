@@ -2,6 +2,16 @@
 export const MAX_ERROR_BODY_BYTES = 64 * 1024;
 const MAX_MESSAGE_CHARS = 1536;
 const MAX_VALIDATION_ERRORS = 8;
+const SPECIFIC_ERROR_TYPES = new Set([
+  'usage_limit_reached',
+  'usage_limit_exceeded',
+  'rate_limit_exceeded',
+  'insufficient_quota',
+  'usage_not_included',
+  'server_is_overloaded',
+  'server_overloaded',
+  'policy_capacity_unavailable',
+]);
 
 export async function readResponseError(response, { secrets = [] } = {}) {
   const redactions = secrets.filter((value) => typeof value === 'string' && value.length > 0);
@@ -21,8 +31,8 @@ export async function readResponseError(response, { secrets = [] } = {}) {
     }
   }
 
-  const code = safe(parsed.code, 128) || undefined;
   const type = safe(parsed.type, 128) || undefined;
+  const code = safe(parsed.code, 128) || (type && SPECIFIC_ERROR_TYPES.has(type) ? type : undefined);
   const param = parsed.param === null ? null : safe(parsed.param, 256) || undefined;
   const validation = parsed.validation?.slice(0, MAX_VALIDATION_ERRORS).map((item) => ({
     ...(item.param ? { param: safe(item.param, 256) } : {}),
@@ -40,7 +50,7 @@ export async function readResponseError(response, { secrets = [] } = {}) {
     headers['x-request-id'] = requestId;
     message = `${message} [request_id: ${requestId}]`;
   }
-  const retryAfter = safe(response.headers.get('retry-after'), 128);
+  const retryAfter = safe(response.headers.get('retry-after'), 128) || safe(parsed.retryAfter, 128);
   if (retryAfter) headers['retry-after'] = retryAfter;
   const details = { upstreamStatus: response.status };
   if (requestId) details.requestId = requestId;
@@ -97,6 +107,7 @@ function extractError(value, depth = 0) {
   const own = {
     message: scalar(value.message) || scalar(value.msg),
     code: scalar(value.code), type: scalar(value.type),
+    retryAfter: extractRetryHint(value),
     ...(Object.hasOwn(value, 'param') ? { param: value.param === null ? null : scalar(value.param) } : {}),
   };
   const nested = extractError(value.error ?? value.response?.error ?? value.detail, depth + 1);
@@ -105,8 +116,21 @@ function extractError(value, depth = 0) {
     message: nested.message || own.message,
     code: nested.code || own.code,
     type: nested.type || own.type,
+    retryAfter: nested.retryAfter || own.retryAfter,
     ...(nested.param === undefined && own.param !== undefined ? { param: own.param } : {}),
   };
+}
+
+function extractRetryHint(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  if (value.resets_in_seconds != null && Number.isFinite(Number(value.resets_in_seconds)) && Number(value.resets_in_seconds) > 0) {
+    return String(Math.ceil(Number(value.resets_in_seconds)));
+  }
+  if (value.resets_at != null && Number.isFinite(Number(value.resets_at))) {
+    const sec = Math.ceil(Number(value.resets_at) - Date.now() / 1000);
+    if (sec > 0) return String(sec);
+  }
+  return undefined;
 }
 
 function location(loc) {

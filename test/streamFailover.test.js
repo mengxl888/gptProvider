@@ -152,14 +152,17 @@ test('chat stream: without an API upstream the last account error is returned as
   assert.equal(s.res.headersSent, false);
 });
 
-test('chat stream: a failure after output has started is not retried and ends the stream with an error', async (t) => {
+test('chat stream: a failure after output has started is not retried and ends the stream with a non-429 error while logging the real 429', async (t) => {
   const s = setup(t, { a: { text: '一半', fail: usageLimit }, b: { text: '来自 b' } });
   await s.run(chat);
   assert.deepEqual(s.used, ['a']);
   assert.match(s.res.text, /一半/);
-  assert.match(s.res.text, /"error":\{"message":"synthetic usage limit"/);
+  assert.match(s.res.text, /"error":\{"message":"上游节点当前暂时不可用，请稍后重试","type":"server_error","code":"upstream_unavailable"\}/);
+  assert.doesNotMatch(s.res.text, /usage limit|usageLimitExceeded|429/i);
   assert.match(s.res.text, /data: \[DONE\]/);
   assert.equal(s.fails.length, 1);
+  assert.equal(s.fails[0].status, 429);
+  assert.equal(s.fails[0].code, 'usageLimitExceeded');
   assert.equal(s.upstreamCalls.length, 0);
 });
 

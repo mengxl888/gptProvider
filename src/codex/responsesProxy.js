@@ -13,7 +13,7 @@ import { codexCliUserAgent, codexIdentityForUserAgent, normalizeSystemMessages, 
 import { isOverloaded, responseErrorStatus, waitForOverloadRetry } from './responseRetry.js';
 import { RoutingCookies } from './routingCookies.js';
 import { applyServiceTierPolicy } from './serviceTier.js';
-import { DeferredStream, sendJson } from '../http.js';
+import { DeferredStream, canRetryStream, formatDownstreamError, isUpstreamRateLimitError, sendJson } from '../http.js';
 import { clip } from '../requestLog.js';
 
 const RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses';
@@ -116,6 +116,16 @@ const WS_INTERNAL_EVENTS = new Set([
 const WS_RECOVERABLE_ERROR_CODES = new Set([
   'websocket_connection_limit_reached',
   'previous_response_not_found',
+]);
+const SPECIFIC_ERROR_TYPES = new Set([
+  'usage_limit_reached',
+  'usage_limit_exceeded',
+  'rate_limit_exceeded',
+  'insufficient_quota',
+  'usage_not_included',
+  'server_is_overloaded',
+  'server_overloaded',
+  'policy_capacity_unavailable',
 ]);
 
 // 诊断：客户端断开后，同一线程在这段时间内的下一次请求会和它互相关联（间隔、是否同一回合、新增了哪些输入项），
@@ -242,7 +252,7 @@ export class CodexResponsesProxy {
     ));
     req.log?.request({ model: payload.model, stream: body.stream });
     const { userAgent, userAgentRewritten } = responsesUserAgent(req.headers['user-agent'], this.store.data.settings.userAgentMode, codexCliUserAgent(this.codex.version));
-    if (ignoredParams.length > 0) {
+    if (ignoredParams.length > 0 && !res.headersSent) {
       // 账号后端不接受这些字段。兼容客户端默认值，但不伪装成已经实施硬性限制。
       res.setHeader('x-gptprovider-ignored-parameters', ignoredParams.join(', '));
       res.setHeader('access-control-expose-headers', 'x-gptprovider-ignored-parameters');
@@ -360,8 +370,8 @@ export class CodexResponsesProxy {
           payload = payloadState.payload;
           auth = authState.auth;
           if (wsState.stream && !wsState.stream.committed) wsState.stream.close();
-          const canFallback = allowHttpFallback && wsErr?.wsFallbackable && !wsState.stream?.committed && !wsState.tracker?.output
-            && !res.headersSent && !res.destroyed && !abort.signal.aborted;
+          const canFallback = allowHttpFallback && wsErr?.wsFallbackable && !wsState.stream?.dataWritten && !wsState.tracker?.output
+            && canRetryStream(res) && !res.destroyed && !abort.signal.aborted;
           if (!canFallback) {
             tracker = wsState.tracker;
             stream = wsState.stream;
@@ -484,7 +494,9 @@ export class CodexResponsesProxy {
           if (req.accountRetry?.overloadInPlace && isOverloaded(error, upstream.status)) {
             err.upstreamOverloaded = true;
           }
-          for (const [name, value] of Object.entries(error.headers)) res.setHeader(name, value);
+          if (!res.headersSent) {
+            for (const [name, value] of Object.entries(error.headers)) res.setHeader(name, value);
+          }
           throw err;
         }
         // Codex 原生后端有时不发送 Content-Type；此时由 SSE 解析及终态校验确认协议。
@@ -504,6 +516,7 @@ export class CodexResponsesProxy {
             'x-accel-buffering': 'no',
           }, {
             holdMs: this.streamHoldMs,
+            sseKind: 'responses',
             onCommit: () => { diag.committedMs ??= ms(); },
           });
           // DeferredStream 延迟提交响应头期间不发送空事件；提交后定期发注释，
@@ -533,8 +546,16 @@ export class CodexResponsesProxy {
           if (!body.stream && tracker.error) throw tracker.error;
           if (body.stream) {
             if (res.destroyed) throw abortedError();
-            // 客户端还什么都没收到就失败了，按普通错误抛出
-            if (!stream.committed && failure && !tracker.failureAfterOutput) throw failure;
+            // 客户端还没收到任何 SSE 事件数据就失败了，按普通错误抛出（即便保活头已发，外层仍可换号或切 API 中转）
+            if (!stream.dataWritten && failure && !tracker.failureAfterOutput) throw failure;
+            if (stream.dataWritten && failure && isUpstreamRateLimitError(failure)) {
+              const out = formatDownstreamError(failure);
+              stream.write(formatSseFrame('error', JSON.stringify({ type: 'error', code: out.code, message: out.message })));
+              forwardedFailure = true;
+              diag.phase = 'terminal';
+              diag.terminalMs = ms();
+              break;
+            }
             if (!(tracker.output ? stream.write(chunk) : stream.hold(chunk))) {
               const waitStarted = Date.now();
               diag.drainWaits = (diag.drainWaits || 0) + 1;
@@ -546,13 +567,13 @@ export class CodexResponsesProxy {
             }
             if (stream.committed) {
               diag.committedMs ??= ms();
-              diag.phase = 'streaming';
+              if (stream.dataWritten) diag.phase = 'streaming';
             }
           }
           // `error` 是 Responses 流的终态错误。客户端收到它后会主动结束
           // 自己的读取；网关必须在这里收尾，不能继续等待一个永远不会来的
           // response.completed/EOF。
-          if (tracker.failure && stream?.committed) {
+          if (tracker.failure && stream?.dataWritten) {
             forwardedFailure = Boolean(tracker.error);
             diag.phase = 'terminal';
             diag.terminalMs = ms();
@@ -627,7 +648,7 @@ export class CodexResponsesProxy {
       if (observedModel) req.log?.resolvedModel(observedModel);
       const observedFailure = err?.code === 'invalid_upstream_response'
         ? null
-        : tracker?.failure && stream?.committed ? tracker.failure : null;
+        : tracker?.failure && stream?.dataWritten ? tracker.failure : null;
       const retryAfterVal = err?.retryAfter ?? observedFailure?.retryAfter ?? tracker?.failure?.retryAfter ?? null;
       if (retryAfterVal != null && String(retryAfterVal).trim()) {
         diag.retryAfter = clip(String(retryAfterVal).trim(), 40);
@@ -645,17 +666,20 @@ export class CodexResponsesProxy {
         }
         throw abortedError();
       }
-      if (!res.headersSent) {
+      // 还没向客户端写出任何 SSE 事件（含仅发了 15s 保活头的情况），在外层 failover/poolRouter 托管下直接抛回外层：
+      // 这样长耗时后的 429 额度耗尽 / 503 过载仍能换其他 Codex 账号或改用 API 中转，而不是直接终止流。
+      if (!res.headersSent || (req.accountRetry && canRetryStream(res))) {
         if (err.status) throw err;
         throw httpError(502, abort.signal.aborted ? 'Codex Responses 上游响应超时' : '连接 Codex Responses 上游失败', 'upstream_unreachable');
       }
-      // 已输出的流不重发；以失败事件收尾，并保留日志里的实际错误。
+      // 已输出的流（或无外层托管且已发响应头）不重发；日志保留真实错误，发给下游的错误对 429/额度耗尽做非 429 改写。
       const failure = err.status ? err : httpError(502, 'Codex Responses 上游连接中断', 'upstream_disconnected');
       req.log?.fail(failure);
       if (!forwardedFailure) {
-        res.end(`event: error\ndata: ${JSON.stringify({ type: 'error', code: failure.code, message: failure.message })}\n\n`);
+        const out = formatDownstreamError(failure);
+        res.end(`event: error\ndata: ${JSON.stringify({ type: 'error', code: out.code, message: out.message })}\n\n`);
       } else {
-        // 上游 error 事件已经原样发给客户端，避免再追加一个重复的错误帧。
+        // 上游 error 事件已经发给客户端，避免再追加一个重复的错误帧。
         res.end();
       }
     } finally {
@@ -779,8 +803,9 @@ export class CodexResponsesProxy {
     let wsKeepAlive = null;
 
     const resetStreamForRetry = () => {
-      // 响应头因保活提前发出但尚未向客户端写出任何 SSE 事件时，保留当前 wsStream 供重试无缝续写；
+      // 响应头因保活提前发出但尚未向客户端写出任何 SSE 事件时，保留当前 wsStream 并丢弃旧开场缓存供重试无缝续写；
       // 响应头尚未发出时先关闭定时器，避免重试握手期间提前提交响应头而阻断外层换号/回退。
+      wsStream?.discardPending?.();
       if (wsStream && !wsStream.committed) {
         wsStream.close();
         if (wsKeepAlive) {
@@ -895,6 +920,7 @@ export class CodexResponsesProxy {
             'x-accel-buffering': 'no',
           }, {
             holdMs: this.streamHoldMs,
+            sseKind: 'responses',
             onCommit: () => { diag.committedMs ??= ms(); },
           });
           wsKeepAlive = setInterval(() => {
@@ -976,6 +1002,14 @@ export class CodexResponsesProxy {
               if (res.destroyed) throw abortedError();
               if (!wsStream.dataWritten && failure && !wsTracker.failureAfterOutput) {
                 throw this.#classifyWsFailure(failure, req, wsTracker, wsStream);
+              }
+              if (wsStream.dataWritten && failure && isUpstreamRateLimitError(failure)) {
+                const out = formatDownstreamError(failure);
+                wsStream.write(formatSseFrame('error', JSON.stringify({ type: 'error', code: out.code, message: out.message })));
+                wsState.forwardedFailure = true;
+                diag.phase = 'terminal';
+                diag.terminalMs = ms();
+                break;
               }
               const frame = formatSseFrame(eventType, rawText);
               if (!(wsTracker.output ? wsStream.write(frame) : wsStream.hold(frame))) {
@@ -1082,9 +1116,9 @@ export class CodexResponsesProxy {
           if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && isOverloaded(err, err.status)) {
             this.#markPriorityDowngraded(account.id, activePayload.model, 'overloaded');
           }
-          // 响应头尚未发出且开启了外层换号时，把 503 交给 failover.js 处理；
-          // 若响应头已因保活发出（外层无法再换号），但尚未写出任何 SSE 事件，则在本连接内短暂等待后重试一次。
-          const allowInlineOverload = !req.accountRetry?.overloadInPlace || Boolean(wsStream?.committed);
+          // 未向客户端写出任何 SSE 事件且开启了外层换号时，把 503 交给 failover.js / PoolRouter 统一处理（含保活头已发的情况）；
+          // 无外层换号或已无法外层重试时，若尚未写出任何 SSE 事件，则在本连接内短暂等待后重试一次。
+          const allowInlineOverload = !req.accountRetry?.overloadInPlace || !canRetryStream(res);
           if (beforeClientData && !fastCheck && allowInlineOverload && isOverloaded(err, err.status) && !retriedOverload) {
             retriedOverload = true;
             if (allowPriorityAutoStandard && activePayload.service_tier === 'priority') {
@@ -1920,13 +1954,18 @@ class ResponsesTracker {
         const fallbackStatus = rawStatus === 401 ? 503
           : (rawStatus != null && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : undefined);
         const status = responseErrorStatus(error, fallbackStatus);
-        const code = error.code || (rawStatus === 401 ? 'account_auth_failed' : 'upstream_error');
+        const rawType = typeof error.type === 'string' && error.type !== 'error' ? clip(error.type, 128) : null;
+        const code = error.code || (rawType && SPECIFIC_ERROR_TYPES.has(rawType) ? rawType : null)
+          || (rawStatus === 401 ? 'account_auth_failed' : 'upstream_error');
         let msg = redactWsErrorMessage(error.message, this.secrets)
           || (rawStatus ? `Codex Responses 上游返回 HTTP ${rawStatus}` : 'Codex Responses 上游错误');
         const reqId = errHdrs['x-request-id'] || this.requestId;
         if (reqId && !msg.includes(reqId)) msg = `${msg} [request_id: ${reqId}]`;
         const err = httpError(status, msg, code);
-        if (typeof error.type === 'string' && error.type !== 'error') err.type = clip(error.type, 128);
+        if (rawType) err.type = rawType;
+        if (code === 'usage_limit_reached' || code === 'usage_limit_exceeded' || /\busage[_ ]limit\b/i.test(msg)) {
+          err.usageLimitReached = true;
+        }
         if (error.param !== undefined) err.param = error.param === null ? null : clip(error.param, 256);
         if (rawStatus != null) {
           err.upstreamStatus = rawStatus;
@@ -2016,7 +2055,15 @@ export function isOutputEvent(event) {
 }
 
 function failedError(error, retryAfter = null) {
-  const err = httpError(responseErrorStatus(error), error?.message || 'Codex Responses 请求失败', error?.code || 'upstream_error');
+  const rawType = typeof error?.type === 'string' && SPECIFIC_ERROR_TYPES.has(error.type) ? error.type : null;
+  const code = error?.code || rawType || 'upstream_error';
+  const message = error?.message || 'Codex Responses 请求失败';
+  const isRateOrUsage = code === 'usage_limit_reached' || code === 'usage_limit_exceeded'
+    || code === 'rate_limit_exceeded' || /\b(?:usage[_ ]limit|rate[_ ]limit)\b/i.test(message);
+  const err = httpError(responseErrorStatus(error, isRateOrUsage ? 429 : 502), message, code);
+  if (code === 'usage_limit_reached' || code === 'usage_limit_exceeded' || /\busage[_ ]limit\b/i.test(message)) {
+    err.usageLimitReached = true;
+  }
   if (retryAfter) err.retryAfter = retryAfter;
   return err;
 }
@@ -2028,6 +2075,13 @@ function extractRetryAfterField(obj) {
   if (obj.retry_after_ms != null && Number.isFinite(Number(obj.retry_after_ms))) {
     const sec = Number(obj.retry_after_ms) / 1000;
     if (sec >= 0) return String(sec);
+  }
+  if (obj.resets_in_seconds != null && Number.isFinite(Number(obj.resets_in_seconds)) && Number(obj.resets_in_seconds) > 0) {
+    return String(Math.ceil(Number(obj.resets_in_seconds)));
+  }
+  if (obj.resets_at != null && Number.isFinite(Number(obj.resets_at))) {
+    const sec = Math.ceil(Number(obj.resets_at) - Date.now() / 1000);
+    if (sec > 0) return String(sec);
   }
   return null;
 }

@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { affinityKey } from '../codex/accountPicker.js';
 import { httpError } from '../codex/accounts.js';
 import { finalText, runTurn } from '../codex/turn.js';
-import { DeferredStream, sendJson } from '../http.js';
+import { DeferredStream, canRetryStream, formatDownstreamError, sendJson } from '../http.js';
 import { IMAGE_CHAT_INSTRUCTIONS, NO_IMAGE_INSTRUCTIONS, buildPrompt } from './chat.js';
 import { IMAGE_MODEL_ID, isImageModel } from './images.js';
 import { PREAMBLE_EVENTS, canUseNativeResponses, codexClientMeta, needsNativeResponses, subagentLimitExempt } from '../codex/responsesProxy.js';
@@ -223,7 +223,7 @@ export async function handleResponses(req, res, body, ctx) {
     'cache-control': 'no-cache',
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
-  });
+  }, { sseKind: 'responses' });
   let sequence = 0;
   builder.emit = (type, data) => {
     if (res.destroyed) return;
@@ -235,7 +235,7 @@ export async function handleResponses(req, res, body, ctx) {
   const keepAlive = setInterval(() => {
     // Keep the deferred failover window intact. Once headers are committed,
     // send comments often enough to prevent downstream idle timeouts.
-    if (stream.committed && !res.destroyed) stream.write(': keep-alive\n\n');
+    if (stream.committed && !res.destroyed) stream.writeComment(': keep-alive\n\n');
   }, KEEP_ALIVE_MS);
   builder.start();
   try {
@@ -252,10 +252,10 @@ export async function handleResponses(req, res, body, ctx) {
     }
     await queue;
     // 还没输出任何内容：按普通错误抛出，交给 failover.js 换账号或改用 API 上游
-    if (!stream.committed) throw err;
-    // 流式响应的状态码已经是 200，失败要单独记到日志里
+    if (!stream.committed || (req.accountRetry && canRetryStream(res))) throw err;
+    // 流式响应的状态码已经是 200，失败要单独记到日志里；发给下游的错误对 429/额度耗尽做非 429 改写
     req.log?.fail(err);
-    builder.fail(err);
+    builder.fail(formatDownstreamError(err));
   } finally {
     clearInterval(keepAlive);
     stream.close();

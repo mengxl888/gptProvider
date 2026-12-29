@@ -2140,7 +2140,7 @@ function strategyDescText(st) {
 }
 // 与服务端 accountPicker.js 一致：没写权重按 1；轮询只在能接请求（已登录、没停用）、权重大于 0 的账号之间分配
 const accountWeight = (a) => (Number.isInteger(a.weight) ? a.weight : 1);
-const COOLDOWN_REASON = { rate_limit: '429 限流避让', proxy_error: '代理异常冷却', auth_error: '鉴权波动冷却', overloaded: '上游过载避让', transport_error: '连接异常冷却' };
+const COOLDOWN_REASON = { usage_limit: '额度已满避让', rate_limit: '429 限流避让', proxy_error: '代理异常冷却', auth_error: '鉴权波动冷却', overloaded: '上游过载避让', transport_error: '连接异常冷却' };
 const isAccountCooling = (a, now = Date.now()) => Boolean(a?.coolingUntil && a.coolingUntil > now);
 const accountInflight = (a) => (a?.queue?.active || 0) + (a?.queue?.subagentActive || 0);
 const isAccountIdleUsable = (a, now = Date.now()) => Boolean(a?.usable && accountWeight(a) > 0 && !isAccountCooling(a, now) && !a.limited && accountInflight(a) === 0);
