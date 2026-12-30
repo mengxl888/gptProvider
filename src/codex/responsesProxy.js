@@ -848,7 +848,12 @@ export class CodexResponsesProxy {
           routingHint: clip(headers['x-codex-routing-hint'], 120),
           installationId: Boolean(headers['x-codex-installation-id']),
         };
-        diag.routing = { sent: routing.names, received: [], cfRay: null };
+        diag.routing = {
+          sent: reused ? [...entry.routingSent] : routing.names,
+          received: [],
+          cfRay: reused ? (entry.cfRay ?? null) : null,
+        };
+        let pendingWsRouting = null;
 
         if (!entry) {
           try {
@@ -863,6 +868,8 @@ export class CodexResponsesProxy {
               syntheticSessionId,
             );
           } catch (err) {
+            const errCfRay = clip(extractHeaderValue(err?.handshakeHeaders, 'cf-ray'), 40);
+            if (errCfRay) diag.routing.cfRay = errCfRay;
             if (!abort.signal.aborted && !res.destroyed && err?.upstreamStatus === 401) {
               if (!fastCheck && !refreshedAuth) {
                 refreshedAuth = true;
@@ -902,6 +909,16 @@ export class CodexResponsesProxy {
               err.wsFallbackable = true;
             }
             throw err;
+          }
+          const handshakeHeaders = entry.ws?.handshakeHeaders || null;
+          entry.routingSent = [...routing.names];
+          entry.cfRay = clip(extractHeaderValue(handshakeHeaders, 'cf-ray'), 40);
+          diag.routing.cfRay = entry.cfRay;
+          if (!fastCheck) {
+            const setCookies = extractSetCookieHeaders(handshakeHeaders);
+            if (setCookies.length > 0) {
+              pendingWsRouting = { scope: routingScope, requestedTier: activePayload.service_tier || null, setCookies };
+            }
           }
         }
         diag.wsReused = reused;
@@ -1055,8 +1072,17 @@ export class CodexResponsesProxy {
           wsTracker.finish();
           delete diag.closeReason;
           delete diag.wsCloseCode;
-          const tierMismatch = activePayload.service_tier && wsTracker.terminalTier !== activePayload.service_tier;
+          const tierMismatch = Boolean(activePayload.service_tier && wsTracker.terminalTier !== activePayload.service_tier);
           if (!fastCheck && tierMismatch) this.routingCookies.clear(routingScope);
+          if (!fastCheck && pendingWsRouting) {
+            const terminalTier = wsTracker.terminalTier;
+            const targetScope = tierMismatch
+              ? (terminalTier ? this.#routingScope(account, terminalTier) : null)
+              : pendingWsRouting.scope;
+            if (targetScope) {
+              diag.routing.received = this.routingCookies.store(targetScope, this.httpUrl, pendingWsRouting.setCookies);
+            }
+          }
           let checkinKey = wsKey;
           if (allowPriorityAutoStandard && activePayload.service_tier === 'priority' && tierMismatch && wsTracker.terminalTier) {
             // 上游将 priority 降级回标准档（例如 Plus 账号）：记住该 (账号, 模型) 4 小时内改走标准档，
@@ -1186,7 +1212,11 @@ export class CodexResponsesProxy {
   #headers(clientHeaders, auth, userAgent, payload, cookie, sessionTurnState = null, {
     installationId = null, pinInstallationId = false, sanitizeDeviceMetadata = false,
   } = {}) {
-    const { originator, version } = codexIdentityForUserAgent(userAgent);
+    const { originator, version } = codexIdentityForUserAgent(userAgent, {
+      originator: clientHeaders.originator,
+      version: clientHeaders.version,
+      preserveClientIdentity: !sanitizeDeviceMetadata,
+    });
     const headers = {
       'content-type': 'application/json',
       accept: 'text/event-stream',
@@ -1537,6 +1567,22 @@ export function wsBetaHeader(raw) {
   return [...extras, WEBSOCKET_BETA].join(', ');
 }
 
+function extractHeaderValue(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  const raw = headers[name] ?? headers[name.toLowerCase()];
+  if (Array.isArray(raw)) return typeof raw[0] === 'string' ? raw[0] : null;
+  return typeof raw === 'string' ? raw : null;
+}
+
+function extractSetCookieHeaders(headers) {
+  if (!headers) return [];
+  if (typeof headers.getSetCookie === 'function') return headers.getSetCookie();
+  const raw = headers['set-cookie'];
+  if (Array.isArray(raw)) return raw.filter((line) => typeof line === 'string' && line.length > 0);
+  return typeof raw === 'string' && raw.length > 0 ? [raw] : [];
+}
+
 function formatSseFrame(eventType, rawJson) {
   return eventType ? `event: ${eventType}\ndata: ${rawJson}\n\n` : `data: ${rawJson}\n\n`;
 }
@@ -1544,10 +1590,12 @@ function formatSseFrame(eventType, rawJson) {
 // 按 (账号, 线程/无状态桶, 速度档位) 复用空闲的 WebSocket v2 连接，对应官方客户端的 ModelClientSession。
 // 同一条连接同时只服务一个回合；并发请求另开独立连接，每个桶支持多槽位（LIFO 优先取最近活跃热连接）互不串帧。
 export class WsSessionEntry {
-  constructor(ws, accessToken, { syntheticSessionId = null } = {}) {
+  constructor(ws, accessToken, { syntheticSessionId = null, routingSent = null, cfRay = null } = {}) {
     this.ws = ws;
     this.accessToken = accessToken;
     this.syntheticSessionId = syntheticSessionId;
+    this.routingSent = Array.isArray(routingSent) ? [...routingSent] : [];
+    this.cfRay = cfRay;
     this.open = true;
     this.idleTimer = null;
     this.pingTimer = null;

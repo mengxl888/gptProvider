@@ -47,9 +47,26 @@ export const DEFAULT_USER_AGENT_MODE = 'always';
 const CODEX_PRODUCT = /^(codex_cli_rs|codex_exec|codex-tui|codex_vscode|codex_atlas|codex_chatgpt_desktop|Codex Desktop)\/(\d+\.\d+\.\d+[-.\w]*)(?: |$)/;
 
 // 官方客户端的 originator 请求头和 User-Agent 是同一个标识（UA 以 originator 开头，见 default_client.rs default_headers）。
-export function codexIdentityForUserAgent(userAgent) {
-  const [, originator = 'codex_cli_rs', version] = CODEX_PRODUCT.exec(String(userAgent ?? '')) || [];
-  return { originator, version };
+export function isOfficialCodexOriginator(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === 'codex_local_gateway') return false;
+  return /^(?:codex[_-][a-z0-9_-]{1,40}|Codex Desktop)$/.test(trimmed);
+}
+
+export function codexIdentityForUserAgent(userAgent, {
+  originator: incomingOriginator,
+  version: incomingVersion,
+  preserveClientIdentity = false,
+} = {}) {
+  const [, parsedOriginator = 'codex_cli_rs', parsedVersion] = CODEX_PRODUCT.exec(String(userAgent ?? '')) || [];
+  const originator = preserveClientIdentity && isOfficialCodexOriginator(incomingOriginator)
+    ? incomingOriginator.trim()
+    : parsedOriginator;
+  const fallbackVersion = preserveClientIdentity && typeof incomingVersion === 'string' && /^\d+\.\d+\.\d+[-.\w]*$/.test(incomingVersion.trim())
+    ? incomingVersion.trim()
+    : undefined;
+  return { originator, version: parsedVersion || fallbackVersion };
 }
 
 export function responsesUserAgent(incoming, mode = DEFAULT_USER_AGENT_MODE, target = codexCliUserAgent()) {

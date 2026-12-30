@@ -935,3 +935,207 @@ test('WebSocket handshake strips HTTP-only responses=experimental and upgrades l
   assert.equal(sockets[2].options.headers['openai-beta'], 'custom=v1, responses_websockets=2026-02-06');
   h.proxy.closeSessions();
 });
+
+test('WebSocket v2 captures routing cookies and cf-ray from HTTP 101 handshake, replays them on new handshakes, and isolates tiers', async () => {
+  let connectIndex = 0;
+  const handshakePlan = [
+    {
+      headers: {
+        'cf-ray': 'ws-ray-LAX',
+        'set-cookie': [
+          '__cflb=ws-pool-1; HttpOnly; Secure; Path=/; Max-Age=3600',
+          'chatgpt_session=SECRET_SHOULD_NOT_STORE; Path=/',
+        ],
+      },
+      tier: 'default',
+    },
+    {
+      headers: {
+        'cf-ray': 'ws-ray-SJC',
+        'set-cookie': ['__oailb=ws-pool-2; HttpOnly; Secure; Path=/; Max-Age=3600'],
+      },
+      tier: 'default',
+    },
+    {
+      headers: {
+        'cf-ray': 'ws-ray-FAST1',
+        'set-cookie': ['__oailb=ws-downgraded-std; Path=/; Max-Age=3600'],
+      },
+      tier: 'default',
+    },
+    {
+      headers: {
+        'cf-ray': 'ws-ray-FAST2',
+        'set-cookie': ['__oailb=ws-real-fast; Path=/; Max-Age=3600'],
+      },
+      tier: 'priority',
+    },
+    {
+      headers: {
+        'cf-ray': 'ws-ray-FAST3',
+      },
+      tier: 'priority',
+    },
+    {
+      headers: {
+        'cf-ray': 'ws-ray-CHECK',
+        'set-cookie': ['__oailb=ws-probe-only; Path=/; Max-Age=3600'],
+      },
+      tier: 'default',
+    },
+  ];
+
+  const { FakeWebSocket, sockets } = createMockWebSocketClass({
+    onConnect(ws) {
+      const plan = handshakePlan[connectIndex++];
+      ws.handshakeHeaders = plan.headers;
+      ws._planTier = plan.tier;
+    },
+    onSend(ws) {
+      const tier = ws._planTier || 'default';
+      for (const ev of completedEvents(`resp_cookie_${connectIndex}`, tier, 'ok')) {
+        queueMicrotask(() => ws.emitJson(ev));
+      }
+    },
+  });
+  const h = wsHarness({ WebSocketImpl: FakeWebSocket });
+
+  // 1. First WS handshake receives __cflb and cf-ray; non-whitelisted session cookie is ignored
+  const req1 = request({ 'thread-id': 'thr-ck-1' });
+  await h.proxy.handle(req1, new ResponseSink(), toolBody({ stream: false }));
+  assert.equal(sockets[0].options.headers.cookie, undefined);
+  const diag1 = req1.events.findLast((e) => e.name === 'diag' && e.value.upstream).value.upstream;
+  assert.deepEqual(diag1.routing, { sent: [], received: ['__cflb'], cfRay: 'ws-ray-LAX' });
+
+  // 2. Reused turn on same thread keeps the handshake cf-ray without duplicating received cookies
+  const req2 = request({ 'thread-id': 'thr-ck-1' });
+  await h.proxy.handle(req2, new ResponseSink(), toolBody({ stream: false }));
+  assert.equal(sockets.length, 1);
+  const diag2 = req2.events.findLast((e) => e.name === 'diag' && e.value.upstream).value.upstream;
+  assert.equal(diag2.wsReused, true);
+  assert.deepEqual(diag2.routing, { sent: [], received: [], cfRay: 'ws-ray-LAX' });
+
+  // 3. New thread opens a fresh WS and replays __cflb, then stores __oailb
+  const req3 = request({ 'thread-id': 'thr-ck-2' });
+  await h.proxy.handle(req3, new ResponseSink(), toolBody({ stream: false }));
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[1].options.headers.cookie, '__cflb=ws-pool-1');
+  const diag3 = req3.events.findLast((e) => e.name === 'diag' && e.value.upstream).value.upstream;
+  assert.deepEqual(diag3.routing, { sent: ['__cflb'], received: ['__oailb'], cfRay: 'ws-ray-SJC' });
+
+  // 4. Reused turn on thread 2 reflects the cookies sent at its WS handshake and its cf-ray
+  const req4 = request({ 'thread-id': 'thr-ck-2' });
+  await h.proxy.handle(req4, new ResponseSink(), toolBody({ stream: false }));
+  assert.equal(sockets.length, 2);
+  const diag4 = req4.events.findLast((e) => e.name === 'diag' && e.value.upstream).value.upstream;
+  assert.deepEqual(diag4.routing, { sent: ['__cflb'], received: [], cfRay: 'ws-ray-SJC' });
+
+  // 5. Fast tier isolation: priority request downgraded to default must not pollute priority scope
+  const hFast = wsHarness({ WebSocketImpl: FakeWebSocket, settings: { serviceTierMode: 'fast' } });
+  const reqFast1 = request({ 'thread-id': 'thr-fast-1' });
+  await hFast.proxy.handle(reqFast1, new ResponseSink(), toolBody({ stream: false }));
+  const diagFast1 = reqFast1.events.findLast((e) => e.name === 'diag' && e.value.upstream).value.upstream;
+  assert.deepEqual(diagFast1.routing, { sent: [], received: ['__oailb'], cfRay: 'ws-ray-FAST1' });
+
+  const reqFast2 = request({ 'thread-id': 'thr-fast-2' });
+  await hFast.proxy.handle(reqFast2, new ResponseSink(), toolBody({ stream: false }));
+  assert.equal(sockets[3].options.headers.cookie, undefined, 'downgraded default cookie must not be sent on next priority WS handshake');
+
+  const reqFast3 = request({ 'thread-id': 'thr-fast-3' });
+  await hFast.proxy.handle(reqFast3, new ResponseSink(), toolBody({ stream: false }));
+  assert.equal(sockets[4].options.headers.cookie, '__oailb=ws-real-fast');
+
+  // 6. fastCheck neither sends nor mutates the account's WS routing cookies
+  const reqProbe = request();
+  await hFast.proxy.checkFast(reqProbe, new ResponseSink(), hFast.account.id, 'gpt-6.1-sol');
+  assert.equal(sockets[5].options.headers.cookie, undefined);
+  assert.equal(hFast.proxy.routingCookies.get(`${hFast.account.id}\0direct\0priority`, 'https://chatgpt.com/backend-api/codex/responses').header, '__oailb=ws-real-fast');
+  const diagProbe = reqProbe.events.findLast((e) => e.name === 'diag' && e.value.upstream).value.upstream;
+  assert.equal(diagProbe.routing.cfRay, 'ws-ray-CHECK');
+  assert.deepEqual(diagProbe.routing.received, []);
+
+  h.proxy.closeSessions();
+  hFast.proxy.closeSessions();
+});
+
+test('WebSocket handshake failure records cf-ray from error handshakeHeaders', async () => {
+  const { FakeWebSocket } = createMockWebSocketClass({
+    onConnect(ws) {
+      const err = Object.assign(new Error('HTTP 503'), {
+        upstreamStatus: 503,
+        handshakeHeaders: { 'cf-ray': 'ws-err-NRT', 'retry-after': '12' },
+      });
+      ws.dispatchEvent(Object.assign(new Event('error'), { error: err, message: err.message }));
+      return false;
+    },
+  });
+  const h = wsHarness({ WebSocketImpl: FakeWebSocket });
+  const req = request({ 'thread-id': 'thr-ws-err-ray' });
+  await assert.rejects(
+    h.proxy.handle(req, new ResponseSink(), toolBody({ stream: false })),
+    (err) => err.status === 503,
+  );
+  const diag = req.events.findLast((e) => e.name === 'diag' && e.value.upstream).value.upstream;
+  assert.equal(diag.routing.cfRay, 'ws-err-NRT');
+  assert.equal(diag.retryAfter, '12');
+});
+
+test('non_codex mode preserves official client originator header in WS handshake and client_metadata while rejecting non-official values', async () => {
+  const { FakeWebSocket, sockets } = createMockWebSocketClass({
+    onSend(ws) {
+      for (const ev of completedEvents('resp_orig', 'default', 'ok')) {
+        queueMicrotask(() => ws.emitJson(ev));
+      }
+    },
+  });
+  const desktopUa = 'Codex Desktop/0.180.0-alpha.5.1 (Windows 10.0.26300; x86_64) unknown (Codex Desktop; 26.1218.102019)';
+
+  // 1. Official Codex originator header is preserved in non_codex mode
+  const hNonCodex = wsHarness({ WebSocketImpl: FakeWebSocket, settings: { userAgentMode: 'non_codex' } });
+  await hNonCodex.proxy.handle(
+    request({
+      'thread-id': 'thr-orig-1',
+      'user-agent': desktopUa,
+      originator: 'codex_chatgpt_desktop',
+    }),
+    new ResponseSink(),
+    toolBody({ stream: false }),
+  );
+  assert.equal(sockets[0].options.headers['user-agent'], desktopUa);
+  assert.equal(sockets[0].options.headers.originator, 'codex_chatgpt_desktop');
+  assert.equal(sockets[0].options.headers.version, '0.180.0-alpha.5.1');
+  assert.equal(sockets[0].sent[0].client_metadata.originator, 'codex_chatgpt_desktop');
+
+  // 2. Non-official or gateway-internal originator falls back to UA prefix in non_codex mode
+  for (const [idx, badOriginator] of ['third_party_bot', 'codex_local_gateway'].entries()) {
+    await hNonCodex.proxy.handle(
+      request({
+        'thread-id': `thr-orig-bad-${idx}`,
+        'user-agent': desktopUa,
+        originator: badOriginator,
+      }),
+      new ResponseSink(),
+      toolBody({ stream: false }),
+    );
+    assert.equal(sockets[idx + 1].options.headers.originator, 'Codex Desktop');
+    assert.equal(sockets[idx + 1].sent[0].client_metadata.originator, 'Codex Desktop');
+  }
+
+  // 3. always mode still overrides originator to codex_cli_rs
+  const hAlways = wsHarness({ WebSocketImpl: FakeWebSocket, settings: { userAgentMode: 'always' } });
+  await hAlways.proxy.handle(
+    request({
+      'thread-id': 'thr-orig-always',
+      'user-agent': desktopUa,
+      originator: 'codex_chatgpt_desktop',
+    }),
+    new ResponseSink(),
+    toolBody({ stream: false }),
+  );
+  assert.equal(sockets[3].options.headers.originator, 'codex_cli_rs');
+  assert.equal(sockets[3].options.headers.version, '0.170.0');
+  assert.equal(sockets[3].sent[0].client_metadata.originator, 'codex_cli_rs');
+
+  hNonCodex.proxy.closeSessions();
+  hAlways.proxy.closeSessions();
+});

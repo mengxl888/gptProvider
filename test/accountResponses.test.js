@@ -1082,7 +1082,7 @@ test('native requests replay the account routing cookies and send a consistent o
   assert.deepEqual(second.diag.routing.sent, ['__cflb']);
   assert.doesNotMatch(JSON.stringify([second.sent.cookie, second.diag]), /SYNTHETIC_SECRET/);
 
-  // 保留官方客户端自己的 UA 时，originator 用它自己的标识
+  // 保留官方客户端自己的 UA 时，优先保留其合法官方 originator 头，缺省时从 UA 提取
   const desktop = 'Codex Desktop/0.169.0-alpha.11.1 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1111.21308)';
   const kept = harness(upstreamWithCookies, { userAgentMode: 'non_codex' });
   const req = request();
@@ -1091,6 +1091,13 @@ test('native requests replay the account routing cookies and send a consistent o
   assert.equal(kept.fetchCalls[0][1].headers['user-agent'], desktop);
   assert.equal(kept.fetchCalls[0][1].headers.originator, 'Codex Desktop');
   assert.equal(kept.fetchCalls[0][1].headers.version, '0.169.0-alpha.11.1');
+
+  const reqWithOrig = request();
+  reqWithOrig.headers['user-agent'] = desktop;
+  reqWithOrig.headers.originator = 'codex_chatgpt_desktop';
+  await kept.proxy.handle(reqWithOrig, new ResponseSink(), toolBody({ client_metadata: { originator: 'codex_chatgpt_desktop' } }));
+  assert.equal(kept.fetchCalls[1][1].headers.originator, 'codex_chatgpt_desktop');
+  assert.equal(JSON.parse(kept.fetchCalls[1][1].body).client_metadata.originator, 'codex_chatgpt_desktop');
 });
 
 test('native requests isolate routing cookies when switching between standard and Fast', async () => {
