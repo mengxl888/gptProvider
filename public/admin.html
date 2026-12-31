@@ -685,7 +685,7 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
             <div class="control"><label class="switch"><input type="checkbox" id="set-auto-disable"><span></span></label></div>
           </div>
           <div class="setting">
-            <div class="desc"><b>账号限额</b><span>每个账号最多同时处理<input class="input inline-num" type="number" min="0" max="100" step="1" id="set-max-concurrent" aria-label="并发上限">路（默认 2），任意 1 分钟内最多开始<input class="input inline-num" type="number" min="0" max="1000" step="1" id="set-max-per-minute" aria-label="每分钟请求上限">次请求（默认 30），填 0 表示不限。选账号时优先匹配空闲账号，已满或冷却中的账号自动避让，活跃多轮长会话保持粘性以保住提示词缓存。</span></div>
+            <div class="desc"><b>账号限额</b><span>每个账号最多同时处理<input class="input inline-num" type="number" min="0" max="100" step="1" id="set-max-concurrent" aria-label="并发上限">路（默认 2），任意 1 分钟内最多开始<input class="input inline-num" type="number" min="0" max="1000" step="1" id="set-max-per-minute" aria-label="每分钟请求上限">次请求（默认 30），填 0 表示不限。新会话优先分给空闲账号，已满或冷却中的账号自动避让；进行中的会话固定在原账号，满了就地等空位（最多 30 秒），不换号。</span></div>
           </div>
         </div>
       </div>
@@ -1055,7 +1055,7 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
               <button data-v="active">当前账号</button><button data-v="even">平均轮询</button><button data-v="weighted">按权重</button><button data-v="api_key">按 Key 分配</button></div></div>
           </div>
           <div class="setting">
-            <div class="desc"><b>失败时换账号重试（异常自动切换其他空闲账号）</b><span>对话和 Responses 请求在首包输出前遇到上游过载、429 限流、代理异常或鉴权波动时，自动冷却避让原账号，并优先切换至其他空闲健康的账号重试（最多 3 个账号）；并发满等可重试错误直接切号不等待。</span></div>
+            <div class="desc"><b>失败时换账号重试（异常自动切换其他空闲账号）</b><span>对话和 Responses 请求在首包输出前遇到上游过载、429 限流、代理异常或鉴权波动时，自动冷却避让原账号，并优先切换至其他空闲健康的账号重试（最多 3 个账号）；进行中的会话只是遇到并发满时，在原账号等空位，不切号。</span></div>
             <div class="control"><label class="switch"><input type="checkbox" id="set-account-retry"><span></span></label></div>
           </div>
           <div class="setting">
@@ -1252,7 +1252,7 @@ dialog.lightbox { width: min(1100px, calc(100vw - 32px)); }
       <div class="field">
         <label for="key-bound-account">绑定专属 Codex 账号</label>
         <select id="key-bound-account" class="select"></select>
-        <div class="small muted" style="margin-top:5px">固定到一个账号可最大化提示词缓存命中；当该账号并发满或触发冷却时，网关会自动临时借用其他空闲账号。</div>
+        <div class="small muted" style="margin-top:5px">固定到一个账号可最大化提示词缓存命中；该账号触发冷却、或新会话遇到并发满时，网关会临时借用其他空闲账号；进行中的会话在原账号等空位。</div>
       </div>
       <div>
         <label><input id="key-trusted-subagents" type="checkbox"> 子 Agent 不计入账号并发</label>
@@ -2267,7 +2267,7 @@ function compactRuntimeCell(a, settings, now = Date.now()) {
     ? `<span class="badge accent"><span class="dot"></span>使用中 ${q.active}${maxC ? `/${maxC}` : ''}${q.subagentActive ? `+${q.subagentActive}` : ''}</span>`
     : '<span class="badge success"><span class="dot"></span>空闲可用</span>';
   const sub = (inflight > 0 || q.recent > 0)
-    ? `<div class="small muted num" style="margin-top:3px">并发 ${q.active}${maxC ? `/${maxC}` : ''} · 1m ${q.recent || 0}${maxM ? `/${maxM}` : ''}</div>`
+    ? `<div class="small muted num" style="margin-top:3px">并发 ${q.active}${maxC ? `/${maxC}` : ''} · 1m ${q.recent || 0}${maxM ? `/${maxM}` : ''}${q.queued ? ` · 等待 ${q.queued}` : ''}</div>`
     : accountWeight(a) === 0 ? '<div class="small muted" style="margin-top:3px">权重 0（不参与分流）</div>' : '';
   return `<div>${mainBadge}${sub}</div>`;
 }
@@ -2341,8 +2341,8 @@ function queueChip(a, settings) {
   const max = settings.accountMaxConcurrent;
   const perMinute = settings.accountMaxRequestsPerMinute;
   const full = a.limited === 'concurrent' ? '并发已满' : a.limited === 'per_minute' ? '每分钟次数已满' : '';
-  const title = `正在处理 ${q.active} 路${max ? `（并发上限 ${max}）` : ''}，最近 1 分钟开始 ${q.recent || 0} 次${perMinute ? `（上限 ${perMinute}）` : ''}，豁免并发的子 Agent 流 ${q.subagentActive || 0} 路${full ? `。${full}，新请求先分给其他账号` : ''}`;
-  return `<span class="chip ${full ? 'warn' : 'on'}" style="flex:none" title="${esc(title)}">${full ? `${full} · ` : ''}并发 ${q.active}${max ? `/${max}` : ''} · 1 分钟 ${q.recent || 0}${perMinute ? `/${perMinute}` : ''}${q.subagentActive ? ` · 子流 ${q.subagentActive}` : ''}</span>`;
+  const title = `正在处理 ${q.active} 路${max ? `（并发上限 ${max}）` : ''}，最近 1 分钟开始 ${q.recent || 0} 次${perMinute ? `（上限 ${perMinute}）` : ''}，豁免并发的子 Agent 流 ${q.subagentActive || 0} 路${q.queued ? `，${q.queued} 个会话请求在等空位` : ''}${full ? `。${full}，新会话先分给其他账号` : ''}`;
+  return `<span class="chip ${full ? 'warn' : 'on'}" style="flex:none" title="${esc(title)}">${full ? `${full} · ` : ''}并发 ${q.active}${max ? `/${max}` : ''} · 1 分钟 ${q.recent || 0}${perMinute ? `/${perMinute}` : ''}${q.subagentActive ? ` · 子流 ${q.subagentActive}` : ''}${q.queued ? ` · 等待 ${q.queued}` : ''}</span>`;
 }
 
 const fastCheckBusy = new Set();
@@ -4132,6 +4132,9 @@ function logDiagnostics(r) {
         : '已向上游请求 Fast，但终态回报其他档位。上游未提供原因。'}</div>`
       : fastSent && (!hasTierStages || !tier.actual) ? ' <span class="chip warn">Fast 未确认</span><div class="small muted">已向上游请求 Fast，但日志没有可确认的终态档位。</div>'
       : stripped ? ' <span class="chip warn">Fast 被网关关闭</span><div class="small muted">客户端要了 Fast，但设置里「Codex 速度档位」是「关闭 Fast」，网关没有请求 Fast。</div>' : ''}`]);
+  }
+  if (d.accountWait) {
+    rows.push(['等待空位', `<span class="small">会话固定在原账号，账号${d.accountWait.limit === 'per_minute' ? '每分钟次数' : '并发'}已满，等了 ${esc(fmtMs(d.accountWait.ms))}</span>`]);
   }
   if (d.coolingShield) {
     rows.push(['冷却保护', `<span class="chip warn">已拦截</span> <span class="small">所有可用账号均处于上游冷却保护${d.coolingShield.model ? `（模型 <span class="mono">${esc(d.coolingShield.model)}</span>）` : ''}，避免重复撞击上游；约 ${esc(d.coolingShield.retryAfter)} 秒后恢复</span>`]);

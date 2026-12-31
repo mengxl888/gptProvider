@@ -61,6 +61,7 @@ export const DUPLICATE_EMAIL_MODES = ['update', 'skip', 'create'];
 export const MAX_IMPORT_BATCH_SIZE = 200;
 const MAX_ACCOUNT_EXPORT_BYTES = 2 * 1024 * 1024;
 export const SESSION_OWNER_TTL_MS = 30 * 60_000;
+export const SESSION_WAIT_MS = 30_000;
 const MAX_SESSION_OWNERS = 2000;
 const COOLDOWN_MEMORY_MS = 5 * 60_000;
 // 遵循上游返回的 Retry-After（OpenAI 近期 503 server_is_overloaded 常下发 300–370 秒），上限 10 分钟。
@@ -122,7 +123,7 @@ export function parseRetryAfterMs(raw, now = Date.now()) {
 }
 
 export class AccountManager {
-  constructor({ store, dataDir, cmd, featureNames, codexVersion = null, fetchImpl = fetch }) {
+  constructor({ store, dataDir, cmd, featureNames, codexVersion = null, fetchImpl = fetch, sessionWaitMs = SESSION_WAIT_MS }) {
     this.store = store;
     this.accountsDir = path.join(dataDir, 'accounts');
     this.cmd = cmd;
@@ -149,6 +150,7 @@ export class AccountManager {
     this.proxyCooldowns = new Map();
     this.sessionOwners = new Map();
     this.sessionOverloads = new Map();
+    this.sessionWaitMs = sessionWaitMs;
     this.picker = new AccountPicker();
     this.keyBindings = new KeyBindings(store);
     this.queue = new AccountQueue({
@@ -1709,7 +1711,7 @@ export class AccountManager {
     }
   }
 
-  #activeSessionOwner(scope, { needsImage, hasRoom, model = null, now = Date.now() }) {
+  #activeSessionOwner(scope, { needsImage, model = null, now = Date.now() }) {
     if (!scope) return null;
     const entry = this.sessionOwners.get(scope);
     if (!entry) return null;
@@ -1720,7 +1722,7 @@ export class AccountManager {
     const account = this.store.getAccount(entry.accountId);
     if (!account || !this.usable(account) || accountWeight(account) <= 0) return null;
     if (needsImage && !this.supportsImageGeneration(account)) return null;
-    if (limitExhausted(account, now, this.#quotaThreshold()) || this.isCooling(account.id, now, model) || !hasRoom(account.id)) return null;
+    if (limitExhausted(account, now, this.#quotaThreshold()) || this.isCooling(account.id, now, model)) return null;
     return account;
   }
 
@@ -1784,7 +1786,8 @@ export class AccountManager {
   }
 
   // 按调用策略给这次请求选账号。needsImage 只在能生图的账号里选；affinityKey 让同一活跃多轮会话粘在同一账号以复用提示词缓存与持久 WS；
-  // apiKeyId 在「按 Key 分配」策略（或手动固定绑定）下将 Key 固定到一个主账号。限额已满或处于冷却的账号优先切换到其他空闲账号。
+  // apiKeyId 在「按 Key 分配」策略（或手动固定绑定）下将 Key 固定到一个主账号。处于冷却的账号优先切换到其他空闲账号；
+  // 限额已满时只有新会话会切换，进行中的会话仍返回原账号（先等到空位，见 reserveAccount）。
   // 没有可参与轮询的账号时退回当前账号；「当前账号」策略下当前账号不能用（停用、额度用完自动停用、登录失效、冷却）或已满时改用其他空闲可用账号。
   // retry 是这个请求的换账号记录 {tried, current, needsImage, model}：已经失败过的账号不会再选，见 server.js。
   // note 是可选的输出：首选账号因为限额满了或冷却被跳过时记下 note.skipped。
@@ -1845,9 +1848,9 @@ export class AccountManager {
   }
 
   #pickCandidate({ needsImage, affinityKey, sessionScope, apiKeyId, hasRoom, model = null, note, now }) {
-    // 活跃多轮会话（如已经溢出到备用空闲账号的长上下文对话）只要当前所属账号仍健康且有余量，继续固定在该账号上，
+    // 活跃多轮会话（如已经溢出到备用空闲账号的长上下文对话）只要当前所属账号仍健康，继续固定在该账号上，
     // 避免主账号恢复后会话中途跳回导致 100k+ 提示词缓存失效与 WebSocket 重连；新会话不受影响，自动回到主账号。
-    const stickyOwner = this.#activeSessionOwner(sessionScope, { needsImage, hasRoom, model, now });
+    const stickyOwner = this.#activeSessionOwner(sessionScope, { needsImage, model, now });
     if (stickyOwner) return stickyOwner;
 
     const strategy = this.store.data.settings.accountStrategy;
@@ -1944,7 +1947,9 @@ export class AccountManager {
     return this.keyBindings.pick(apiKeyId, { accounts: this.store.data.accounts, pool: records, general, hasRoom, loadOf, isCooling, now, note });
   }
 
-  // 选好账号后立即检查限额；已满则交给失败兜底，不等待空位。
+  // 进行中的会话遇到原账号满载时，先在原账号等到空位（最多 sessionWaitMs）再继续，不借用别的账号：
+  // 同一会话在账号间来回跳会丢掉提示词缓存，也像是多个账号在共享会话。等待期间原账号冷却或停用了，就放掉空位重新选账号。
+  // 其余请求选好账号后立即检查限额；已满则交给失败兜底，不等待空位。
   // 空位在这次尝试结束时归还：runWithFailover 换账号、换备用模型前调用 retry.release()，响应关闭时也会归还。
   async reserveAccount({ req, res, accountId, ...options }) {
     // A unified-pool request already selected a specific account. An explicit
@@ -1952,6 +1957,44 @@ export class AccountManager {
     accountId ??= req?.routeAccountId;
     const sessionScope = this.#sessionScope(req?.apiKeyId ?? null, options.affinityKey ?? null);
     req?.log?.sessionScope?.(sessionScope);
+    const full = accountId == null && !res.destroyed ? this.#fullSessionAccount(sessionScope, options) : null;
+    const waited = full && { id: full.account.id, slot: await this.#waitForRoom(full, { req, res, limitExempt: options.limitExempt }) };
+    try {
+      return this.#reserve({ req, res, accountId, waited, ...options });
+    } catch (err) {
+      waited?.slot.release();
+      throw err;
+    }
+  }
+
+  #fullSessionAccount(scope, { needsImage = false, model = null, retry = null, limitExempt = false }) {
+    if (!scope || retry?.tried.size) return null;
+    const account = retry?.pinned ? this.store.getAccount(retry.pinned) : this.#activeSessionOwner(scope, { needsImage, model });
+    const block = account && this.queue.blocked(account.id, { limitExempt });
+    return block ? { account, limit: block.limit } : null;
+  }
+
+  async #waitForRoom({ account, limit }, { req, res, limitExempt }) {
+    const startedAt = Date.now();
+    const disconnect = new AbortController();
+    const onClose = () => disconnect.abort(clientClosedError());
+    res.once('close', onClose);
+    try {
+      return await this.queue.wait(account.id, { limitExempt, timeoutMs: this.sessionWaitMs, signal: disconnect.signal });
+    } catch (err) {
+      if (!err.aborted) {
+        err.message = `这个会话所在的账号一直满载，等了 ${Math.round(this.sessionWaitMs / 1000)} 秒仍没有空位，请稍后重试`;
+        req?.log?.account?.(account);
+        req?.log?.diag?.({ accountLimit: err.limit });
+      }
+      throw err;
+    } finally {
+      res.off('close', onClose);
+      req?.log?.diag?.({ accountWait: { ms: Date.now() - startedAt, limit } });
+    }
+  }
+
+  #reserve({ req, res, accountId, waited, ...options }) {
     const note = {};
     let account;
     try {
@@ -1986,12 +2029,11 @@ export class AccountManager {
         limit: this.queue.blocked(note.skipped, { limitExempt: options.limitExempt })?.limit ?? note.reason ?? null,
       } });
     }
-    if (res.destroyed) {
-      throw Object.assign(new Error('客户端已断开'), { aborted: true, status: 499 });
-    }
+    if (res.destroyed) throw clientClosedError();
     let slot;
     try {
-      slot = this.queue.acquire(account.id, { limitExempt: options.limitExempt });
+      if (waited && waited.id !== account.id) waited.slot.release();
+      slot = waited?.id === account.id ? waited.slot : this.queue.acquire(account.id, { limitExempt: options.limitExempt });
     } catch (err) {
       req.log?.account?.(account);
       req.log?.diag?.({ accountLimit: err.limit });
@@ -2161,6 +2203,10 @@ export class AccountManager {
   supportsImageGeneration(account) {
     return account.planType !== 'free';
   }
+}
+
+function clientClosedError() {
+  return Object.assign(new Error('客户端已断开'), { aborted: true, status: 499 });
 }
 
 function resetAccountIdentity(account, accountId) {

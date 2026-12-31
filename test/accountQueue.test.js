@@ -66,13 +66,13 @@ test('exempt subagent streams skip the concurrency limit but still count toward 
 
 // ---- 和账号选择、失败转发一起：每次尝试结束都归还位置 ----
 
-function setup(t, settings = {}) {
+function setup(t, settings = {}, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'account-queue-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const accounts = ['a', 'b'].map((id) => ({ id, status: 'ready', planType: 'pro', email: `${id}@example.invalid` }));
   const data = { activeAccountId: 'a', settings: { accountStrategy: 'active', accountRetry: true, accountMaxConcurrent: 1, ...settings }, accounts };
   const store = { data, getAccount: (id) => data.accounts.find((a) => a.id === id) || null, save() {} };
-  const manager = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: [] });
+  const manager = new AccountManager({ store, dataDir: dir, cmd: null, featureNames: [], ...options });
   return { manager, data };
 }
 
@@ -279,4 +279,141 @@ test('deleting an API key or an account drops its key-to-account bindings', (t) 
   assert.deepEqual(Object.keys(store.data.keyAccountBindings), [k2.id]);
   store.removeAccount('b');
   assert.deepEqual(store.data.keyAccountBindings, {});
+});
+
+// ---- 进行中的会话在原账号等空位，不换号 ----
+
+test('waiting sessions get freed slots in order and ahead of new requests', async () => {
+  const q = queue({ maxConcurrent: 1, perMinute: 0 });
+  const held = q.acquire('a');
+  const order = [];
+  const [first, second] = ['first', 'second'].map((name) => q.wait('a', { timeoutMs: 1000 }).then((slot) => { order.push(name); return slot; }));
+  assert.equal(q.snapshot('a').queued, 2);
+  held.release();
+  assert.throws(() => q.acquire('a'), { code: 'account_busy', limit: 'concurrent' });
+  (await first).release();
+  (await second).release();
+  assert.deepEqual(order, ['first', 'second']);
+  assert.deepEqual(q.snapshot('a'), { active: 0, subagentActive: 0, recent: 3, queued: 0 });
+});
+
+test('waiting ends on timeout or cancellation without leaking a slot', async () => {
+  const q = queue({ maxConcurrent: 1, perMinute: 0 });
+  const held = q.acquire('a');
+  await assert.rejects(q.wait('a', { timeoutMs: 10 }), { status: 503, code: 'account_busy', limit: 'concurrent' });
+  const controller = new AbortController();
+  const cancelled = q.wait('a', { timeoutMs: 1000, signal: controller.signal });
+  controller.abort(new Error('gone'));
+  await assert.rejects(cancelled, /gone/);
+  held.release();
+  assert.deepEqual(q.snapshot('a'), { active: 0, subagentActive: 0, recent: 1, queued: 0 });
+});
+
+test('waiting also covers the per-minute window and limits raised in the settings', async () => {
+  let now = 1_000_000;
+  const limits = { maxConcurrent: 1, perMinute: 1 };
+  const q = queue(limits, { now: () => now });
+  q.acquire('a').release();
+  const waiting = q.wait('a', { timeoutMs: 5000 });
+  assert.equal(q.blocked('a').limit, 'per_minute');
+  now += 60_000;
+  assert.equal(q.blocked('a').limit, 'concurrent', 'the waiting session took the slot first');
+  const slot = await waiting;
+  limits.perMinute = 0;
+  const raised = q.wait('a', { timeoutMs: 5000 });
+  limits.maxConcurrent = 2;
+  (await raised).release();
+  slot.release();
+  assert.equal(q.snapshot('a').active, 0);
+});
+
+async function runningSession(t, settings, options) {
+  const { manager, data } = setup(t, { accountStrategy: 'weighted', ...settings }, options);
+  const main = request();
+  const home = (await manager.reserveAccount({ ...main, affinityKey: 's' })).id;
+  return { manager, data, main, home };
+}
+
+test('a running session waits for its own full account while new sessions use the free one', async (t) => {
+  const { manager, main, home } = await runningSession(t);
+  const sub = request();
+  let picked = null;
+  const pending = manager.reserveAccount({ ...sub, affinityKey: 's' }).then((account) => { picked = account.id; });
+  const fresh = request();
+  assert.notEqual((await manager.reserveAccount({ ...fresh, affinityKey: 'other' })).id, home);
+  assert.equal(picked, null);
+  main.res.emit('close');
+  await pending;
+  assert.equal(picked, home);
+  const { accountWait } = sub.diag.find((d) => d.accountWait);
+  assert.equal(accountWait.limit, 'concurrent');
+  assert.ok(accountWait.ms >= 0);
+  assert.equal(manager.queue.snapshot(home).active, 1);
+  for (const r of [sub, fresh]) r.res.emit('close');
+  assert.equal(manager.queue.snapshot(home).active, 0);
+});
+
+test('a session that gets no slot in time reports busy without moving, even with account retry on', async (t) => {
+  const { manager, data, home } = await runningSession(t, { accountRetry: true, upstreamFallback: true }, { sessionWaitMs: 20 });
+  const next = request();
+  const run = (upstreams) => runWithFailover({
+    ...next, accounts: manager, settings: data.settings, upstreams, upstream: () => 'api',
+    handle: () => manager.reserveAccount({ ...next, affinityKey: 's', retry: next.req.accountRetry }),
+  });
+  await assert.rejects(run([]), { status: 503, code: 'account_busy', limit: 'concurrent', message: /没有空位/ });
+  assert.equal(await run([{ enabled: true }]), 'api');
+  assert.deepEqual(manager.queue.snapshot(home), { active: 1, subagentActive: 0, recent: 1, queued: 0 });
+  assert.equal(manager.queue.snapshot(home === 'a' ? 'b' : 'a').recent, 0);
+});
+
+test('a client that disconnects while its session waits leaves the queue', async (t) => {
+  const { manager, main, home } = await runningSession(t);
+  const gone = request();
+  const pending = manager.reserveAccount({ ...gone, affinityKey: 's' });
+  gone.res.emit('close');
+  await assert.rejects(pending, { aborted: true, status: 499 });
+  main.res.emit('close');
+  assert.deepEqual(manager.queue.snapshot(home), { active: 0, subagentActive: 0, recent: 1, queued: 0 });
+});
+
+test('a session moves on and returns its slot when the account starts cooling during the wait', async (t) => {
+  const { manager, main, home } = await runningSession(t);
+  const next = request();
+  const pending = manager.reserveAccount({ ...next, affinityKey: 's' });
+  manager.observeAttempt({ id: home, ok: false, status: 429, code: 'rate_limit_exceeded', retryAfter: '30' });
+  main.res.emit('close');
+  const moved = (await pending).id;
+  assert.notEqual(moved, home);
+  assert.equal(manager.queue.snapshot(home).active, 0);
+  assert.equal(manager.queue.snapshot(moved).active, 1);
+});
+
+test('an overloaded session retries on its own account even if another session took the slot meanwhile', async (t) => {
+  const { manager, data } = setup(t, { accountStrategy: 'weighted', accountRetry: true });
+  const { req, res } = request();
+  const seen = [];
+  let other;
+  await runWithFailover({
+    req, res, accounts: manager, settings: data.settings, upstreams: [], retryOverloadInPlace: true,
+    handle: async () => {
+      if (other) setTimeout(async () => (await other).release(), 20);
+      const account = await manager.reserveAccount({ affinityKey: 's', retry: req.accountRetry, req, res });
+      seen.push(account.id);
+      if (other) return;
+      other = manager.queue.wait(account.id, { timeoutMs: 5000 });
+      throw Object.assign(new Error('overloaded'), { status: 503, code: 'server_is_overloaded' });
+    },
+  });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0], seen[1]);
+});
+
+test('a per-minute window that opens right at the deadline admits the waiting session', async () => {
+  let now = 1_000_000;
+  const q = queue({ maxConcurrent: 0, perMinute: 1 }, { now: () => now });
+  q.acquire('a').release();
+  const waiting = q.wait('a', { timeoutMs: 10 });
+  now += 60_000;
+  (await waiting).release();
+  assert.deepEqual(q.snapshot('a'), { active: 0, subagentActive: 0, recent: 1, queued: 0 });
 });

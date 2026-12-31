@@ -1,7 +1,8 @@
-// 账号限额：每个账号两条硬上限，到了就立即拒绝、不排队，由失败兜底换账号或转 API 上游。
+// 账号限额：每个账号两条硬上限。
 //   并发     正在处理的上游生成尝试数（从预留位置到尝试结束或响应关闭）
 //   每分钟   任意 60 秒内开始的上游生成尝试数（滑动窗口），挡住短时间内的密集请求，避免触发账号限流
-// 选账号时先用 blocked() 跳过已满的账号（accounts.js），只有都满了才真的拒绝。
+// 新会话选账号时先用 blocked() 跳过已满的账号（accounts.js），都满了才立即拒绝，由失败兜底转 API 上游。
+// 进行中的会话不换号：用 wait() 在原账号排队等空位，先到先得，也排在新请求前面；超时才报繁忙。
 // 受信任 Key 明确标记的子 Agent 请求不占并发位置，但照样计入每分钟次数、受每分钟上限约束：
 // 上游看到的请求数不分主从，豁免并发不能变成绕过限流保护的口子。
 
@@ -10,6 +11,7 @@ export const DEFAULT_MAX_PER_MINUTE = 30;
 export const MAX_QUEUE_LIMIT = 100;
 export const MAX_PER_MINUTE_LIMIT = 1000;
 export const LIMIT_WINDOW_MS = 60_000;
+const WAIT_RECHECK_MS = 1000;
 
 export function queueLimit(value, fallback, max = MAX_QUEUE_LIMIT) {
   return Number.isInteger(value) && value >= 0 && value <= max ? value : fallback;
@@ -35,6 +37,47 @@ export class AccountQueue {
   blocked(id, { limitExempt = false } = {}) {
     const lane = this.#lanes.get(id);
     if (!lane) return null;
+    this.#admit(lane);
+    return this.#limitOf(lane, limitExempt);
+  }
+
+  acquire(id, { limitExempt = false } = {}) {
+    const block = this.blocked(id, { limitExempt });
+    if (block) throw busyError(block);
+    return this.#occupy(this.#lane(id), limitExempt);
+  }
+
+  wait(id, { limitExempt = false, timeoutMs, signal } = {}) {
+    const lane = this.#lane(id);
+    return new Promise((resolve, reject) => {
+      const leave = (settle, value) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        lane.waiters.delete(waiter);
+        settle(value);
+      };
+      const waiter = { limitExempt, grant: (slot) => leave(resolve, slot) };
+      const onAbort = () => leave(reject, signal.reason);
+      const timer = setTimeout(() => {
+        const block = this.#limitOf(lane, limitExempt);
+        if (block) leave(reject, busyError(block));
+        else waiter.grant(this.#occupy(lane, limitExempt));
+      }, timeoutMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      lane.waiters.add(waiter);
+      this.#admit(lane);
+    });
+  }
+
+  #admit(lane) {
+    for (const waiter of [...lane.waiters]) {
+      if (!this.#limitOf(lane, waiter.limitExempt)) waiter.grant(this.#occupy(lane, waiter.limitExempt));
+    }
+    clearTimeout(lane.recheck);
+    lane.recheck = lane.waiters.size ? setTimeout(() => this.#admit(lane), WAIT_RECHECK_MS) : null;
+  }
+
+  #limitOf(lane, limitExempt) {
     this.#prune(lane);
     const { concurrent, perMinute } = this.limits();
     if (!limitExempt && concurrent && lane.active >= concurrent) return { limit: 'concurrent', retryAfterMs: null };
@@ -44,28 +87,23 @@ export class AccountQueue {
     return null;
   }
 
-  acquire(id, { limitExempt = false } = {}) {
-    const block = this.blocked(id, { limitExempt });
-    if (block) throw busyError(block);
-    const lane = this.#lane(id);
+  #occupy(lane, limitExempt) {
+    const counter = limitExempt ? 'subagentActive' : 'active';
     lane.starts.push(this.now());
-    return this.#occupy(lane, limitExempt ? 'subagentActive' : 'active');
-  }
-
-  #occupy(lane, counter) {
     lane[counter]++;
     let released = false;
-    return { release() {
+    return { release: () => {
       if (released) return;
       released = true;
       lane[counter]--;
+      this.#admit(lane);
     } };
   }
 
   snapshot(id) {
     const lane = this.#lanes.get(id);
     if (lane) this.#prune(lane);
-    return { active: lane?.active ?? 0, subagentActive: lane?.subagentActive ?? 0, recent: lane?.starts.length ?? 0, queued: 0 };
+    return { active: lane?.active ?? 0, subagentActive: lane?.subagentActive ?? 0, recent: lane?.starts.length ?? 0, queued: lane?.waiters.size ?? 0 };
   }
 
   #prune(lane) {
@@ -77,7 +115,7 @@ export class AccountQueue {
 
   #lane(id) {
     let lane = this.#lanes.get(id);
-    if (!lane) this.#lanes.set(id, (lane = { active: 0, subagentActive: 0, starts: [] }));
+    if (!lane) this.#lanes.set(id, (lane = { active: 0, subagentActive: 0, starts: [], waiters: new Set(), recheck: null }));
     return lane;
   }
 }
