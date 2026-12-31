@@ -1139,3 +1139,57 @@ test('non_codex mode preserves official client originator header in WS handshake
   hNonCodex.proxy.closeSessions();
   hAlways.proxy.closeSessions();
 });
+
+const loggedModel = (req) => ({
+  resolved: req.events.findLast((e) => e.name === 'resolvedModel')?.value,
+  reported: req.events.findLast((e) => e.name === 'diag' && e.value.upstream)?.value.upstream.serverModel,
+});
+
+test('the log records the model reported by openai-model instead of the echoed response.model', async () => {
+  const metadata = (headers) => ({ type: 'response.metadata', headers });
+  for (const [name, handshake, event, reported] of [
+    ['handshake header', { 'openai-model': 'gpt-5.2' }, null, 'gpt-5.2'],
+    ['event header overrides the handshake', { 'openai-model': 'gpt-6.1-sol' }, metadata({ 'openai-model': 'gpt-5.2' }), 'gpt-5.2'],
+    ['x-openai-model alias', {}, metadata({ 'X-OpenAI-Model': 'gpt-5.2' }), 'gpt-5.2'],
+    ['not reported', {}, null, null],
+  ]) {
+    const { FakeWebSocket } = createMockWebSocketClass({
+      onConnect: (ws) => { ws.handshakeHeaders = handshake; },
+      onSend: (ws) => { for (const ev of [...(event ? [event] : []), ...completedEvents()]) queueMicrotask(() => ws.emitJson(ev)); },
+    });
+    const h = wsHarness({ WebSocketImpl: FakeWebSocket });
+    const req = request({ 'thread-id': 'thread-reroute' });
+    const res = new ResponseSink();
+    await h.proxy.handle(req, res, toolBody({ stream: false }));
+    assert.deepEqual(loggedModel(req), { resolved: reported ?? 'gpt-6.1-sol', reported }, name);
+    assert.equal(res.json.model, 'gpt-6.1-sol', `${name}: the reply itself is unchanged`);
+    h.proxy.closeSessions();
+  }
+});
+
+test('a pooled connection only vouches for the model it was opened with', async () => {
+  const { FakeWebSocket, sockets } = createMockWebSocketClass({
+    onConnect: (ws) => { ws.handshakeHeaders = { 'openai-model': 'gpt-5.2' }; },
+    onSend: (ws) => { for (const ev of completedEvents()) queueMicrotask(() => ws.emitJson(ev)); },
+  });
+  const h = wsHarness({ WebSocketImpl: FakeWebSocket });
+  const seen = [];
+  for (const model of ['gpt-6.1-sol', 'gpt-6-luna', 'gpt-6.1-sol']) {
+    const req = request({ 'thread-id': 'thread-pooled-model' });
+    await h.proxy.handle(req, new ResponseSink(), toolBody({ model, stream: false }));
+    seen.push(loggedModel(req).reported);
+  }
+  assert.equal(sockets.length, 1);
+  assert.deepEqual(seen, ['gpt-5.2', null, 'gpt-5.2']);
+  h.proxy.closeSessions();
+});
+
+test('the HTTP transport records openai-model from the response headers', async () => {
+  const h = wsHarness({
+    settings: { responsesTransport: 'http' },
+    fetchImpl: () => sseResponse(completedEvents('resp_http_model', 'default'), { 'openai-model': 'gpt-5.2' }),
+  });
+  const req = request();
+  await h.proxy.handle(req, new ResponseSink(), toolBody({ stream: true }));
+  assert.deepEqual(loggedModel(req), { resolved: 'gpt-5.2', reported: 'gpt-5.2' });
+});

@@ -505,7 +505,7 @@ export class CodexResponsesProxy {
           await upstream.body?.cancel();
           throw httpError(502, 'Codex Responses 上游未返回事件流', 'invalid_upstream_response');
         }
-        tracker = new ResponsesTracker({ secrets });
+        tracker = new ResponsesTracker({ secrets, serverModel: clip(upstream.headers.get('openai-model'), 80) });
         diag.phase = 'waiting_output';
         // 响应头等到第一段输出再发：在这之前失败，还能换账号或改用 API 上游重试。
         if (body.stream) {
@@ -604,7 +604,7 @@ export class CodexResponsesProxy {
       const response = tracker.response;
       req.log?.responseId?.(response.id);
       response.model ||= tracker.serverModel || payload.model;
-      req.log?.resolvedModel(response.model);
+      req.log?.resolvedModel(tracker.serverModel || response.model);
       if (response.usage) {
         req.log?.usage(toUsage(response.usage));
         usageLogged = true;
@@ -622,7 +622,7 @@ export class CodexResponsesProxy {
       }
       if (fastCheck) {
         sendJson(res, 200, {
-          model: response.model,
+          model: tracker.serverModel || response.model,
           requested: diag.tier.sent,
           actual: clip(tracker.terminalTier, 20),
           status: response.status,
@@ -644,7 +644,7 @@ export class CodexResponsesProxy {
     } catch (err) {
       // A failed response may still report billable usage before failover.
       if (!usageLogged && tracker?.response?.usage) req.log?.usage(toUsage(tracker.response.usage));
-      const observedModel = tracker?.response?.model ?? tracker?.initial?.model;
+      const observedModel = tracker?.serverModel ?? tracker?.response?.model ?? tracker?.initial?.model;
       if (observedModel) req.log?.resolvedModel(observedModel);
       const observedFailure = err?.code === 'invalid_upstream_response'
         ? null
@@ -707,6 +707,7 @@ export class CodexResponsesProxy {
         }
         diag.tier.early = clip(tracker.initial.service_tier, 20);
         diag.tier.actual = clip(tracker.terminalTier, 20);
+        diag.serverModel = clip(tracker.serverModel, 80);
         req.log?.request({ serviceTier: tracker.terminalTier });
         Object.assign(diag, {
           events: tracker.events, items: tracker.itemsDone, itemKinds: [...tracker.itemKinds],
@@ -914,6 +915,7 @@ export class CodexResponsesProxy {
           entry.routingSent = [...routing.names];
           entry.cfRay = clip(extractHeaderValue(handshakeHeaders, 'cf-ray'), 40);
           diag.routing.cfRay = entry.cfRay;
+          entry.handshakeModel = { requested: activePayload.model, reported: clip(extractHeaderValue(handshakeHeaders, 'openai-model'), 80) };
           if (!fastCheck) {
             const setCookies = extractSetCookieHeaders(handshakeHeaders);
             if (setCookies.length > 0) {
@@ -925,7 +927,8 @@ export class CodexResponsesProxy {
         diag.status = 101;
         diag.headersMs = ms();
 
-        const wsTracker = new ResponsesTracker({ secrets });
+        const { requested, reported } = entry.handshakeModel;
+        const wsTracker = new ResponsesTracker({ secrets, serverModel: requested === activePayload.model ? reported : null });
         wsState.tracker = wsTracker;
         wsState.forwardedFailure = false;
         diag.phase = 'waiting_output';
@@ -1596,6 +1599,7 @@ export class WsSessionEntry {
     this.syntheticSessionId = syntheticSessionId;
     this.routingSent = Array.isArray(routingSent) ? [...routingSent] : [];
     this.cfRay = cfRay;
+    this.handshakeModel = {};
     this.open = true;
     this.idleTimer = null;
     this.pingTimer = null;
@@ -1895,7 +1899,7 @@ function attachWsTurn(entry, signal) {
 
 // 旁路解析只用于用量和非流式汇总，流式原始字节直接写回客户端。
 class ResponsesTracker {
-  constructor({ secrets = [] } = {}) {
+  constructor({ secrets = [], serverModel = null } = {}) {
     this.secrets = secrets.filter((s) => typeof s === 'string' && s.length > 0);
     this.decoder = new StringDecoder('utf8');
     this.buffer = '';
@@ -1911,7 +1915,7 @@ class ResponsesTracker {
     // WebSocket 事件内嵌的响应头、额度和元数据（对齐 codex-rs/codex-api/src/sse/responses.rs & responses_websocket.rs）
     this.safeResponseHeaders = {};
     this.turnState = null;
-    this.serverModel = null;
+    this.serverModel = serverModel;
     this.requestId = null;
     this.pendingRateLimits = [];
     // 诊断用：事件数、最后一个事件、已完成 / 正在输出的条目类型
@@ -1977,7 +1981,7 @@ class ResponsesTracker {
     this.#recordEventHeaders(topHdrs);
     this.#recordEventHeaders(responseHdrs);
     // 优先级同 sse/responses.rs response_model()：response.headers 优先于顶层 headers
-    const reportedModel = responseHdrs['openai-model'] || topHdrs['openai-model'];
+    const reportedModel = responseHdrs['openai-model'] || responseHdrs['x-openai-model'] || topHdrs['openai-model'] || topHdrs['x-openai-model'];
     if (reportedModel) this.serverModel = reportedModel;
     if ((event.type === 'response.metadata' || event.type === 'codex.response.metadata') && topHdrs['x-codex-turn-state']) {
       this.turnState = topHdrs['x-codex-turn-state'];

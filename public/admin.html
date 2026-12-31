@@ -3971,7 +3971,7 @@ function renderLogRows() {
       <td class="mono small" title="${esc(fmtTime(r.ts))}">${esc(fmtShortTime(r.ts))}</td>
       <td>${logStatus(r)}</td>
       <td>${esc(ENDPOINT_NAME[r.endpoint] || r.endpoint)}${transport.chip}${r.stream ? ' <span class="chip">流式</span>' : ''}${r.images ? ` <span class="chip">${r.images} 张图</span>` : ''}</td>
-      <td class="mono small clip" title="${esc(modelSwitched(r) ? `请求 ${requestedModel(r)}，过载后改用备用模型 ${r.model}` : r.model || r.resolved_model || '')}">${modelSwitched(r) ? '<span class="chip warn">备用</span> ' : ''}${esc(r.model || r.resolved_model || '默认')}</td>
+      <td class="mono small clip" title="${esc(modelSwitched(r) ? `请求 ${requestedModel(r)}，过载后改用备用模型 ${r.model}` : r.model || r.resolved_model || '')}">${modelSwitched(r) ? '<span class="chip warn">备用</span> ' : ''}${reroutedModel(r) ? `<span class="chip warn" title="上游通过 openai-model 报告的实际模型，和请求的模型不同">实际 ${esc(reroutedModel(r))}</span> ` : ''}${esc(r.model || r.resolved_model || '默认')}</td>
       <td class="clip" title="${esc(r.account_email || '')}">${esc(r.account_email || '—')}${failoverChip(r)}</td>
       <td>${esc(r.source === 'playground' ? '调试台' : r.api_key_name || 'API')}${r.user_agent_rewritten === 1 ? ' <span class="chip">UA已改写</span>' : ''}</td>
       <td>${latencyCell(r)}</td>
@@ -4035,6 +4035,10 @@ const closePhaseName = (at, c, u) => {
   return PHASE_NAME[at?.phase] || at?.phase;
 };
 const parseDetail = (r) => { try { return r.detail ? JSON.parse(r.detail) : null; } catch { return null; } };
+const reroutedModel = (r) => {
+  const actual = parseDetail(r)?.upstream?.serverModel;
+  return actual && r.model && actual.toLowerCase() !== r.model.toLowerCase() ? actual : null;
+};
 const kindChips = (list) => (list?.length ? list.map((k) => `<span class="chip mono">${esc(k)}</span>`).join(' ') : '—');
 const joinDot = (items) => items.filter(Boolean).join(' · ');
 
@@ -4092,6 +4096,7 @@ function logDiagnostics(r) {
     ])}</div><div class="small">${joinDot([
       u.transport === 'websocket' && `传输 <span class="mono">WebSocket v2</span>${u.wsReused ? '（复用连接）' : ''}`,
       u.transport === 'http' && `传输 <span class="mono">HTTP SSE</span>${u.wsFallback ? `（WS 回退：${esc(u.wsFallback)}）` : ''}`,
+      u.serverModel !== undefined && (u.serverModel ? `上游报告模型 <span class="mono">${esc(u.serverModel)}</span>` : '上游未报告实际模型'),
       `结果 <span class="mono">${esc(u.end || '—')}</span>`, `尝试 ${esc(u.attempts)} 次`, `事件 ${fmtNum(u.events)} 个`,
       `${esc(fmtBytes(u.bytes || 0))}`, u.drainWaits && `等客户端读取 ${esc(u.drainWaits)} 次 / ${esc(fmtMs(u.drainMs))}`,
       u.closeReason && `断开原因 <span class="mono">${esc(u.closeReason)}</span>`,
