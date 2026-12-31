@@ -14,6 +14,7 @@ import { AccountQueue } from './accountQueue.js';
 import { AppServerClient } from './appServer.js';
 import { observeAppServerUserAgent } from './clientCompatibility.js';
 import { LocalProxyBridgePool, normalizeProxyUrl, probeAccountProxy, proxySummary } from './proxy.js';
+import { POLICY_REJECTION_CODES } from './responseRetry.js';
 import { configServiceTier } from './serviceTier.js';
 
 // 网关只做对话和生图：关闭会让 Codex 动本机环境或调用额外服务的工具。
@@ -90,8 +91,7 @@ function isUsageLimitAttempt(code, message) {
 }
 const CLIENT_ERROR_CODES = new Set([
   'invalid_json', 'request_body_too_large', 'request_aborted', 'insufficient_quota',
-  'content_policy_violation', 'cyber_session_blocked', 'image_generation_rejected', 'invalid_parameter',
-  'unsupported_parameter', 'invalid_request', 'invalid_model', 'account_busy',
+  ...POLICY_REJECTION_CODES, 'invalid_parameter', 'unsupported_parameter', 'invalid_request', 'invalid_model', 'account_busy',
   'account_disabled', 'account_quota_exhausted', 'account_not_ready', 'no_retry_account',
 ]);
 

@@ -1714,6 +1714,11 @@ test('Shared proxy exit-IP cooldown & load aggregation, heavy-session domino con
 
   const t0 = Math.floor(Date.now() / 1000) * 1000;
 
+  for (const code of ['cyber_policy', 'bio_policy', 'misalignment_policy_violation', 'invalid_prompt']) {
+    m.observeAttempt({ id: 'ded1', ok: false, status: 502, code, model: 'gpt-6.3-astra' }, t0);
+    assert.equal(m.isCooling('ded1', t0 + 1, 'gpt-6.3-astra'), false, `${code} says nothing about the account's health`);
+  }
+
   // 1. Shared proxy exit-IP load aggregation: while sh1 has an in-flight slot, sh2 (same proxy IP) is NOT treated as idle ahead of ded1/ded2
   const slot1 = m.queue.acquire('sh1');
   const pickedWhileBusy = m.pickAccount({ model: 'gpt-6.1-terra', now: t0 });

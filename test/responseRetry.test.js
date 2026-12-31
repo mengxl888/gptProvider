@@ -72,6 +72,9 @@ test('overload hints honor seconds and dates without waiting beyond two seconds'
   assert.ok(invalid >= 400 && invalid < 600);
   assert.equal(responseErrorStatus({ code: 'server_is_overloaded' }, 502), 503);
   assert.equal(responseErrorStatus({ code: 'bad_request' }, 400), 400);
+  assert.equal(responseErrorStatus({ code: 'cyber_policy' }), 400);
+  assert.equal(responseErrorStatus({ code: 'invalid_prompt' }, 502), 400);
+  assert.equal(responseErrorStatus({ code: 'cyber_policy' }, 403), 403);
 });
 
 test('an HTTP overload retries once before output with stable payload, account and rewritten UA', async () => {
@@ -146,6 +149,18 @@ test('a streamed overload before any output is thrown as 503 without writing, so
   assert.equal(h.calls.length, 1);
   assert.equal(h.res.headersSent, false);
   assert.equal(h.res.body.length, 0);
+});
+
+test('a streamed policy rejection is reported as 400 so clients do not resend the flagged content', async () => {
+  for (const event of [
+    encode('response.failed', { response: { id: 'resp_flagged', status: 'failed', output: [], error: { code: 'cyber_policy', message: 'This content was flagged.' } } }),
+    encode('error', { error: { code: 'cyber_policy', message: 'This content was flagged.' } }),
+  ]) {
+    const h = fixture(() => new Response(event, { headers: { 'content-type': 'text/event-stream' } }));
+    await assert.rejects(h.proxy.handle(h.req, h.res, h.body), { status: 400, code: 'cyber_policy' });
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.res.headersSent, false);
+  }
 });
 
 test('a streamed overload after output is preserved and logged as 503 without replaying emitted events', async () => {

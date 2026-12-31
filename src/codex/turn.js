@@ -297,6 +297,7 @@ const ERROR_STATUS = {
   // 上游登录失效不是调用方 API Key 的问题，返回 503 提示去后台重新登录。
   unauthorized: 503,
   cyberPolicy: 400,
+  bioPolicy: 400,
   misalignmentPolicyViolation: 400,
   tooManyDenials: 400,
 };

@@ -195,6 +195,15 @@ test('account retry off, weight-0 or expired spares, and content refusals go str
   assert.deepEqual(c.calls, ['b']);
 });
 
+test('content flagged by the safety policy is never sent to another account or the API upstream', async (t) => {
+  for (const code of ['cyber_policy', 'bio_policy', 'misalignment_policy_violation', 'invalid_prompt', 'cyberPolicy', 'bioPolicy', 'misalignmentPolicyViolation']) {
+    const c = chain(t, { accounts: [a('b'), a('a')], settings: { accountRetry: true, upstreamFallback: true }, failures: { b: err(400, code) } });
+    await assert.rejects(c.run(), { code });
+    assert.deepEqual(c.calls, ['b'], code);
+    assert.equal(c.upstreamCalls.length, 0, code);
+  }
+});
+
 test('a failure before any account was chosen does not rotate accounts', async (t) => {
   const c = chain(t, { accounts: [a('b'), a('a')], settings: { accountRetry: true, upstreamFallback: false }, failures: {}, beforePick: err(400, 'unsupported_parameter') });
   await assert.rejects(c.run(), { code: 'unsupported_parameter' });
